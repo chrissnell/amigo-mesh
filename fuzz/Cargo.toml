@@ -1,0 +1,29 @@
+[workspace]
+
+[package]
+name = "amigo-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Each file in `src/bin/` is a fuzz target. Cargo finds them without an entry here.
+
+[dependencies]
+amigo-core = { path = "../amigo-core", features = ["record"] }
+amigo-flash-mock = { path = "../amigo-flash-mock" }
+amigo-mesh = { path = "../amigo-mesh" }
+amigo-proto = { path = "../amigo-proto" }
+amigo-radio = { path = "../amigo-radio" }
+amigo-stock = { path = "../amigo-stock" }
+libfuzzer-sys = "0.4.13"
+
+[lints.cargo]
+unused_dependencies = "allow"
+
+[profile.release]
+debug = 1
+overflow-checks = true
