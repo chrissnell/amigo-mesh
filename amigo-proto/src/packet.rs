@@ -149,6 +149,7 @@ mod tests {
             && len - payload_at <= 184
     }
 
+    /// `src/Dispatcher.cpp:149-189`
     #[test]
     fn outer_accept_matches_rule() {
         let mut out = [0; MAX_FRAME];
@@ -219,6 +220,7 @@ mod tests {
         );
     }
 
+    /// `src/Mesh.cpp:292-299,589-603`: raw data has no layout of its own.
     #[test]
     fn largest_packet_fits() {
         let path = PathRef::parse(0x60, &[1; 64]).unwrap();
