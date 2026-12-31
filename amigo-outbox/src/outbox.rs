@@ -703,6 +703,9 @@ where
 
     /// Empties a page: the policy chooses what is copied to the current page. If that
     /// would leave less than `need`, the oldest records go too.
+    ///
+    /// All that go are marked before the first is copied. So a page that has such marks was
+    /// interrupted here, and what still waits in it is kept without asking the policy again.
     async fn thin(&mut self, oldest: usize, need: usize) -> Result<(), Error<F::Error>> {
         let (room, slots) = self.room();
         let (room, slots) = match (room.checked_sub(need), slots.checked_sub(1)) {
@@ -711,6 +714,7 @@ where
         };
 
         let states = self.states(oldest).await?;
+        let chosen = states.iter().any(|state| state.has(Mark::Removed));
         let mut page = self.page(oldest);
         let (mut all, mut keep, mut size): (Slots, Slots, usize) = (0, 0, 0);
         let Self {
@@ -725,7 +729,7 @@ where
             {
                 let bit = slot_bit(header.slot.into());
                 all |= bit;
-                if policy.keep(&header.info(bytes.len())) {
+                if chosen || policy.keep(&header.info(bytes.len())) {
                     keep |= bit;
                     size += item_size(item.len());
                 }

@@ -197,20 +197,6 @@ impl FullPolicy for KeepEven {
     }
 }
 
-/// An outbox whose next push thins.
-fn before_thinning<P: FullPolicy + Clone>(policy: P, pages: usize, op: &Op) -> Pair<P> {
-    let mut pair = Pair::new(pages, policy);
-    loop {
-        let mut next = pair.fork();
-        next.apply(op).unwrap();
-        if next.stats().removed > 0 {
-            pair.compare(None);
-            return pair;
-        }
-        pair.apply(op).unwrap();
-    }
-}
-
 /// The power fails again and again while records are copied out of the oldest page. Returns how
 /// many records were removed in the end.
 fn cut_while_copying<P: FullPolicy + Clone>(
@@ -252,14 +238,15 @@ fn cut_while_copying<P: FullPolicy + Clone>(
     removed
 }
 
-/// Repeated cuts neither block the outbox nor lose a record without counting it. But more records
-/// are removed than without cuts: `ThinOlder` chooses anew from those not copied yet, and each
-/// interrupted copy uses up room. This prints how many.
+/// Repeated cuts neither block the outbox nor lose a record without counting it. After many, more
+/// records are removed than without cuts, because each interrupted copy uses up room. This prints
+/// how many.
 #[test]
 fn many_cuts_while_copying_do_not_block() {
     fn run<P: FullPolicy + Clone>(policy: P, name: &str) {
         for (pages, len) in [(4, 40), (4, 300), (6, 300)] {
             let start = before_thinning(policy.clone(), pages, &Op::Push(len));
+            let mut without = 0.0;
             for cuts in [0, 1, 5, 40] {
                 let runs = if cuts == 0 { 1 } else { seeds(1) };
                 let removed: u32 = (0..runs)
@@ -267,6 +254,11 @@ fn many_cuts_while_copying_do_not_block() {
                     .sum();
                 let mean = f64::from(removed) / runs as f64;
                 println!("{name}, {pages} pages, {len} bytes, {cuts} cuts: {mean:.1} removed");
+                if cuts == 0 {
+                    without = mean;
+                } else if cuts <= 5 {
+                    assert!(mean <= without);
+                }
             }
         }
     }
