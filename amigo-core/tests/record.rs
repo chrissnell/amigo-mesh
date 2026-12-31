@@ -17,6 +17,11 @@ use amigo_core::{
 use amigo_proto::{ChannelHash, PathRef, Position, PublicKey, TraceHashSize};
 use amigo_radio::{Db, Dbm, Duration, Hertz, RadioState};
 
+const ADMIN: Origin = Origin::StockAdmin {
+    client: Slot::new(1, 2),
+    identity: IdentitySlot::Relay,
+};
+
 fn bodies() -> [Body<'static>; 10] {
     let port = Port(300);
     let bytes: &[u8] = &[0, 1, 0xFF];
@@ -117,6 +122,12 @@ fn event_serde_round_trip() {
         };
         round_trip(Event::Send(SendRequest { options, ..request }));
     }
+    let options = SendOptions {
+        attempts: 2,
+        confirm: false,
+        ..SendOptions::default()
+    };
+    round_trip(Event::Send(SendRequest { options, ..request }));
     for update in telemetry() {
         round_trip(Event::Telemetry(update));
     }
@@ -146,7 +157,7 @@ fn event_serde_round_trip() {
             bytes: b"yes",
         }),
         Event::Command {
-            from: Origin::StockAdmin(Slot::new(1, 2)),
+            from: ADMIN,
             line: "set name \"é\"",
         },
         Event::CommandMore,
@@ -175,6 +186,10 @@ fn event_serde_round_trip() {
         Event::Power(PowerState::Woke {
             slept: Some(airtime),
         }),
+        Event::Power(PowerState::PrepareSleep {
+            wake_after: airtime,
+        }),
+        Event::ImageConfirmed,
         Event::Tick,
     ] {
         round_trip(event);
@@ -215,18 +230,14 @@ fn actions_and_settings_round_trip() {
             fem_tx_gain: false,
             adc_multiplier: false,
         },
+        image_confirmed: false,
     });
     for change in [
         SettingOf::Name(IdentitySlot::Relay, "hill"),
         SettingOf::AdminPassword(IdentitySlot::Relay, "secret"),
         SettingOf::TxPower(Dbm(40)),
     ] {
-        settings
-            .apply(
-                SettingsChange(&[change]),
-                Origin::StockAdmin(Slot::new(0, 0)),
-            )
-            .unwrap();
+        settings.apply(SettingsChange(&[change]), ADMIN).unwrap();
     }
     let json = serde_json::to_string(&settings).unwrap();
     assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), settings);

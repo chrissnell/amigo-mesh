@@ -1,33 +1,71 @@
-use amigo_core::event::{Action, Actions, CommandReply, Delivery, DeliveryBody};
+use amigo_core::event::{Action, Actions, CommandReply, Delivery, DeliveryBody, Location, Reading};
 use amigo_core::limits::{MAX_ACTIONS, MAX_TABLE_BYTES};
 use amigo_core::{
     ChannelRow, ClientEntry, ClientRole, ContactEntry, ContactFlags, CoreResources, InboxRow,
-    NeighbourRow, Permissions, RegionRow, ReplySlot, Row, RxRow, SeenRow, SentRow, ShortStr, Slot,
-    StoredPassword, TimeSource, Trust, TxRow,
+    NeighbourRow, Permissions, RegionRow, ReplySlot, RowStore, RxRow, SeenRow, SentRow, ShortStr,
+    Slot, StoredPassword, TimeSource, Trust, TxRow, Uptime,
 };
+use amigo_proto::Position;
+use amigo_radio::Instant;
 
 #[test]
 fn stale_slot_returns_nothing() {
-    let mut rows = [Row::EMPTY, Row::EMPTY];
-    let first = Slot::new(1, 0);
-    assert_eq!(first.find(&rows), None, "empty");
+    let mut store = RowStore::<&str, 2>::new();
+    let mut rows = store.rows();
+    assert_eq!(rows.get(Slot::new(1, 0)), None, "empty");
+    assert_eq!(rows.slot(1), None);
 
-    rows[1].value = Some("first");
-    assert_eq!(first.find(&rows), Some(&"first"));
+    let first = rows.put(1, "first").unwrap();
+    assert_eq!(rows.get(first), Some(&"first"));
+    assert_eq!(rows.slot(1), Some(first));
 
-    rows[1].value = None;
-    rows[1].generation += 1;
-    assert_eq!(first.find(&rows), None);
+    assert_eq!(rows.take(first), Some("first"));
+    assert_eq!(rows.get(first), None);
+    assert_eq!(rows.take(first), None);
 
-    rows[1].value = Some("second");
-    assert_eq!(first.find(&rows), None, "the row is somebody else's now");
-    assert_eq!(Slot::new(1, 1).find(&rows), Some(&"second"));
-    assert_eq!(Slot::new(2, 0).find(&rows), None, "no such row");
+    let second = rows.put(1, "second").unwrap();
+    assert_eq!(rows.get(first), None, "the row is somebody else's now");
+    assert_eq!(rows.get_mut(first), None);
+    assert_eq!(rows.take(first), None);
+    assert_eq!(rows.get(second), Some(&"second"));
+
+    // Without emptying it first.
+    let third = rows.put(1, "third").unwrap();
+    assert_eq!(rows.get(second), None);
+    assert_eq!(rows.get(third), Some(&"third"));
+    assert!(rows.iter().eq([(third, &"third")]));
+
+    assert_eq!(rows.put(2, "outside"), None);
+    assert_eq!(rows.get(Slot::new(2, 0)), None, "no such row");
 
     // What the core gives for such a slot.
     assert_eq!(Delivery::EMPTY.body, DeliveryBody::Text(&[]));
     assert_eq!(Delivery::EMPTY.reply, None);
     assert_eq!(CommandReply::EMPTY.text, "");
+}
+
+/// The limit that the documentation of [`Slot`] states.
+#[test]
+fn generations_repeat_after_65_536_uses() {
+    let mut store = RowStore::<u8, 1>::new();
+    let mut rows = store.rows();
+    let first = rows.put(0, 0).unwrap();
+    for _ in 1..65_536 {
+        let next = rows.put(0, 0).unwrap();
+        assert_ne!(next, first);
+    }
+    assert_eq!(rows.put(0, 0), Some(first));
+}
+
+#[test]
+fn largest_table_has_a_slot_for_every_row() {
+    let mut store = RowStore::<u8, 256>::new();
+    let mut rows = store.rows();
+    for n in 0..=255 {
+        rows.put(n, n).unwrap();
+    }
+    assert!(rows.iter().all(|(slot, n)| slot.index() == *n));
+    assert_eq!(rows.iter().count(), 256);
 }
 
 #[test]
@@ -79,23 +117,24 @@ fn contact_flags_combine() {
 #[test]
 fn row_sizes() {
     let sizes = [
-        size_of::<Row<ContactEntry>>(),
-        size_of::<Row<ClientEntry>>(),
+        size_of::<Option<ContactEntry>>(),
+        size_of::<Option<ClientEntry>>(),
         size_of::<Option<SeenRow>>(),
-        size_of::<Row<TxRow>>(),
-        size_of::<Row<RxRow>>(),
-        size_of::<Row<InboxRow>>(),
+        size_of::<Option<TxRow>>(),
+        size_of::<Option<RxRow>>(),
+        size_of::<Option<InboxRow>>(),
         size_of::<Option<NeighbourRow>>(),
         size_of::<Option<RegionRow>>(),
         size_of::<Option<ChannelRow>>(),
         size_of::<SentRow>(),
     ];
-    assert_eq!(sizes, [152, 156, 16, 328, 304, 288, 44, 52, 67, 8]);
+    assert_eq!(sizes, [148, 152, 16, 320, 296, 280, 44, 52, 67, 8]);
     let counts = [200, 32, 512, 16, 8, 4, 50, 32, 16, 64];
     let rows: usize = sizes.iter().zip(counts).map(|(size, n)| size * n).sum();
-    assert_eq!(rows, 57_864);
-    let total = size_of::<CoreResources>();
-    assert!((rows..=MAX_TABLE_BYTES).contains(&total), "{total}");
+    let generations = 2 * (200 + 32 + 16 + 8 + 4);
+    assert_eq!(rows + generations, 57_232);
+    // With what is left: old paths, signers and region data.
+    assert_eq!(size_of::<CoreResources>(), MAX_TABLE_BYTES);
 }
 
 #[test]
@@ -136,4 +175,39 @@ fn passwords_are_hidden() {
     assert_eq!(format!("{password:?}"), "StoredPassword(..)");
     assert_eq!(password.reveal(), "secret");
     assert_eq!(StoredPassword::new(""), None);
+}
+
+/// The numbers in `src/helpers/sensors/LPPDataHelpers.h:5`.
+#[test]
+fn telemetry_codes_match_stock() {
+    let gps = Location {
+        position: Position::default(),
+        altitude: 0.0,
+    };
+    for (reading, code) in [
+        (Reading::Analog(0.0), 2),
+        (Reading::Generic(0), 100),
+        (Reading::Presence(true), 102),
+        (Reading::Temperature(0.0), 103),
+        (Reading::Humidity(0.0), 104),
+        (Reading::Pressure(0.0), 115),
+        (Reading::Voltage(0.0), 116),
+        (Reading::Current(0.0), 117),
+        (Reading::Percentage(0), 120),
+        (Reading::Altitude(0.0), 121),
+        (Reading::Distance(0.0), 130),
+        (Reading::Gps(gps), 136),
+    ] {
+        assert_eq!(reading.kind().code(), code, "{reading:?}");
+        assert_eq!(reading.kind() as u8, code, "{reading:?}");
+    }
+}
+
+#[test]
+fn uptime_is_rounded_up_and_never_zero() {
+    let at = |us| Uptime::at(Instant::from_micros(us)).as_secs();
+    assert_eq!(
+        [0, 1, 1_000_000, 1_000_001, u64::MAX].map(at),
+        [1, 1, 1, 2, u32::MAX]
+    );
 }

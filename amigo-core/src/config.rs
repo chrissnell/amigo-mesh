@@ -125,6 +125,7 @@ pub enum StartKind {
 #[derive(Clone, Debug)]
 pub struct BootState {
     pub config: NodeConfig,
+    /// `rules` in them also says whether the running firmware is confirmed.
     pub settings: Settings,
     /// By [`IdentitySlot`](crate::IdentitySlot): endpoint, relay. `None` makes the identity unusable.
     pub keys: [Option<IdentityKeys>; 2],
@@ -140,4 +141,7 @@ pub struct BootState {
     pub sleep: Option<SleepSnapshot>,
     /// The list of signers could not be read, so old commands could run again.
     pub signers_lost: bool,
+    /// The random numbers of this start come from real noise. If false, the node creates no
+    /// keys and sends nothing, because others could guess its numbers.
+    pub random: bool,
 }

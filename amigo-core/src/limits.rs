@@ -5,8 +5,8 @@ use core::mem::size_of;
 use amigo_radio::Duration;
 
 use crate::types::{
-    ChannelRow, ClientEntry, ContactEntry, InboxRow, NeighbourRow, RegionMeta, RegionRow, Row,
-    RxRow, SeenRow, SentRow, SignerList, TxRow,
+    ChannelRow, ClientEntry, ContactEntry, InboxRow, NeighbourRow, OldPath, RegionMeta, RegionRow,
+    RowStore, Rows, RxRow, SeenRow, SentRow, SignerList, TxRow,
 };
 
 /// Actions that one call of the core can ask for. If more is due, it asks to be called again.
@@ -24,8 +24,12 @@ pub const HELD_MESSAGES: usize = 8;
 /// Values that applications can supply for telemetry.
 pub const TELEMETRY_VALUES: usize = 16;
 
-/// Limit for the tables in their default sizes, on the chip.
-pub const MAX_TABLE_BYTES: usize = 57 * 1024;
+/// Clients whose path from before a new one is kept.
+pub const OLD_PATHS: usize = 4;
+
+/// Limit for [`CoreResources`] in its default size. It is what that needs, so nothing can grow
+/// unnoticed.
+pub const MAX_TABLE_BYTES: usize = 57_896;
 
 /// The memory for all tables. The application makes one, in a `static`, and lends it to the core.
 ///
@@ -53,32 +57,34 @@ pub struct CoreResources<
     const CHANNELS: usize = 16,
     const SENT: usize = 64,
 > {
-    contacts: [Row<ContactEntry>; CONTACTS],
-    clients: [Row<ClientEntry>; CLIENTS],
+    contacts: RowStore<ContactEntry, CONTACTS>,
+    clients: RowStore<ClientEntry, CLIENTS>,
     seen: [Option<SeenRow>; SEEN],
-    tx: [Row<TxRow>; TX],
-    rx: [Row<RxRow>; RX],
-    inbox: [Row<InboxRow>; INBOX],
+    tx: RowStore<TxRow, TX>,
+    rx: RowStore<RxRow, RX>,
+    inbox: RowStore<InboxRow, INBOX>,
     neighbours: [Option<NeighbourRow>; NEIGHBOURS],
     regions: [Option<RegionRow>; REGIONS],
     channels: [Option<ChannelRow>; CHANNELS],
     sent: [SentRow; SENT],
+    old_paths: [Option<OldPath>; OLD_PATHS],
     region_meta: RegionMeta,
     signers: SignerList,
 }
 
 /// The tables, without their sizes in the type.
 pub struct Tables<'r> {
-    pub contacts: &'r mut [Row<ContactEntry>],
-    pub clients: &'r mut [Row<ClientEntry>],
+    pub contacts: Rows<'r, ContactEntry>,
+    pub clients: Rows<'r, ClientEntry>,
     pub seen: &'r mut [Option<SeenRow>],
-    pub tx: &'r mut [Row<TxRow>],
-    pub rx: &'r mut [Row<RxRow>],
-    pub inbox: &'r mut [Row<InboxRow>],
+    pub tx: Rows<'r, TxRow>,
+    pub rx: Rows<'r, RxRow>,
+    pub inbox: Rows<'r, InboxRow>,
     pub neighbours: &'r mut [Option<NeighbourRow>],
     pub regions: &'r mut [Option<RegionRow>],
     pub channels: &'r mut [Option<ChannelRow>],
     pub sent: &'r mut [SentRow],
+    pub old_paths: &'r mut [Option<OldPath>],
     pub region_meta: &'r mut RegionMeta,
     pub signers: &'r mut SignerList,
 }
@@ -96,31 +102,24 @@ impl<
     const SENT: usize,
 > CoreResources<CONTACTS, CLIENTS, SEEN, TX, RX, INBOX, NEIGHBOURS, REGIONS, CHANNELS, SENT>
 {
-    /// The number of a row is one byte.
-    const ROWS_HAVE_NUMBERS: () = assert!(
-        CONTACTS <= 256
-            && CLIENTS <= 256
-            && TX <= 256
-            && RX <= 256
-            && INBOX <= 256
-            && CHANNELS <= 256,
-        "a table can have at most 256 rows"
-    );
+    /// The other tables with numbered rows check this themselves.
+    const CHANNELS_HAVE_NUMBERS: () = assert!(CHANNELS <= 256, "the number of a row is one byte");
 
     /// Empty tables.
     pub const fn new() -> Self {
-        let () = Self::ROWS_HAVE_NUMBERS;
+        let () = Self::CHANNELS_HAVE_NUMBERS;
         Self {
-            contacts: [const { Row::EMPTY }; CONTACTS],
-            clients: [const { Row::EMPTY }; CLIENTS],
+            contacts: RowStore::new(),
+            clients: RowStore::new(),
             seen: [None; SEEN],
-            tx: [const { Row::EMPTY }; TX],
-            rx: [const { Row::EMPTY }; RX],
-            inbox: [const { Row::EMPTY }; INBOX],
+            tx: RowStore::new(),
+            rx: RowStore::new(),
+            inbox: RowStore::new(),
             neighbours: [None; NEIGHBOURS],
             regions: [const { None }; REGIONS],
             channels: [const { None }; CHANNELS],
             sent: [SentRow::EMPTY; SENT],
+            old_paths: [None; OLD_PATHS],
             region_meta: RegionMeta::EMPTY,
             signers: SignerList::EMPTY,
         }
@@ -128,16 +127,17 @@ impl<
 
     pub fn tables(&mut self) -> Tables<'_> {
         Tables {
-            contacts: &mut self.contacts,
-            clients: &mut self.clients,
+            contacts: self.contacts.rows(),
+            clients: self.clients.rows(),
             seen: &mut self.seen,
-            tx: &mut self.tx,
-            rx: &mut self.rx,
-            inbox: &mut self.inbox,
+            tx: self.tx.rows(),
+            rx: self.rx.rows(),
+            inbox: self.inbox.rows(),
             neighbours: &mut self.neighbours,
             regions: &mut self.regions,
             channels: &mut self.channels,
             sent: &mut self.sent,
+            old_paths: &mut self.old_paths,
             region_meta: &mut self.region_meta,
             signers: &mut self.signers,
         }
@@ -165,15 +165,16 @@ impl<
 
 // Checked in every build, so also for the chip. A row that grows costs memory on every node.
 const _: () = {
-    assert!(size_of::<Row<ContactEntry>>() <= 152);
-    assert!(size_of::<Row<ClientEntry>>() <= 156);
+    assert!(size_of::<Option<ContactEntry>>() <= 148);
+    assert!(size_of::<Option<ClientEntry>>() <= 152);
     assert!(size_of::<Option<SeenRow>>() <= 16);
-    assert!(size_of::<Row<TxRow>>() <= 328);
-    assert!(size_of::<Row<RxRow>>() <= 304);
-    assert!(size_of::<Row<InboxRow>>() <= 288);
+    assert!(size_of::<Option<TxRow>>() <= 320);
+    assert!(size_of::<Option<RxRow>>() <= 296);
+    assert!(size_of::<Option<InboxRow>>() <= 280);
     assert!(size_of::<Option<NeighbourRow>>() <= 44);
     assert!(size_of::<Option<RegionRow>>() <= 52);
     assert!(size_of::<Option<ChannelRow>>() <= 67);
     assert!(size_of::<SentRow>() <= 8);
+    assert!(size_of::<Option<OldPath>>() <= 72);
     assert!(size_of::<CoreResources>() <= MAX_TABLE_BYTES);
 };

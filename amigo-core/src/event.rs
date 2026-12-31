@@ -1,4 +1,9 @@
 //! What goes into the core and what comes out.
+//!
+//! Messages, commands and passwords must not reach a log. So `Debug` shows only the length of
+//! anything here that can hold one.
+
+use core::fmt;
 
 use amigo_proto::{NodeType, PathRef, Position, PublicKey, SharedSecret, TraceHashSize};
 use amigo_radio::{Access, Db, Dbm, Duration, RadioConfig, RadioState};
@@ -8,14 +13,23 @@ use crate::settings::{AccessSettings, Settings, SettingsChange, SettingsError};
 use crate::types::{
     ChannelId, ChannelKeyLen, ChannelRow, ClientEntry, ClientId, ClientRow, ClockMark,
     ContactEntry, ContactId, ContactRow, EpochSecs, IdentityKeys, IdentitySlot, Link, Origin,
-    PersistToken, Port, RegionChoice, RegionId, RegionMeta, RegionRow, ReplyHandle, ReplySlot, Row,
+    PersistToken, Port, RegionChoice, RegionId, RegionMeta, RegionRow, ReplyHandle, ReplySlot,
     RxSlot, SendToken, SignerList, TimeSource, Trust, TxSlot, TxToken,
 };
+
+/// Stands in `Debug` for this many bytes that must not be shown.
+pub(crate) struct Hidden(pub(crate) usize);
+
+impl fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} bytes", self.0)
+    }
+}
 
 // ---- Events ----
 
 /// Something the core must know. It copies what it keeps.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Event<'a> {
     Received {
         link: Link,
@@ -64,6 +78,8 @@ pub enum Event<'a> {
     },
     RadioState(RadioState),
     Power(PowerState),
+    /// The running firmware has proved itself, and stays after a restart.
+    ImageConfirmed,
     /// Time has passed, and nothing else has happened.
     Tick,
 }
@@ -88,7 +104,7 @@ pub enum Destination {
     Neighbours,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Body<'a> {
     Text(&'a [u8]),
     /// A text command for a node where we are admin.
@@ -171,14 +187,14 @@ pub enum RouteChoice<'a> {
 }
 
 /// An application's answer to a request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ReplyRequest<'a> {
     pub to: ReplyHandle,
     pub bytes: &'a [u8],
 }
 
 /// A value of the application, which the core reports when it is asked.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum TelemetryUpdate<'a> {
     Set {
         /// From 2. Channel 1 belongs to the node, and 0 marks the end of a reply.
@@ -285,7 +301,10 @@ pub enum PowerState {
     /// The battery is lower: send nothing.
     NoTransmit,
     /// End all sends. The node goes to sleep.
-    PrepareSleep,
+    PrepareSleep {
+        /// From now until it wakes, at the latest. Timestamps are reserved for longer than this.
+        wake_after: Duration,
+    },
     /// `None` if it is unknown how long the node slept.
     Woke {
         slept: Option<Duration>,
@@ -439,6 +458,8 @@ pub enum FailReason {
     Refused,
     /// The other node has no room for it now.
     Busy,
+    /// Our node had no noise for random numbers when it started, so it sends nothing.
+    NoRandom,
     /// The other node does not know this version of the format.
     BadVersion,
 }
@@ -540,7 +561,7 @@ impl Delivery<'_> {
     };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Sender<'a> {
     Contact(ContactId, PublicKey),
     Client(ClientId, PublicKey),
@@ -556,7 +577,7 @@ pub enum Addressing {
     Channel(ChannelId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum DeliveryBody<'a> {
     Text(&'a [u8]),
     /// A text that a room passes on. `author` is the start of the writer's key, and unproven.
@@ -605,7 +626,7 @@ pub enum DeliveryBody<'a> {
 }
 
 /// An answer to a text command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CommandReply<'a> {
     pub to: Origin,
     pub text: &'a str,
@@ -668,7 +689,7 @@ pub enum RecordRef<'a> {
     /// `None` is saved as an empty row, so that an older one cannot come back.
     Client(Option<&'a ClientEntry>),
     /// Save `last_command` and `last_request` of each row.
-    Replay(&'a [Row<ClientEntry>]),
+    Replay(&'a [Option<ClientEntry>]),
     /// `None` is saved as an empty row.
     Contact(Option<&'a ContactEntry>),
     /// `None` if the core has been called since it was announced.
@@ -681,7 +702,8 @@ pub struct IdentityRecord<'a> {
     pub created: EpochSecs,
 }
 
-/// What an advert says about a contact.
+/// What an advert says about a contact. Save the whole of it when it is announced: the core has
+/// compared it with [`ContactEntry::meta`] before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContactMeta<'a> {
     /// To notice a name that belongs to an earlier contact in the same row.
@@ -689,6 +711,7 @@ pub struct ContactMeta<'a> {
     pub node_type: NodeType,
     /// Often UTF-8, but any bytes are possible.
     pub name: &'a [u8],
+    /// `None` if the advert has none. Then the saved one stays, if it is from the same key.
     pub position: Option<Position>,
 }
 
@@ -783,6 +806,8 @@ pub enum ChangeError {
     /// The key starts with the same byte as that of this other identity.
     KeyClash(IdentitySlot),
     NoTrial,
+    /// The node had no noise for random numbers when it started, so it creates no keys.
+    NoRandom,
 }
 
 impl From<SettingsError> for ChangeError {
@@ -791,12 +816,256 @@ impl From<SettingsError> for ChangeError {
     }
 }
 
+// ---- `Debug` without contents ----
+
+impl fmt::Debug for Event<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Received {
+                link,
+                bytes,
+                snr,
+                rssi,
+                airtime,
+            } => f
+                .debug_struct("Received")
+                .field("link", link)
+                .field("bytes", &Hidden(bytes.len()))
+                .field("snr", snr)
+                .field("rssi", rssi)
+                .field("airtime", airtime)
+                .finish(),
+            Self::Damaged { link, airtime } => f
+                .debug_struct("Damaged")
+                .field("link", link)
+                .field("airtime", airtime)
+                .finish(),
+            Self::TxDone(token) => f.debug_tuple("TxDone").field(token).finish(),
+            Self::TxFailed(token) => f.debug_tuple("TxFailed").field(token).finish(),
+            Self::ChannelBusy(token) => f.debug_tuple("ChannelBusy").field(token).finish(),
+            Self::Send(request) => request.fmt(f),
+            Self::Cancel(token) => f.debug_tuple("Cancel").field(token).finish(),
+            Self::Reply(reply) => reply.fmt(f),
+            Self::Command { from, line } => f
+                .debug_struct("Command")
+                .field("from", from)
+                .field("line", &Hidden(line.len()))
+                .finish(),
+            Self::CommandMore => f.write_str("CommandMore"),
+            Self::PortRoom { port, free } => f
+                .debug_struct("PortRoom")
+                .field("port", port)
+                .field("free", free)
+                .finish(),
+            Self::Telemetry(update) => f.debug_tuple("Telemetry").field(update).finish(),
+            Self::ConfigChanged(change) => f.debug_tuple("ConfigChanged").field(change).finish(),
+            Self::TimeSet { time, source } => f
+                .debug_struct("TimeSet")
+                .field("time", time)
+                .field("source", source)
+                .finish(),
+            Self::Persisted { token, result } => f
+                .debug_struct("Persisted")
+                .field("token", token)
+                .field("result", result)
+                .finish(),
+            Self::RadioState(state) => f.debug_tuple("RadioState").field(state).finish(),
+            Self::Power(state) => f.debug_tuple("Power").field(state).finish(),
+            Self::ImageConfirmed => f.write_str("ImageConfirmed"),
+            Self::Tick => f.write_str("Tick"),
+        }
+    }
+}
+
+impl fmt::Debug for Body<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(bytes) => f.debug_tuple("Text").field(&Hidden(bytes.len())).finish(),
+            Self::Command(bytes) => f
+                .debug_tuple("Command")
+                .field(&Hidden(bytes.len()))
+                .finish(),
+            Self::Port {
+                port,
+                bytes,
+                want_reply,
+            } => f
+                .debug_struct("Port")
+                .field("port", port)
+                .field("bytes", &Hidden(bytes.len()))
+                .field("want_reply", want_reply)
+                .finish(),
+            Self::Signed { port, bytes } => f
+                .debug_struct("Signed")
+                .field("port", port)
+                .field("bytes", &Hidden(bytes.len()))
+                .finish(),
+            Self::ChannelData {
+                data_type,
+                port,
+                bytes,
+            } => f
+                .debug_struct("ChannelData")
+                .field("data_type", data_type)
+                .field("port", port)
+                .field("bytes", &Hidden(bytes.len()))
+                .finish(),
+            Self::Request { kind, bytes } => f
+                .debug_struct("Request")
+                .field("kind", kind)
+                .field("bytes", &Hidden(bytes.len()))
+                .finish(),
+            // Not even the length of a password.
+            Self::Login { .. } => f.write_str("Login"),
+            Self::Advert => f.write_str("Advert"),
+            Self::Discover { types } => f.debug_struct("Discover").field("types", types).finish(),
+            Self::Trace { route, hash_size } => f
+                .debug_struct("Trace")
+                .field("route", route)
+                .field("hash_size", hash_size)
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for ReplyRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplyRequest")
+            .field("to", &self.to)
+            .field("bytes", &Hidden(self.bytes.len()))
+            .finish()
+    }
+}
+
+impl fmt::Debug for TelemetryUpdate<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Set {
+                channel,
+                reading,
+                category,
+                max_age,
+            } => f
+                .debug_struct("Set")
+                .field("channel", channel)
+                .field("reading", reading)
+                .field("category", category)
+                .field("max_age", max_age)
+                .finish(),
+            Self::Clear { channel, kind } => f
+                .debug_struct("Clear")
+                .field("channel", channel)
+                .field("kind", kind)
+                .finish(),
+            Self::Battery { millivolts } => f.debug_tuple("Battery").field(millivolts).finish(),
+            Self::ChipTemperature(value) => f.debug_tuple("ChipTemperature").field(value).finish(),
+            Self::Location(location) => f.debug_tuple("Location").field(location).finish(),
+            Self::SensorSetting { name, value } => f
+                .debug_struct("SensorSetting")
+                .field("name", name)
+                .field("value", &Hidden(value.len()))
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for Sender<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Contact(id, key) => f.debug_tuple("Contact").field(id).field(key).finish(),
+            Self::Client(id, key) => f.debug_tuple("Client").field(id).field(key).finish(),
+            Self::Claimed(name) => f.debug_tuple("Claimed").field(&Hidden(name.len())).finish(),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
+}
+
+impl fmt::Debug for DeliveryBody<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(bytes) => f.debug_tuple("Text").field(&Hidden(bytes.len())).finish(),
+            Self::RoomText { author, text } => f
+                .debug_struct("RoomText")
+                .field("author", author)
+                .field("text", &Hidden(text.len()))
+                .finish(),
+            Self::CommandReply(bytes) => f
+                .debug_tuple("CommandReply")
+                .field(&Hidden(bytes.len()))
+                .finish(),
+            Self::Port { port, bytes } => f
+                .debug_struct("Port")
+                .field("port", port)
+                .field("bytes", &Hidden(bytes.len()))
+                .finish(),
+            Self::ChannelData {
+                data_type,
+                port,
+                bytes,
+            } => f
+                .debug_struct("ChannelData")
+                .field("data_type", data_type)
+                .field("port", port)
+                .field("bytes", &Hidden(bytes.len()))
+                .finish(),
+            Self::Response { tag, bytes, more } => f
+                .debug_struct("Response")
+                .field("tag", tag)
+                .field("bytes", &Hidden(bytes.len()))
+                .field("more", more)
+                .finish(),
+            Self::Trace {
+                tag,
+                hash_size,
+                hashes,
+                snrs,
+            } => f
+                .debug_struct("Trace")
+                .field("tag", tag)
+                .field("hash_size", hash_size)
+                .field("hashes", hashes)
+                .field("snrs", snrs)
+                .finish(),
+            Self::Raw(bytes) => f.debug_tuple("Raw").field(&Hidden(bytes.len())).finish(),
+            Self::Discovered {
+                node_type,
+                key,
+                name,
+                position,
+                their_snr,
+            } => f
+                .debug_struct("Discovered")
+                .field("node_type", node_type)
+                .field("key", key)
+                .field("name", &Hidden(name.len()))
+                .field("position", position)
+                .field("their_snr", their_snr)
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for CommandReply<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandReply")
+            .field("to", &self.to)
+            .field("text", &Hidden(self.text.len()))
+            .field("framed", &self.framed)
+            .field("more", &self.more)
+            .finish()
+    }
+}
+
 /// Events that own their contents, so that hosts can save them and play them again.
+///
+/// **A recording holds passwords, keys and messages in clear.** Record only test data, never a
+/// node that somebody uses.
 #[cfg(feature = "record")]
 pub mod owned {
     use alloc::borrow::ToOwned;
     use alloc::string::String;
     use alloc::vec::Vec;
+    use core::fmt;
 
     use amigo_proto::{PathBuf, TraceHashSize};
     use amigo_radio::{Db, Dbm, Duration, RadioState};
@@ -812,8 +1081,9 @@ pub mod owned {
         SendToken, TimeSource, TxToken,
     };
 
-    /// See [`Event`].
-    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    /// See [`Event`]. `Debug` hides the contents, as it does there, but serialising does not:
+    /// **a recording holds passwords and keys in clear, so record only test data.**
+    #[derive(Clone, PartialEq, Serialize, Deserialize)]
     pub enum OwnedEvent {
         Received {
             link: Link,
@@ -862,11 +1132,12 @@ pub mod owned {
         },
         RadioState(RadioState),
         Power(PowerState),
+        ImageConfirmed,
         Tick,
     }
 
     /// See [`Body`].
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub enum OwnedBody {
         Text(Vec<u8>),
         Command(Vec<u8>),
@@ -922,7 +1193,7 @@ pub mod owned {
     }
 
     /// See [`TelemetryUpdate`].
-    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[derive(Clone, PartialEq, Serialize, Deserialize)]
     pub enum OwnedTelemetryUpdate {
         Set {
             channel: u8,
@@ -943,6 +1214,24 @@ pub mod owned {
             name: String,
             value: String,
         },
+    }
+
+    impl fmt::Debug for OwnedEvent {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.with(|event| event.fmt(f))
+        }
+    }
+
+    impl fmt::Debug for OwnedBody {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.borrow().fmt(f)
+        }
+    }
+
+    impl fmt::Debug for OwnedTelemetryUpdate {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.borrow().fmt(f)
+        }
     }
 
     impl From<Event<'_>> for OwnedEvent {
@@ -1000,6 +1289,7 @@ pub mod owned {
                 Event::Persisted { token, result } => Self::Persisted { token, result },
                 Event::RadioState(state) => Self::RadioState(state),
                 Event::Power(state) => Self::Power(state),
+                Event::ImageConfirmed => Self::ImageConfirmed,
                 Event::Tick => Self::Tick,
             }
         }
@@ -1069,6 +1359,7 @@ pub mod owned {
                 },
                 Self::RadioState(state) => Event::RadioState(*state),
                 Self::Power(state) => Event::Power(*state),
+                Self::ImageConfirmed => Event::ImageConfirmed,
                 Self::Tick => Event::Tick,
             };
             f(event)

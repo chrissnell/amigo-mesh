@@ -3,12 +3,15 @@
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
+use core::num::NonZeroU32;
 
 use amigo_proto::{
     AckCode, ChannelHash, NodeType, PacketHash, PathBuf, PublicKey, RegionKey, SharedSecret,
 };
 use amigo_radio::{Db, Dbm, Duration, Instant};
 
+use crate::event::CommandReply;
+use crate::limits::{COMMAND_PREFIX, MAX_COMMAND_REPLY};
 use crate::settings::Trial;
 
 // ---- Rows by number ----
@@ -16,7 +19,8 @@ use crate::settings::Trial;
 /// One use of a table row.
 ///
 /// The generation changes when the row is used again, so an old slot finds nothing, instead of
-/// what is there now.
+/// what is there now. It repeats after 65,536 uses of the row, and then a very old slot finds
+/// the wrong thing. So do not keep a slot for longer than the work it belongs to.
 #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "record", serde(bound = ""))]
 pub struct Slot<T> {
@@ -41,14 +45,6 @@ impl<T> Slot<T> {
 
     pub const fn generation(self) -> u16 {
         self.generation
-    }
-
-    /// The row, unless it is empty or in use for something else by now.
-    pub fn find(self, rows: &[Row<T>]) -> Option<&T> {
-        let row = rows.get(usize::from(self.index))?;
-        row.value
-            .as_ref()
-            .filter(|_| row.generation == self.generation)
     }
 }
 
@@ -81,19 +77,110 @@ impl<T> fmt::Debug for Slot<T> {
     }
 }
 
-/// Where a table keeps a row.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Row<T> {
-    /// Changes each time `value` is taken out.
-    pub generation: u16,
-    pub value: Option<T>,
+/// The memory for a table whose rows are named by [`Slot`].
+///
+/// The generations are apart from the values, because beside each value they would cost up to
+/// 8 bytes for each row.
+#[derive(Debug)]
+pub struct RowStore<T, const N: usize> {
+    generations: [u16; N],
+    values: [Option<T>; N],
 }
 
-impl<T> Row<T> {
-    pub const EMPTY: Self = Self {
-        generation: 0,
-        value: None,
-    };
+impl<T, const N: usize> RowStore<T, N> {
+    const ROWS_HAVE_NUMBERS: () = assert!(N <= 256, "the number of a row is one byte");
+
+    /// An empty table. More than 256 rows do not compile.
+    pub const fn new() -> Self {
+        let () = Self::ROWS_HAVE_NUMBERS;
+        Self {
+            generations: [0; N],
+            values: [const { None }; N],
+        }
+    }
+
+    pub const fn rows(&mut self) -> Rows<'_, T> {
+        Rows {
+            generations: &mut self.generations,
+            values: &mut self.values,
+        }
+    }
+}
+
+impl<T, const N: usize> Default for RowStore<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A table, without its size in the type.
+///
+/// A value leaves its row only through [`take`](Self::take) and [`put`](Self::put), and both
+/// change the generation. So no slot can find the next value in the row by mistake.
+#[derive(Debug)]
+pub struct Rows<'r, T> {
+    generations: &'r mut [u16],
+    values: &'r mut [Option<T>],
+}
+
+impl<T> Rows<'_, T> {
+    /// All rows, by number.
+    pub const fn values(&self) -> &[Option<T>] {
+        self.values
+    }
+
+    /// The slot of the value that is in a row now.
+    pub fn slot(&self, index: u8) -> Option<Slot<T>> {
+        let row = usize::from(index);
+        self.values.get(row)?.as_ref()?;
+        Some(Slot::new(index, *self.generations.get(row)?))
+    }
+
+    /// Every value with its slot.
+    pub fn iter(&self) -> impl Iterator<Item = (Slot<T>, &T)> {
+        (0..=u8::MAX)
+            .zip(self.generations.iter())
+            .zip(self.values.iter())
+            .filter_map(|((index, generation), value)| {
+                Some((Slot::new(index, *generation), value.as_ref()?))
+            })
+    }
+
+    /// The value, unless the row is empty or in use for something else by now.
+    pub fn get(&self, slot: Slot<T>) -> Option<&T> {
+        self.values
+            .get(self.current(slot)?)
+            .and_then(Option::as_ref)
+    }
+
+    /// See [`get`](Self::get). To put in another value, use [`put`](Self::put).
+    pub fn get_mut(&mut self, slot: Slot<T>) -> Option<&mut T> {
+        let row = self.current(slot)?;
+        self.values.get_mut(row).and_then(Option::as_mut)
+    }
+
+    /// Fills a row. What was in it is dropped. `None` if there is no such row.
+    pub fn put(&mut self, index: u8, value: T) -> Option<Slot<T>> {
+        if let Some(old) = self.slot(index) {
+            self.take(old);
+        }
+        *self.values.get_mut(usize::from(index))? = Some(value);
+        self.slot(index)
+    }
+
+    /// Empties a row, unless it is in use for something else by now.
+    pub fn take(&mut self, slot: Slot<T>) -> Option<T> {
+        let row = self.current(slot)?;
+        let value = self.values.get_mut(row)?.take()?;
+        let generation = self.generations.get_mut(row)?;
+        *generation = generation.wrapping_add(1);
+        Some(value)
+    }
+
+    fn current(&self, slot: Slot<T>) -> Option<usize> {
+        let row = usize::from(slot.index);
+        (self.generations.get(row) == Some(&slot.generation)).then_some(row)
+    }
 }
 
 /// An outgoing packet.
@@ -107,9 +194,35 @@ pub type ContactId = Slot<ContactEntry>;
 /// A client, for as long as it is in the table.
 pub type ClientId = Slot<ClientEntry>;
 
-/// Marks the slots of command replies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReplyText {}
+/// An answer to a text command, until it is read.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReplyText {
+    pub to: Origin,
+    pub text: ShortStr<{ ReplyText::MAX }>,
+    pub framed: bool,
+    pub more: bool,
+}
+
+impl ReplyText {
+    /// With the prefix that a reply repeats.
+    pub const MAX: usize = MAX_COMMAND_REPLY + COMMAND_PREFIX;
+
+    pub fn as_reply(&self) -> CommandReply<'_> {
+        CommandReply {
+            to: self.to,
+            text: self.text.as_str(),
+            framed: self.framed,
+            more: self.more,
+        }
+    }
+}
+
+/// Without the text, which can be a password.
+impl fmt::Debug for ReplyText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_reply().fmt(f)
+    }
+}
 
 /// The number of a contact's row. It names the record in storage, whoever is in the row.
 /// The contents are a [`ContactEntry`].
@@ -227,9 +340,17 @@ pub enum Origin {
     /// The firmware that this library is part of.
     Application,
     /// Over the mesh, logged in with MeshCore's admin password.
-    StockAdmin(ClientId),
+    StockAdmin {
+        client: ClientId,
+        /// Where it is logged in.
+        identity: IdentitySlot,
+    },
     /// Over the mesh, in a signed command.
-    Signed(SignerId),
+    Signed {
+        signer: SignerId,
+        /// Where the command was sent to. The signature covers it.
+        identity: IdentitySlot,
+    },
     /// The end of a trial that nobody confirmed.
     TrialRevert,
 }
@@ -237,7 +358,16 @@ pub enum Origin {
 impl Origin {
     /// Whether a mistake can cut off the one who made it.
     pub const fn is_remote(self) -> bool {
-        matches!(self, Self::StockAdmin(_) | Self::Signed(_))
+        matches!(self, Self::StockAdmin { .. } | Self::Signed { .. })
+    }
+
+    /// Whether it may change what belongs to one identity, such as its name, its passwords and
+    /// the rights of its clients. Being admin of one identity gives no rights over the other's.
+    pub fn may_change(self, slot: IdentitySlot) -> bool {
+        match self {
+            Self::StockAdmin { identity, .. } | Self::Signed { identity, .. } => identity == slot,
+            Self::Usb | Self::Application | Self::TrialRevert => true,
+        }
     }
 }
 
@@ -257,6 +387,23 @@ impl Port {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
 pub struct EpochSecs(pub u32);
+
+/// Seconds since start, rounded up. Never 0, so that an `Option` of it needs no more memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Uptime(NonZeroU32);
+
+impl Uptime {
+    /// Stays at its highest value after 136 years.
+    pub fn at(now: Instant) -> Self {
+        let seconds = now.as_micros().div_ceil(1_000_000);
+        let seconds = u32::try_from(seconds).unwrap_or(u32::MAX);
+        Self(NonZeroU32::new(seconds).unwrap_or(NonZeroU32::MIN))
+    }
+
+    pub const fn as_secs(self) -> u32 {
+        self.0.get()
+    }
+}
 
 /// Where the time came from. Compare with [`rank`](Self::rank).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -460,6 +607,8 @@ pub struct ContactEntry {
     pub path: Option<PathBuf>,
     pub node_type: NodeType,
     pub flags: ContactFlags,
+    /// Of the name, type and position that were saved last.
+    pub meta: MetaDigest,
     /// Time in the newest advert, by the contact's clock.
     pub last_advert: EpochSecs,
     /// Time in the newest request of an application, by the contact's clock.
@@ -467,6 +616,18 @@ pub struct ContactEntry {
     /// By our clock for outgoing timestamps, which never goes back, even over a restart.
     /// So this is also the order of eviction, oldest first.
     pub last_heard: EpochSecs,
+}
+
+/// The start of a SHA-256 hash over what an advert says about its sender. It shows whether an
+/// advert has something new, without reading storage. One change in 16 million is missed.
+///
+/// If the save fails, set it to [`NONE`](Self::NONE), so that the next advert is saved again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MetaDigest(pub [u8; 3]);
+
+impl MetaDigest {
+    /// Nothing was saved.
+    pub const NONE: Self = Self([0; 3]);
 }
 
 /// What a contact may do, and whether it may be evicted.
@@ -525,6 +686,16 @@ pub struct ClientEntry {
     pub last_request: EpochSecs,
     /// Like [`ContactEntry::last_heard`], and for the same use.
     pub last_active: EpochSecs,
+}
+
+/// The path to a client from before a new one, until the first packet along the new one has
+/// arrived. If it does not, this one is used again.
+///
+/// Only a few are kept. If there are more, the oldest new path counts as good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OldPath {
+    pub client: ClientId,
+    pub path: PathBuf,
 }
 
 /// MeshCore's permission byte (`ClientACL.h`).
@@ -606,19 +777,33 @@ pub struct TxRow {
     pub attempt: u8,
     /// Attempts that are still allowed after this one.
     pub attempts_left: u8,
-    /// Acknowledgements that end it, up to that of this attempt. Zero if there is none.
+    /// The next attempt may take another route: a path learned since, or a flood. If false, the
+    /// sender chose the route.
+    pub auto_route: bool,
+    pub expects: TxExpects,
+    /// Gives up then, from the sender's options.
+    pub deadline: Option<Uptime>,
+    /// Acknowledgements that end it, or the tags of a request, up to that of this attempt.
+    /// Zero if there is none.
     pub acks: [AckCode; 4],
-    /// The frame, or its plain text while in [`TxState::Preparing`].
-    pub bytes: FrameBytes,
+    /// The whole packet. In [`TxState::Preparing`], its header, region codes and path are
+    /// there already, with the final payload type, route and hash size. After them is the
+    /// payload before encryption or signing, and the region codes are still zero.
+    pub bytes: ShortBytes<{ amigo_radio::MAX_FRAME }>,
 }
 
 /// Where an outgoing packet is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxState {
     /// Waits for a shared secret or a signature.
-    Preparing,
+    Preparing {
+        /// For the state after this one.
+        not_before: Instant,
+    },
     Waiting {
         not_before: Instant,
+        /// Since when only the legal limit on the time on air holds it back.
+        blocked_since: Option<Uptime>,
     },
     /// Counts as failed if there is still no result at `give_up`.
     Transmitting {
@@ -637,6 +822,19 @@ pub enum TxOwner {
     Reply,
     Advert(IdentitySlot),
     Send(SendToken),
+}
+
+/// What ends a send well.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TxExpects {
+    /// That it was sent.
+    Nothing,
+    /// That a relay repeats it.
+    Echo,
+    /// An acknowledgement.
+    Ack,
+    /// An answer.
+    Reply,
 }
 
 /// A row that holds a shared secret.
@@ -658,20 +856,24 @@ pub enum RegionChoice {
     Named(RegionId),
 }
 
-/// The bytes of one packet.
+/// At most `N` bytes. `N` is at most 255. `Debug` shows only the length, because they can be
+/// a message.
 #[derive(Clone, PartialEq, Eq)]
-pub struct FrameBytes {
+pub struct ShortBytes<const N: usize> {
     len: u8,
-    bytes: [u8; amigo_radio::MAX_FRAME],
+    bytes: [u8; N],
 }
 
-impl FrameBytes {
-    /// `None` if it is longer than a radio can send.
-    pub fn new(frame: &[u8]) -> Option<Self> {
-        let mut bytes = [0; amigo_radio::MAX_FRAME];
-        bytes.get_mut(..frame.len())?.copy_from_slice(frame);
-        let len = u8::try_from(frame.len()).ok()?;
-        Some(Self { len, bytes })
+impl<const N: usize> ShortBytes<N> {
+    const FITS: () = assert!(N <= 255, "the length is one byte");
+
+    /// `None` if there are too many. They are never cut.
+    pub fn new(bytes: &[u8]) -> Option<Self> {
+        let () = Self::FITS;
+        let mut all = [0; N];
+        all.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        let len = u8::try_from(bytes.len()).ok()?;
+        Some(Self { len, bytes: all })
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -679,9 +881,9 @@ impl FrameBytes {
     }
 }
 
-impl fmt::Debug for FrameBytes {
+impl<const N: usize> fmt::Debug for ShortBytes<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "FrameBytes({} bytes)", self.len)
+        write!(f, "{} bytes", self.len)
     }
 }
 
@@ -696,7 +898,7 @@ pub struct RxRow {
     pub hash: PacketHash,
     pub snr: Db,
     pub rssi: Dbm,
-    pub frame: FrameBytes,
+    pub frame: ShortBytes<{ amigo_radio::MAX_FRAME }>,
 }
 
 /// What a received packet waits for.
@@ -706,6 +908,8 @@ pub enum RxWait {
     Until(Instant),
     /// The check of a signed command's signature.
     Command(SignerId),
+    /// The check of a contact's signature on its answer to a signed command of ours.
+    Answer(ContactId),
     /// The secret we share with a known node.
     Secret(PeerId),
     /// The secret we share with the sender of an anonymous request.
@@ -739,8 +943,7 @@ pub struct InboxRow {
     pub reply_limit: Option<u8>,
     /// Bytes of a name at the start of `data`.
     pub name_len: u8,
-    pub len: u8,
-    pub data: [u8; InboxRow::DATA],
+    pub data: ShortBytes<{ InboxRow::DATA }>,
 }
 
 impl InboxRow {
@@ -953,8 +1156,8 @@ pub struct SleepSnapshot {
     pub seen: [Option<SeenRow>; Self::SEEN],
     /// Time until the next local and flooded advert, by identity. `None` if turned off.
     pub adverts: [AdvertTimers; 2],
-    /// Of the settings or the default region.
-    pub trial: Option<TrialSnapshot>,
+    /// By [`TrialKind`]: radio, power, default region. All can run at once.
+    pub trials: [Option<TrialSnapshot>; 3],
     pub last_timestamp: EpochSecs,
 }
 
@@ -969,6 +1172,14 @@ pub struct AdvertTimers {
     pub flood: Option<Duration>,
 }
 
+/// What can be on trial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrialKind {
+    Radio,
+    Power,
+    DefaultRegion,
+}
+
 /// How far a running trial is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrialSnapshot {
@@ -976,4 +1187,25 @@ pub struct TrialSnapshot {
     pub left: Duration,
     /// Who has logged in during this trial, and must now also send a command.
     pub login: Option<ClientRow>,
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use std::format;
+
+    use super::*;
+
+    #[test]
+    fn keys_print_no_private_bytes() {
+        let keys = IdentityKeys {
+            private: [0xAB; 64],
+            public: PublicKey([0x11; 32]),
+        };
+        for text in [format!("{keys:?}"), format!("{keys:#?}")] {
+            assert!(text.contains("1111"), "{text}");
+            // As hex, and as the decimal numbers of a derived `Debug`.
+            assert!(!text.contains("ab") && !text.contains("171"), "{text}");
+        }
+    }
 }

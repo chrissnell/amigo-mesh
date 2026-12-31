@@ -9,7 +9,7 @@ use amigo_proto::PathHashSize;
 use amigo_radio::{Dbm, Duration, Hertz, LoraParams};
 
 use crate::config::{BoardLimits, EndpointKind, NodeConfig, Profile};
-use crate::event::RecordKey;
+use crate::event::{Hidden, RecordKey};
 use crate::types::{EpochSecs, IdentitySlot, Origin, ShortStr, StoredPassword};
 
 /// All settings of a node.
@@ -78,7 +78,7 @@ pub struct Settings {
 
     /// Saved in a record of its own, [`RecordKey::Access`].
     pub access: AccessSettings,
-    /// From the application's code, and never saved.
+    /// Never saved.
     pub rules: Rules,
 }
 
@@ -138,7 +138,7 @@ impl Passwords {
     }
 }
 
-/// What the application's code says about settings.
+/// What settings must agree with. Only the last can change while the node runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
 pub struct Rules {
@@ -146,15 +146,19 @@ pub struct Rules {
     pub relay_allowed: bool,
     pub sleeps: bool,
     pub board: BoardLimits,
+    /// The running firmware will not be replaced by the one before it at the next start. Until
+    /// then, nothing that needs a restart is accepted over the mesh.
+    pub image_confirmed: bool,
 }
 
-impl From<&NodeConfig> for Rules {
-    fn from(config: &NodeConfig) -> Self {
+impl Rules {
+    pub const fn new(config: &NodeConfig, image_confirmed: bool) -> Self {
         Self {
             profile: config.profile,
             relay_allowed: config.relay_allowed,
             sleeps: config.sleeps,
             board: config.board,
+            image_confirmed,
         }
     }
 }
@@ -293,7 +297,7 @@ macro_rules! settings {
         ///
         /// Whole numbers have the type that parsing a command gives, so that none is cut
         /// before it is checked.
-        #[derive(Clone, Copy, Debug, PartialEq)]
+        #[derive(Clone, Copy, PartialEq)]
         #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
         pub enum SettingOf<S> {
             $($(#[$doc])* $name($($ty),+),)+
@@ -312,11 +316,41 @@ macro_rules! settings {
             pub const ALL: &'static [Self] = &[$(Self::$name,)+ $(Self::$tname,)+];
         }
 
+        /// Without passwords.
+        impl<S: AsRef<str>> fmt::Debug for SettingOf<S> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self {
+                    $(Self::$name($($arg),+) => {
+                        f.debug_tuple(stringify!($name))$(.field($arg))+.finish()
+                    })+
+                    $(Self::$tname(slot, text) => {
+                        let mut out = f.debug_tuple(stringify!($tname));
+                        out.field(slot);
+                        if self.key().is_password() {
+                            out.field(&Hidden(text.as_ref().len())).finish()
+                        } else {
+                            out.field(&text.as_ref()).finish()
+                        }
+                    })+
+                }
+            }
+        }
+
         impl<S> SettingOf<S> {
             pub const fn key(&self) -> SettingKey {
                 match self {
                     $(Self::$name(..) => SettingKey::$name,)+
                     $(Self::$tname(..) => SettingKey::$tname,)+
+                }
+            }
+
+            /// The identity that it belongs to. `None` if it is for the whole node.
+            pub const fn identity(&self) -> Option<IdentitySlot> {
+                match self {
+                    Self::AdvertInterval(slot, _)
+                    | Self::FloodAdvertInterval(slot, _)
+                    $(| Self::$tname(slot, _))+ => Some(*slot),
+                    _ => None,
                 }
             }
 
@@ -390,6 +424,13 @@ settings! {
 pub type Setting<'a> = SettingOf<&'a str>;
 
 impl SettingKey {
+    pub const fn is_password(self) -> bool {
+        matches!(
+            self,
+            Self::AdminPassword | Self::GuestPassword | Self::ReadOnlyPassword
+        )
+    }
+
     /// The record that this setting is saved in.
     pub const fn record(self) -> RecordKey {
         match self {
@@ -429,10 +470,13 @@ pub enum SettingsError {
     UsbOnly(SettingKey),
     /// A login with a password is not enough.
     SignatureNeeded(SettingKey),
-    /// Only the application, or also USB.
+    /// Only the application or USB can change it.
     NotOverMesh(SettingKey),
-    /// Only in the application's code.
     ApplicationOnly(SettingKey),
+    /// It belongs to this node's other identity, where the sender has no rights.
+    OtherIdentity(SettingKey),
+    /// It needs a restart, which would also bring back the firmware from before the update.
+    ImageUnconfirmed(SettingKey),
     /// The board cannot do this.
     Unsupported(SettingKey),
     Relay(RelayRefusal),
@@ -453,6 +497,10 @@ impl fmt::Display for SettingsError {
             Self::SignatureNeeded(key) => write!(f, "{key:?} needs USB or a signed command"),
             Self::NotOverMesh(key) => write!(f, "{key:?} cannot be changed over the mesh"),
             Self::ApplicationOnly(key) => write!(f, "{key:?} is set by the application"),
+            Self::OtherIdentity(key) => write!(f, "{key:?} belongs to the other identity"),
+            Self::ImageUnconfirmed(key) => {
+                write!(f, "{key:?} must wait until the new firmware is confirmed")
+            }
             Self::Unsupported(key) => write!(f, "this board does not have {key:?}"),
             Self::Relay(refusal) => refusal.fmt(f),
             Self::TwoRecords => f.write_str("these settings cannot be changed together"),
@@ -646,7 +694,13 @@ impl Settings {
         origin: Origin,
     ) -> Result<Applied, SettingsError> {
         let key = change.key();
-        Self::check_origin(key, origin)?;
+        if change
+            .identity()
+            .is_some_and(|slot| !origin.may_change(slot))
+        {
+            return Err(SettingsError::OtherIdentity(key));
+        }
+        self.check_origin(key, origin)?;
         let mut applied = Applied::Now;
         match *change {
             SettingOf::Frequency(frequency) => {
@@ -772,11 +826,14 @@ impl Settings {
         Ok(applied)
     }
 
-    fn check_origin(key: SettingKey, origin: Origin) -> Result<(), SettingsError> {
+    fn check_origin(&self, key: SettingKey, origin: Origin) -> Result<(), SettingsError> {
         match key {
             SettingKey::Frequency if origin.is_remote() => Err(SettingsError::NotOverMesh(key)),
+            SettingKey::Radio if origin.is_remote() && !self.rules.image_confirmed => {
+                Err(SettingsError::ImageUnconfirmed(key))
+            }
             SettingKey::KeyExport if origin.is_remote() => Err(SettingsError::UsbOnly(key)),
-            SettingKey::StockAdmin if matches!(origin, Origin::StockAdmin(_)) => {
+            SettingKey::StockAdmin if matches!(origin, Origin::StockAdmin { .. }) => {
                 Err(SettingsError::SignatureNeeded(key))
             }
             SettingKey::SafeMode if origin != Origin::Application => {

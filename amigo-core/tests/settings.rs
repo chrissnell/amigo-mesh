@@ -15,8 +15,22 @@ use proptest::prelude::*;
 
 const ENDPOINT: IdentitySlot = IdentitySlot::Endpoint;
 const RELAY: IdentitySlot = IdentitySlot::Relay;
-const ADMIN: Origin = Origin::StockAdmin(Slot::new(0, 0));
-const SIGNED: Origin = Origin::Signed(SignerId(0));
+const ADMIN: Origin = admin_of(RELAY);
+const SIGNED: Origin = signed_to(RELAY);
+
+const fn admin_of(identity: IdentitySlot) -> Origin {
+    Origin::StockAdmin {
+        client: Slot::new(0, 0),
+        identity,
+    }
+}
+
+const fn signed_to(identity: IdentitySlot) -> Origin {
+    Origin::Signed {
+        signer: SignerId(0),
+        identity,
+    }
+}
 
 const LORA: LoraParams = LoraParams {
     bandwidth: Hertz(62_500),
@@ -40,6 +54,7 @@ fn rules(profile: Profile) -> Rules {
             fem_tx_gain: true,
             adc_multiplier: true,
         },
+        image_confirmed: true,
     }
 }
 
@@ -512,7 +527,8 @@ fn passwords_must_differ() {
         );
     }
     // The other identity is another node to the outside.
-    set(&mut s, SettingOf::GuestPassword(ENDPOINT, "one"), ADMIN).unwrap();
+    let other = SettingOf::GuestPassword(ENDPOINT, "one");
+    set(&mut s, other, admin_of(ENDPOINT)).unwrap();
 
     s.apply(SettingsChange(&[admin("two"), guest("one")]), Origin::Usb)
         .expect("exchanged in one step");
@@ -740,6 +756,112 @@ fn only_less_power_is_a_trial() {
     assert_eq!(set(&mut s, power(22), ADMIN), Ok(Applied::Now));
     assert_eq!(s.power_trial, None);
     assert!(s.radio_trial.is_some());
+}
+
+/// Undoing it must not be on trial itself, although it can also lower the power.
+#[test]
+fn reverting_a_power_trial_ends_it() {
+    let mut s = repeater();
+    set(&mut s, SettingOf::TxPower(Dbm::from_whole(10)), ADMIN).unwrap();
+    let old = s.power_trial.unwrap().old;
+    let revert = SettingOf::TxPower(old);
+    assert_eq!(set(&mut s, revert, Origin::TrialRevert), Ok(Applied::Now));
+    assert_eq!((s.tx_power, s.power_trial), (old, None));
+
+    let lower = SettingOf::TxPower(Dbm::from_whole(5));
+    assert_eq!(set(&mut s, lower, Origin::TrialRevert), Ok(Applied::Now));
+    assert_eq!(s.power_trial, None);
+}
+
+/// `CommonRadioPrefs.cpp:64`, with a board that could do more.
+#[test]
+fn frequency_range_is_that_of_stock() {
+    let mut rules = rules(Profile::Repeater);
+    rules.board.min_frequency = Hertz(100_000_000);
+    rules.board.max_frequency = Hertz(4_000_000_000);
+    let mut s = Settings::new(rules);
+    let (min, max) = (150_000_000, 2_500_000_000);
+    assert_eq!(s.frequency_range(), (Hertz(min), Hertz(max)));
+    for (hertz, good) in [(min, true), (max, true), (min - 1, false), (max + 1, false)] {
+        for setting in [
+            SettingOf::Frequency(Hertz(hertz)),
+            SettingOf::Radio(Hertz(hertz), LORA),
+        ] {
+            assert_eq!(
+                set(&mut s, setting, Origin::Usb).is_ok(),
+                good,
+                "{setting:?}"
+            );
+        }
+    }
+}
+
+/// The two identities of a node are two nodes to the outside, each with its own admins.
+#[test]
+fn admin_of_one_identity_cannot_change_the_other() {
+    let combined = Settings::new(rules(Profile::Combined(EndpointKind::Sensor)));
+    let of = |slot| {
+        [
+            SettingOf::Name(slot, "n"),
+            SettingOf::OwnerInfo(slot, "o"),
+            SettingOf::AdminPassword(slot, "a"),
+            SettingOf::GuestPassword(slot, "g"),
+            SettingOf::ReadOnlyPassword(slot, "r"),
+            SettingOf::AdvertInterval(slot, 60),
+            SettingOf::FloodAdvertInterval(slot, 3),
+        ]
+    };
+    let own: Vec<_> = of(RELAY).iter().map(SettingOf::key).collect();
+    for key in SettingKey::ALL {
+        let slot = edges(*key).0[0].identity();
+        assert_eq!(slot.is_some(), own.contains(key), "{key:?}");
+    }
+    for (mine, other) in [(ENDPOINT, RELAY), (RELAY, ENDPOINT)] {
+        for origin in [admin_of(mine), signed_to(mine)] {
+            for setting in of(other) {
+                let mut s = combined.clone();
+                assert_eq!(
+                    set(&mut s, setting, origin),
+                    Err(SettingsError::OtherIdentity(setting.key())),
+                    "{setting:?} {origin:?}"
+                );
+                // Hidden in a group, it takes the whole group with it.
+                let group = [SettingOf::Name(mine, "x"), SettingOf::Name(other, "x")];
+                assert!(s.apply(SettingsChange(&group), origin).is_err());
+                assert_eq!(s, combined);
+            }
+            for setting in of(mine) {
+                assert!(set(&mut combined.clone(), setting, origin).is_ok());
+            }
+            // Those of the whole node are open to the admin of either.
+            assert!(set(&mut combined.clone(), SettingOf::Cad(true), origin).is_ok());
+        }
+        for origin in [Origin::Usb, Origin::Application] {
+            for setting in of(other) {
+                assert!(set(&mut combined.clone(), setting, origin).is_ok());
+            }
+        }
+    }
+}
+
+#[test]
+fn remote_radio_change_waits_for_a_confirmed_image() {
+    let mut s = repeater();
+    s.rules.image_confirmed = false;
+    let before = s.clone();
+    for origin in [ADMIN, SIGNED] {
+        assert_eq!(
+            set(&mut s, radio(9).0, origin),
+            Err(SettingsError::ImageUnconfirmed(SettingKey::Radio))
+        );
+        assert_eq!(s, before);
+        // This needs no restart.
+        let power = SettingOf::TxPower(Dbm::from_whole(10));
+        assert_eq!(set(&mut s.clone(), power, origin), Ok(Applied::Trial));
+    }
+    assert!(set(&mut s.clone(), radio(9).0, Origin::Usb).is_ok());
+    s.rules.image_confirmed = true;
+    assert_eq!(set(&mut s, radio(9).0, ADMIN), Ok(Applied::Trial));
 }
 
 proptest! {
