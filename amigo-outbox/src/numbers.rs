@@ -4,19 +4,24 @@
 //! power cut can lose it. Each reservation is written twice, because a damaged item is
 //! skipped without a word, and the one before it would give numbers out again.
 
+use amigo_pages::{Append, Step};
 use embedded_storage_async::nor_flash::{MultiwriteNorFlash, NorFlash};
 
 use crate::Error;
-use crate::page::{self, Append, Place, Step};
+use crate::format::Page;
 
 /// Numbers reserved at a time.
 pub const BLOCK: u32 = 64;
 /// Pages used here.
 pub const PAGES: u32 = 2;
 
+/// Length of an entry.
+const ENTRY: u16 = 4;
+
 #[derive(Debug)]
 pub struct Numbers {
-    places: [Place; PAGES as usize],
+    pages: [Page; PAGES as usize],
+    starts: [u32; PAGES as usize],
     /// Which page has the highest reservation.
     active: Option<usize>,
     next: u32,
@@ -26,14 +31,10 @@ pub struct Numbers {
 
 impl Numbers {
     pub fn new<F: NorFlash>(start: u32) -> Self {
-        let place = |start| Place {
-            start,
-            tail: 0,
-            limit: 4,
-            oversized: None,
-        };
+        let starts = [start, start + F::ERASE_SIZE as u32];
         Self {
-            places: [place(start), place(start + F::ERASE_SIZE as u32)],
+            starts,
+            pages: starts.map(|start| Page::restore(start, 0, ENTRY)),
             active: None,
             next: 1,
             limit: 1,
@@ -48,9 +49,10 @@ impl Numbers {
     ) -> Result<Option<u32>, Error<F::Error>> {
         self.active = None;
         let mut highest = None;
-        for (index, place) in self.places.iter_mut().enumerate() {
-            place.tail = page::find_tail(flash, place.start).await?;
-            page::visit(flash, place, buffer, |item| {
+        let pages = self.starts.iter().zip(&mut self.pages);
+        for (index, (start, page)) in pages.enumerate() {
+            *page = Page::load(flash, *start, ENTRY).await?;
+            page.visit(flash, buffer, |item| {
                 let limit = item.try_into().ok().map(u32::from_le_bytes);
                 if limit > highest {
                     highest = limit;
@@ -90,20 +92,11 @@ impl Numbers {
 
     /// Whether the flash can still erase, tried on the page that is not needed.
     pub async fn can_erase<F: MultiwriteNorFlash>(&mut self, flash: &mut F) -> bool {
-        let spare = match self.active {
-            Some(0) => self.places.last_mut(),
-            Some(_) => self.places.first_mut(),
-            None => None,
-        };
-        let Some(place) = spare else {
-            return false;
-        };
-        let end = place.start + F::ERASE_SIZE as u32;
-        let erased = flash.erase(place.start, end).await.is_ok();
-        if erased {
-            place.tail = 0;
+        match self.active {
+            Some(0) => self.erase(flash, 1).await.is_ok(),
+            Some(_) => self.erase(flash, 0).await.is_ok(),
+            None => false,
         }
-        erased
     }
 
     async fn reserve<F: MultiwriteNorFlash>(
@@ -125,21 +118,27 @@ impl Numbers {
         };
         let mut error = Error::NotWritten;
         for index in candidates.into_iter().flatten() {
-            let Some(place) = self.places.get_mut(index) else {
-                continue;
-            };
-            let end = place.start + F::ERASE_SIZE as u32;
-            if let Err(cause) = flash.erase(place.start, end).await {
-                error = Error::Flash(cause);
+            if let Err(cause) = self.erase(flash, index).await {
+                error = cause;
                 continue;
             }
-            place.tail = 0;
             if self.write(flash, index, limit).await? {
                 self.active = Some(index);
                 return Ok(());
             }
         }
         Err(error)
+    }
+
+    async fn erase<F: MultiwriteNorFlash>(
+        &mut self,
+        flash: &mut F,
+        index: usize,
+    ) -> Result<(), Error<F::Error>> {
+        if let (Some(start), Some(page)) = (self.starts.get(index), self.pages.get_mut(index)) {
+            *page = Page::erase(flash, *start, ENTRY).await?;
+        }
+        Ok(())
     }
 
     /// False if the page has no room, or did not take it.
@@ -149,11 +148,11 @@ impl Numbers {
         index: usize,
         limit: u32,
     ) -> Result<bool, Error<F::Error>> {
-        let Some(place) = self.places.get_mut(index) else {
+        let Some(page) = self.pages.get_mut(index) else {
             return Ok(false);
         };
         for _ in 0..2 {
-            if page::append(flash, place, &limit.to_le_bytes()).await? == Append::Failed {
+            if page.append(flash, &limit.to_le_bytes()).await? == Append::Failed {
                 return Ok(false);
             }
         }

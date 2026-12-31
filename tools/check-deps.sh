@@ -24,6 +24,7 @@ check amigo-proto '' "$platform"
 check amigo-radio '' "$platform"
 check amigo-core 'amigo-proto|amigo-radio' "$platform"
 check amigo-sx126x 'amigo-radio' "$platform"
-check amigo-outbox '' '^esp-'
+check amigo-pages '' "$platform"
+check amigo-outbox 'amigo-pages' '^esp-'
 
 [[ $failed -eq 0 ]] && echo "dependency directions: ok"

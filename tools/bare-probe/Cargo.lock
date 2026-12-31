@@ -31,8 +31,17 @@ dependencies = [
 name = "amigo-outbox"
 version = "0.1.0"
 dependencies = [
+ "amigo-pages",
  "embedded-storage-async",
  "heapless",
+ "sequential-storage",
+]
+
+[[package]]
+name = "amigo-pages"
+version = "0.1.0"
+dependencies = [
+ "embedded-storage-async",
  "sequential-storage",
 ]
 
