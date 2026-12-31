@@ -12,8 +12,8 @@ use sequential_storage::queue::{QueueConfig, QueueStorage};
 
 const PAGES: usize = 4;
 const RANGE: Range<u32> = 0..(PAGES * SECTOR_SIZE) as u32;
-/// Records waiting at any time. They fill about two pages.
-const WAITING: u32 = 70;
+/// Records of [`record`] that fit one page.
+const PER_PAGE: u32 = 37;
 
 fn record(n: u32) -> Vec<u8> {
     [n.to_le_bytes(); 25].concat()
@@ -43,14 +43,10 @@ fn all(flash: &mut MockFlash) -> Result<Vec<u32>, Error<MockError>> {
 }
 
 fn pop_one(flash: &mut MockFlash, n: u32) -> Result<(), Error<MockError>> {
-    pop(flash).map(|popped| assert_eq!(popped, Some(n - WAITING)))
+    pop(flash).map(|popped| assert_eq!(popped, Some(n)))
 }
 
-fn push_one(flash: &mut MockFlash, n: u32) -> Result<(), Error<MockError>> {
-    push(flash, n)
-}
-
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 struct Outcomes {
     cuts: u32,
     waiting_record_lost: u32,
@@ -62,53 +58,98 @@ struct Outcomes {
     impossible_writes: u32,
 }
 
+/// With two pages of records waiting, a read passes the last record of a page long before the
+/// page is needed, and erases it.
 #[test]
-fn cut_erase_can_lose_records_and_block_the_queue() {
-    let mut flash = MockFlash::new(PAGES * SECTOR_SIZE, 1);
-    let mut outcomes = Outcomes::default();
-    let seeds =
-        std::env::var("AMIGO_OUTBOX_SEEDS").map_or(200, |n| 200 * n.parse::<u64>().unwrap());
-    for n in 0..WAITING {
-        push(&mut flash, n).unwrap();
-    }
-    for n in WAITING..WAITING + 300 {
-        // A page is erased by a push that needs it, or by a read that passes its last record.
-        for erases_in in [pop_one, push_one] {
-            let before = flash.clone();
-            erases_in(&mut flash, n).unwrap();
-            let steps = flash.stats().steps - before.stats().steps;
-            if flash.stats().erases == before.stats().erases {
-                continue;
-            }
-            for (step, seed) in (0..steps).flat_map(|step| (0..seeds).map(move |seed| (step, seed)))
-            {
-                let mut cut = before.clone();
-                cut.reseed(seed);
-                cut.cut_power_at(Cut::Step(step));
-                erases_in(&mut cut, n).unwrap_err();
-                if cut.interrupted().unwrap().0 != Operation::Erase {
-                    break;
-                }
-                cut.power_on();
-                check(cut, n, &mut outcomes);
-            }
-        }
-    }
-    println!("{outcomes:?}");
+fn cut_erase_in_a_read_can_lose_records_and_block_the_queue() {
+    let (outcomes, [in_pop, in_push]) = cut_every_erase(70);
+    assert!(in_pop > 0 && in_push == 0, "{in_pop} {in_push}");
     assert!(outcomes.new_record_lost > 0);
     assert!(outcomes.refuses_every_push > 0);
     assert!(outcomes.impossible_writes > 0);
 }
 
-fn check(mut flash: MockFlash, n: u32, outcomes: &mut Outcomes) {
+/// With three pages and one record waiting, a push needs the page whose last record was just
+/// taken.
+#[test]
+fn cut_erase_in_a_push_can_lose_records() {
+    let (outcomes, [in_pop, in_push]) = cut_every_erase(3 * PER_PAGE + 1);
+    assert!(in_pop == 0 && in_push > 0, "{in_pop} {in_push}");
+    assert!(outcomes.new_record_lost > 0);
+}
+
+/// Keeps `waiting` records in the queue while it goes around, and interrupts each erase. Also
+/// returns how many erases there were in reads and in pushes.
+fn cut_every_erase(waiting: u32) -> (Outcomes, [u64; 2]) {
+    let mut flash = MockFlash::new(PAGES * SECTOR_SIZE, 1);
+    let mut outcomes = Outcomes::default();
+    let seeds =
+        std::env::var("AMIGO_OUTBOX_SEEDS").map_or(200, |n| 200 * n.parse::<u64>().unwrap());
+    for n in 0..waiting {
+        push(&mut flash, n).unwrap();
+    }
+    let mut erases = [0; 2];
+    for n in waiting..waiting + 300 {
+        // Waiting before and after both operations.
+        let (oldest, newest) = (n - waiting + 1, n);
+        let pop = (pop_one as fn(&mut _, _) -> _, n - waiting);
+        for ((operation, n), erases) in [pop, (push, n)].into_iter().zip(&mut erases) {
+            let before = flash.clone();
+            operation(&mut flash, n).unwrap();
+            let steps = flash.stats().steps - before.stats().steps;
+            if flash.stats().erases == before.stats().erases {
+                continue;
+            }
+            *erases += flash.stats().erases - before.stats().erases;
+            let mut uncut = Outcomes::default();
+            check(flash.clone(), oldest..newest, &mut uncut);
+            assert_eq!(
+                uncut,
+                Outcomes {
+                    cuts: 1,
+                    ..Outcomes::default()
+                }
+            );
+            for step in 0..steps {
+                for seed in 0..seeds {
+                    let mut cut = before.clone();
+                    cut.reseed(seed);
+                    cut.cut_power_at(Cut::Step(step));
+                    operation(&mut cut, n).unwrap_err();
+                    if cut.interrupted().unwrap().0 != Operation::Erase {
+                        // Every seed interrupts the same step, so go on with the next one.
+                        break;
+                    }
+                    cut.power_on();
+                    check(cut, oldest..newest, &mut outcomes);
+                }
+            }
+        }
+    }
+    println!("{outcomes:?}");
+    assert_eq!(
+        u64::from(outcomes.cuts),
+        flash.stats().erases * seeds,
+        "every erase"
+    );
+    (outcomes, erases)
+}
+
+/// `None` if what an erase left looks like a record that is longer than the buffer.
+fn readable<T>(result: Result<T, Error<MockError>>) -> Option<T> {
+    match result {
+        Err(Error::BufferTooSmall(_)) => None,
+        result => Some(result.unwrap()),
+    }
+}
+
+fn check(mut flash: MockFlash, waiting: Range<u32>, outcomes: &mut Outcomes) {
     outcomes.cuts += 1;
-    let waiting: Vec<u32> = (n + 1 - WAITING..n).collect();
-    let Ok(found) = all(&mut flash) else {
-        // What the erase left looks like a record that is longer than the buffer.
+    let Some(found) = readable(all(&mut flash)) else {
         outcomes.refuses_to_read += 1;
         return;
     };
-    if waiting.iter().any(|n| !found.contains(n)) {
+    if waiting.clone().any(|n| !found.contains(&n)) {
         outcomes.waiting_record_lost += 1;
     }
 
@@ -120,13 +161,21 @@ fn check(mut flash: MockFlash, n: u32, outcomes: &mut Outcomes) {
     }
     if accepted.is_empty() {
         outcomes.refuses_every_push += 1;
-        // Taking everything out makes it work again.
-        while pop(&mut flash).unwrap().is_some() {}
-        push(&mut flash, 0).unwrap();
+        // Taking everything out makes it work again, if that is possible.
+        loop {
+            match readable(pop(&mut flash)) {
+                Some(Some(_)) => {}
+                Some(None) => break push(&mut flash, 0).unwrap(),
+                None => break outcomes.refuses_to_read += 1,
+            }
+        }
         return;
     }
-    let found = all(&mut flash).unwrap();
-    if waiting.iter().any(|n| !found.contains(n)) {
+    let Some(found) = readable(all(&mut flash)) else {
+        outcomes.refuses_to_read += 1;
+        return;
+    };
+    if waiting.clone().any(|n| !found.contains(&n)) {
         outcomes.waiting_record_lost_later += 1;
     }
     if accepted.iter().any(|n| !found.contains(n)) {
