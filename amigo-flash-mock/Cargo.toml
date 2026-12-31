@@ -1,0 +1,19 @@
+[package]
+name = "amigo-flash-mock"
+description = "Simulated NOR flash with power cuts and faults"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+embedded-storage-async.workspace = true
+
+[dev-dependencies]
+embassy-futures.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

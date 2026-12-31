@@ -1,0 +1,20 @@
+[package]
+name = "amigo-sx126x"
+description = "Async driver for Semtech SX1261 and SX1262 radios"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+amigo-radio.workspace = true
+embedded-hal.workspace = true
+embedded-hal-async.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
