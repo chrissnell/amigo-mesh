@@ -115,6 +115,7 @@ dependencies = [
 name = "amigo-radio"
 version = "0.1.0"
 dependencies = [
+ "amigo-stock",
  "embedded-hal-async",
  "proptest",
  "serde",
