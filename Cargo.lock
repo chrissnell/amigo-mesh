@@ -62,6 +62,7 @@ dependencies = [
  "embassy-futures",
  "embedded-storage-async",
  "proptest",
+ "sequential-storage",
 ]
 
 [[package]]
