@@ -4,7 +4,7 @@
 mod common;
 
 use amigo_flash_mock::{Cut, Fault, Operation, SECTOR_SIZE};
-use amigo_outbox::{DropOldest, FullPolicy, RefuseNew, ThinOlder};
+use amigo_outbox::{DropOldest, FullPolicy, RecordInfo, RefuseNew, ThinOlder};
 use common::*;
 
 const RECORD: usize = 300;
@@ -185,6 +185,93 @@ fn numbers_with_one_bad_page() {
         pair.compare(None);
         assert!(pair.flash.get().erase_counts()[1 - bad as usize] > 2);
     }
+}
+
+/// Keeps every other record by its number, so a restart does not change what is kept.
+#[derive(Debug, Clone)]
+struct KeepEven;
+
+impl FullPolicy for KeepEven {
+    fn keep(&mut self, info: &RecordInfo) -> bool {
+        info.seq.0.is_multiple_of(2)
+    }
+}
+
+/// An outbox whose next push thins.
+fn before_thinning<P: FullPolicy + Clone>(policy: P, pages: usize, op: &Op) -> Pair<P> {
+    let mut pair = Pair::new(pages, policy);
+    loop {
+        let mut next = pair.fork();
+        next.apply(op).unwrap();
+        if next.stats().removed > 0 {
+            pair.compare(None);
+            return pair;
+        }
+        pair.apply(op).unwrap();
+    }
+}
+
+/// The power fails again and again while records are copied out of the oldest page. Returns how
+/// many records were removed in the end.
+fn cut_while_copying<P: FullPolicy + Clone>(
+    start: &Pair<P>,
+    len: usize,
+    cuts: u32,
+    seed: u64,
+) -> u32 {
+    let mut random = Random(seed);
+    let op = Op::Push(len);
+    let mut pair = start.fork();
+    for _ in 0..cuts {
+        let steps = {
+            let mut next = pair.fork();
+            let before = next.flash.get().stats().steps;
+            next.apply(&op).unwrap();
+            next.flash.get().stats().steps - before
+        };
+        // The first record copied is interrupted, or what is written before it.
+        let cut = random.below(steps.min(len as u64 / 4 + 20));
+        pair.flash.change().reseed(random.below(u64::MAX));
+        pair.flash.change().cut_power_at(Cut::Step(cut));
+        pair.apply(&op).unwrap_err();
+        pair.flash.change().power_on();
+        pair.restart().unwrap();
+        // Every record is waiting, or counted as removed.
+        pair.compare(Some(&op));
+    }
+    pair.run(&op);
+    let removed = pair.stats().removed;
+
+    // It is not blocked, and each page can be used again.
+    let pushes = pair.flash.get().bytes().len() / len;
+    for _ in 0..pushes {
+        pair.apply(&op).unwrap();
+    }
+    pair.run(&Op::Reopen);
+    assert_eq!(pair.flash.get().stats().impossible_words, 0);
+    removed
+}
+
+/// Repeated cuts neither block the outbox nor lose a record without counting it. But more records
+/// are removed than without cuts: `ThinOlder` chooses anew from those not copied yet, and each
+/// interrupted copy uses up room. This prints how many.
+#[test]
+fn many_cuts_while_copying_do_not_block() {
+    fn run<P: FullPolicy + Clone>(policy: P, name: &str) {
+        for (pages, len) in [(4, 40), (4, 300), (6, 300)] {
+            let start = before_thinning(policy.clone(), pages, &Op::Push(len));
+            for cuts in [0, 1, 5, 40] {
+                let runs = if cuts == 0 { 1 } else { seeds(1) };
+                let removed: u32 = (0..runs)
+                    .map(|seed| cut_while_copying(&start, len, cuts, seed))
+                    .sum();
+                let mean = f64::from(removed) / runs as f64;
+                println!("{name}, {pages} pages, {len} bytes, {cuts} cuts: {mean:.1} removed");
+            }
+        }
+    }
+    run(ThinOlder::new(), "ThinOlder");
+    run(KeepEven, "KeepEven");
 }
 
 /// Random operations, with cuts at random moments, also while recovering from a cut.

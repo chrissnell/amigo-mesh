@@ -1,7 +1,7 @@
 use crate::WORD;
 
 /// Says that a page is in use. It is written twice, after the erase of the page has finished. So
-/// a page that has one was erased completely before it was filled. Its next erase may have been
+/// a page that has one was erased completely before anything was written to it. Its next erase may have been
 /// interrupted before it reached the head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Head {
