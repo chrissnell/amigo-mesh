@@ -6,4 +6,5 @@ pub mod flash;
 pub mod gate;
 pub mod layout;
 pub mod probe;
+pub mod queue;
 pub mod record;
