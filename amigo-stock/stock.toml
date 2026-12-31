@@ -1,0 +1,53 @@
+# The sources of the stock programs. The build fetches exactly these commits into target/stock-src/
+# and refuses to use a modified copy.
+
+[meshcore.current]
+release = "v1.19.0"
+url = "https://github.com/meshcore-dev/MeshCore.git"
+commit = "0ec908371c9e3e6c9244edff323990cfcf794a88"
+licence = "MIT"
+
+[meshcore.previous]
+release = "v1.18.0"
+url = "https://github.com/meshcore-dev/MeshCore.git"
+commit = "81dbae592ffad40b4212bc0b37e82b38da08f4bc"
+licence = "MIT"
+
+[library.radiolib]
+release = "7.8.1"
+url = "https://github.com/jgromes/RadioLib.git"
+commit = "2325a38a89dd0f0e402c19f67fe910111da1e246"
+licence = "MIT"
+
+# Its library.json has said 0.4.0 since 2022, and it has no tag for that.
+[library.crypto]
+release = "0.4.0"
+url = "https://github.com/rweather/arduinolibs.git"
+commit = "37a76b8f7516568e1c575b6dc9268da1ccaac6b6"
+licence = "MIT"
+
+[library.cayennelpp]
+release = "1.6.1"
+url = "https://github.com/ElectronicCats/CayenneLPP.git"
+commit = "8ac5a60863c396fd412e68a64f7f935b7422ddd7"
+licence = "MIT"
+
+[library.rtclib]
+release = "2.1.4"
+url = "https://github.com/adafruit/RTClib.git"
+commit = "5298434167b770c4602661d682e3b340d565073f"
+licence = "MIT"
+
+# Used by CayenneLPP.
+[library.arduinojson]
+release = "7.4.3"
+url = "https://github.com/bblanchon/ArduinoJson.git"
+commit = "77771d3c07668e01d8f52acb03910c1110bb373f"
+licence = "MIT"
+
+# Used by the companion for channel keys.
+[library.base64]
+release = "1.4.0"
+url = "https://github.com/Densaugeo/base64_arduino.git"
+commit = "574949c67f25d500c204ffc12ab80d576d5bd6f2"
+licence = "MIT"

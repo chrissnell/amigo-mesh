@@ -137,6 +137,13 @@ dependencies = [
 [[package]]
 name = "amigo-stock"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+]
 
 [[package]]
 name = "amigo-sx126x"
