@@ -9,8 +9,10 @@ check() {
     local tree found
     tree=$(cargo tree --locked -p "$1" -e normal,build --target all --all-features --prefix none --format '{p}' |
         awk '{ print $1 }' | sort -u)
-    found=$(grep -E "^amigo-" <<<"$tree" | grep -vxE "$1${2:+|$2}" || true)
-    found+=$(grep -E "$3" <<<"$tree" || true)
+    found=$(
+        grep -E '^amigo-' <<<"$tree" | grep -vxE "$1${2:+|$2}" || true
+        grep -E "$3" <<<"$tree" || true
+    )
     if [[ -n $found ]]; then
         echo "error: $1 must not depend on: ${found//$'\n'/ }" >&2
         failed=1
