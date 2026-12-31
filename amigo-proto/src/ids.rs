@@ -104,7 +104,7 @@ public_type!(
     1
 );
 public_type!(
-    /// Identifies a packet, so that copies can be recognised. See `hash_input`.
+    /// Identifies a packet, so that copies can be recognised. See [`crate::hash_input`].
     PacketHash,
     8
 );
