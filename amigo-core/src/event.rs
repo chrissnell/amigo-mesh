@@ -1,0 +1,1249 @@
+//! What goes into the core and what comes out.
+
+use amigo_proto::{NodeType, PathRef, Position, PublicKey, SharedSecret, TraceHashSize};
+use amigo_radio::{Access, Db, Dbm, Duration, RadioConfig, RadioState};
+
+use crate::limits::MAX_ACTIONS;
+use crate::settings::{AccessSettings, Settings, SettingsChange, SettingsError};
+use crate::types::{
+    ChannelId, ChannelKeyLen, ChannelRow, ClientEntry, ClientId, ClientRow, ClockMark,
+    ContactEntry, ContactId, ContactRow, EpochSecs, IdentityKeys, IdentitySlot, Link, Origin,
+    PersistToken, Port, RegionChoice, RegionId, RegionMeta, RegionRow, ReplyHandle, ReplySlot, Row,
+    RxSlot, SendToken, SignerList, TimeSource, Trust, TxSlot, TxToken,
+};
+
+// ---- Events ----
+
+/// Something the core must know. It copies what it keeps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event<'a> {
+    Received {
+        link: Link,
+        bytes: &'a [u8],
+        snr: Db,
+        rssi: Dbm,
+        airtime: Duration,
+    },
+    /// A packet with a bad checksum.
+    Damaged {
+        link: Link,
+        airtime: Duration,
+    },
+    TxDone(TxToken),
+    TxFailed(TxToken),
+    /// Not sent, because somebody else is sending.
+    ChannelBusy(TxToken),
+    Send(SendRequest<'a>),
+    Cancel(SendToken),
+    Reply(ReplyRequest<'a>),
+    /// A text command from the console or from the application. Those from the mesh arrive
+    /// in packets.
+    Command {
+        from: Origin,
+        line: &'a str,
+    },
+    /// The last reply said that there is more, and has been printed.
+    CommandMore,
+    /// Messages that an application can still take. A signed command for a port without room is
+    /// refused before its number is used.
+    PortRoom {
+        port: Port,
+        free: u8,
+    },
+    Telemetry(TelemetryUpdate<'a>),
+    /// The application changes settings.
+    ConfigChanged(SettingsChange<'a>),
+    TimeSet {
+        time: EpochSecs,
+        source: TimeSource,
+    },
+    /// The result of an [`Action::Persist`].
+    Persisted {
+        token: PersistToken,
+        result: Result<(), PersistError>,
+    },
+    RadioState(RadioState),
+    Power(PowerState),
+    /// Time has passed, and nothing else has happened.
+    Tick,
+}
+
+/// A message to send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SendRequest<'a> {
+    pub token: SendToken,
+    pub from: IdentitySlot,
+    pub to: Destination,
+    pub body: Body<'a>,
+    pub options: SendOptions<'a>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum Destination {
+    Contact(PublicKey),
+    Channel(ChannelId),
+    /// Everyone in direct reach. For adverts and discovery. Adverts can also be flooded, see
+    /// [`RouteChoice`].
+    Neighbours,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Body<'a> {
+    Text(&'a [u8]),
+    /// A text command for a node where we are admin.
+    Command(&'a [u8]),
+    Port {
+        port: Port,
+        bytes: &'a [u8],
+        /// Wait for the application's answer, and not only for a confirmation.
+        want_reply: bool,
+    },
+    /// Like `Port`, with a signature that proves who sent it, and protection against repeats.
+    Signed {
+        port: Port,
+        bytes: &'a [u8],
+    },
+    ChannelData {
+        data_type: u16,
+        /// With a port, the exact length and a counter are sent too. Without, these are
+        /// the plain bytes that other MeshCore programs expect.
+        port: Option<Port>,
+        bytes: &'a [u8],
+    },
+    /// One of MeshCore's own requests.
+    Request {
+        kind: u8,
+        bytes: &'a [u8],
+    },
+    Login {
+        password: &'a [u8],
+    },
+    Advert,
+    /// Asks for nodes of these types: bit `1 << type` for each.
+    Discover {
+        types: u8,
+    },
+    /// Follows a route and reports the signal at each hop. `route` has the start of the key
+    /// of each hop, `hash_size` bytes long.
+    Trace {
+        route: &'a [u8],
+        hash_size: TraceHashSize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SendOptions<'a> {
+    pub region: RegionChoice,
+    pub route: RouteChoice<'a>,
+    /// 0 takes the number from the settings.
+    pub attempts: u8,
+    /// Until a reply arrives, or how long to hold the message.
+    pub deadline: Option<Duration>,
+    /// Keep the message until its receiver is heard. For nodes that sleep.
+    pub hold: bool,
+    /// Ask the receiver to confirm. Without it, the outcome is `Relayed` or `Sent`.
+    pub confirm: bool,
+}
+
+impl Default for SendOptions<'_> {
+    fn default() -> Self {
+        Self {
+            region: RegionChoice::Default,
+            route: RouteChoice::Auto,
+            attempts: 0,
+            deadline: None,
+            hold: false,
+            confirm: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RouteChoice<'a> {
+    /// The known path. Without one, or if it does not work any more, a flood.
+    #[default]
+    Auto,
+    Flood,
+    Direct(PathRef<'a>),
+    /// Only to nodes in direct reach.
+    ZeroHop,
+}
+
+/// An application's answer to a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplyRequest<'a> {
+    pub to: ReplyHandle,
+    pub bytes: &'a [u8],
+}
+
+/// A value of the application, which the core reports when it is asked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TelemetryUpdate<'a> {
+    Set {
+        /// From 2. Channel 1 belongs to the node, and 0 marks the end of a reply.
+        channel: u8,
+        reading: Reading,
+        category: Category,
+        /// Afterwards it is left out. `None` keeps it until it is replaced.
+        max_age: Option<Duration>,
+    },
+    Clear {
+        channel: u8,
+        kind: ReadingKind,
+    },
+    /// `None` if unknown.
+    Battery {
+        millivolts: Option<u16>,
+    },
+    /// In °C.
+    ChipTemperature(Option<f32>),
+    /// Where the node is, from a sensor. `None` if it does not know any more.
+    Location(Option<Location>),
+    /// A named setting of a sensor, for the command `sensor list`. An empty value removes it.
+    SensorSetting {
+        name: &'a str,
+        value: &'a str,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub struct Location {
+    pub position: Position,
+    /// In metres.
+    pub altitude: f32,
+}
+
+/// Who may read a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum Category {
+    /// Everyone who may ask at all.
+    Base,
+    Location,
+    Environment,
+}
+
+macro_rules! readings {
+    ($($(#[$doc:meta])* $name:ident($value:ty) = $code:literal,)+) => {
+        /// A measured value (`LPPDataHelpers.h:5`).
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+        pub enum Reading { $($(#[$doc])* $name($value),)+ }
+
+        /// The kinds of [`Reading`], with the numbers they have on air.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+        #[repr(u8)]
+        pub enum ReadingKind { $($name = $code,)+ }
+
+        impl Reading {
+            pub const fn kind(&self) -> ReadingKind {
+                match self { $(Self::$name(_) => ReadingKind::$name,)+ }
+            }
+        }
+
+        impl ReadingKind {
+            /// The number on air.
+            pub const fn code(self) -> u8 {
+                match self { $(Self::$name => $code,)+ }
+            }
+        }
+    };
+}
+
+readings! {
+    Analog(f32) = 2,
+    Generic(u32) = 100,
+    Presence(bool) = 102,
+    /// In °C.
+    Temperature(f32) = 103,
+    /// In percent.
+    Humidity(f32) = 104,
+    /// In hPa.
+    Pressure(f32) = 115,
+    /// In V.
+    Voltage(f32) = 116,
+    /// In A.
+    Current(f32) = 117,
+    Percentage(u8) = 120,
+    /// In m.
+    Altitude(f32) = 121,
+    /// In m.
+    Distance(f32) = 130,
+    Gps(Location) = 136,
+}
+
+/// What the power supply allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum PowerState {
+    Normal,
+    /// The battery is low: relay nothing.
+    NoRelay,
+    /// The battery is lower: send nothing.
+    NoTransmit,
+    /// End all sends. The node goes to sleep.
+    PrepareSleep,
+    /// `None` if it is unknown how long the node slept.
+    Woke {
+        slept: Option<Duration>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum PersistError {
+    Full,
+    Flash,
+    /// Writing is not allowed, for example after damage or in safe mode.
+    Refused,
+}
+
+// ---- Actions ----
+
+/// Something the caller must do. Contents are fetched by slot, before the next call of the core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum Action {
+    /// Answer with one of `TxDone`, `TxFailed` and `ChannelBusy`.
+    Transmit {
+        link: Link,
+        token: TxToken,
+        slot: TxSlot,
+        access: Access,
+    },
+    Configure {
+        link: Link,
+        config: RadioConfig,
+    },
+    /// Give a message to the applications.
+    Deliver(RxSlot),
+    /// Save a record. Answer with `Persisted`.
+    Persist {
+        token: PersistToken,
+        key: RecordKey,
+        class: PersistClass,
+    },
+    /// How a send ended. Exactly one for each.
+    Outcome {
+        token: SendToken,
+        outcome: Outcome,
+    },
+    CommandReply(ReplySlot),
+    Changed(Area),
+    System(SystemRequest),
+}
+
+/// How urgent a save is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum PersistClass {
+    /// Something waits for the result.
+    Critical,
+    /// Within seconds.
+    Prompt,
+    /// Some time.
+    Lazy,
+}
+
+/// What has changed, for screens and the like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum Area {
+    Contacts,
+    Channels,
+    Clients,
+    Neighbours,
+    Regions,
+    Settings,
+    Radio,
+    Messages,
+    Identity,
+    Time,
+    Power,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum SystemRequest {
+    /// Finish all saves first.
+    Reboot {
+        reason: RebootReason,
+        after: Duration,
+    },
+    /// Finish all saves first.
+    PowerOff,
+    /// Erase everything that was saved.
+    FactoryReset,
+    /// Lower the clock mark.
+    ClockReset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum RebootReason {
+    Command,
+    Radio,
+    Settings,
+    ImageCheck,
+}
+
+/// How a send ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum Outcome {
+    /// The receiver has it.
+    Delivered,
+    /// Read the answer like a delivery.
+    Replied(RxSlot),
+    /// A relay was heard to repeat it. Nobody confirmed it.
+    Relayed,
+    /// It was sent, and nothing more is known.
+    Sent,
+    Failed(FailReason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum FailReason {
+    NoAck,
+    NoReply,
+    QueueFull,
+    AirtimeLimit,
+    NoKey,
+    UnknownContact,
+    UnknownChannel,
+    UnknownRegion,
+    NoPath,
+    TooLarge,
+    RadioFailed,
+    NoFrequency,
+    TimeUnknown,
+    NotAllowed,
+    /// The token is in use.
+    Duplicate,
+    Cancelled,
+    /// Held for as long as allowed, and the receiver was not heard.
+    Expired,
+    LowPower,
+    ShuttingDown,
+    /// The receiver has accepted a command with this number already. The next one will be higher.
+    Stale {
+        last: u32,
+    },
+    /// Nothing on the other node takes messages for this port.
+    NoListener,
+    /// The port needs a signature, or we are not a listed signer there.
+    Refused,
+    /// The other node has no room for it now.
+    Busy,
+    /// The other node does not know this version of the format.
+    BadVersion,
+}
+
+/// What one call of the core asks for, in order.
+#[derive(Clone, Debug)]
+pub struct Actions {
+    items: [Option<Action>; MAX_ACTIONS],
+    len: usize,
+    lost: u32,
+}
+
+impl Actions {
+    pub const fn new() -> Self {
+        Self {
+            items: [None; MAX_ACTIONS],
+            len: 0,
+            lost: 0,
+        }
+    }
+
+    /// Room that is left. The core stops before it is used up.
+    pub const fn room(&self) -> usize {
+        MAX_ACTIONS.saturating_sub(self.len)
+    }
+
+    /// Without room, the action is lost and counted. That is a fault in the core.
+    pub fn push(&mut self, action: Action) {
+        debug_assert!(self.room() > 0, "too many actions in one call: {action:?}");
+        if let Some(item) = self.items.get_mut(self.len) {
+            *item = Some(action);
+            self.len += 1;
+        } else {
+            self.lost = self.lost.saturating_add(1);
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Action> + '_ {
+        self.items.iter().flatten().copied()
+    }
+
+    /// Makes room for the next call.
+    pub fn clear(&mut self) {
+        self.items = [None; MAX_ACTIONS];
+        self.len = 0;
+    }
+
+    /// Actions lost since the start. Not reset by [`clear`](Self::clear).
+    pub const fn lost(&self) -> u32 {
+        self.lost
+    }
+}
+
+impl Default for Actions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---- What a slot holds ----
+
+/// A message for the applications.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Delivery<'a> {
+    pub identity: IdentitySlot,
+    pub link: Link,
+    pub trust: Trust,
+    pub from: Sender<'a>,
+    pub addressing: Addressing,
+    pub body: DeliveryBody<'a>,
+    /// By the sender's clock.
+    pub sent_at: Option<EpochSecs>,
+    pub snr: Db,
+    pub rssi: Dbm,
+    pub hops: u8,
+    pub flooded: bool,
+    /// Can be used once. `None` if no answer is possible.
+    pub reply: Option<ReplyHandle>,
+    /// From a contact who is logged in here as admin.
+    pub admin_session: bool,
+}
+
+impl Delivery<'_> {
+    /// What an outdated slot gives.
+    pub const EMPTY: Self = Self {
+        identity: IdentitySlot::Endpoint,
+        link: Link::LORA,
+        trust: Trust::Unproven,
+        from: Sender::Unknown,
+        addressing: Addressing::Direct,
+        body: DeliveryBody::Text(&[]),
+        sent_at: None,
+        snr: Db(0),
+        rssi: Dbm(0),
+        hops: 0,
+        flooded: false,
+        reply: None,
+        admin_session: false,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sender<'a> {
+    Contact(ContactId, PublicKey),
+    Client(ClientId, PublicKey),
+    /// The name in a channel message. Anybody in the channel can write any name.
+    Claimed(&'a [u8]),
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Addressing {
+    /// To us alone.
+    Direct,
+    Channel(ChannelId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DeliveryBody<'a> {
+    Text(&'a [u8]),
+    /// A text that a room passes on. `author` is the start of the writer's key, and unproven.
+    RoomText {
+        author: [u8; 4],
+        text: &'a [u8],
+    },
+    /// What another node answers to a text command.
+    CommandReply(&'a [u8]),
+    Port {
+        port: Port,
+        bytes: &'a [u8],
+    },
+    ChannelData {
+        data_type: u16,
+        /// `None` if these are the plain bytes of another MeshCore program. Then there can be
+        /// zeros after the end.
+        port: Option<Port>,
+        bytes: &'a [u8],
+    },
+    Response {
+        tag: u32,
+        bytes: &'a [u8],
+        /// The answer was longer, and was cut.
+        more: bool,
+    },
+    Trace {
+        tag: u32,
+        hash_size: TraceHashSize,
+        hashes: &'a [u8],
+        /// In quarter dB, signed: one for each hop, then ours.
+        snrs: &'a [u8],
+    },
+    /// A packet in a format of its own.
+    Raw(&'a [u8]),
+    /// A node that is not a contact, from its advert or its answer to a search.
+    Discovered {
+        node_type: NodeType,
+        key: PublicKey,
+        /// Empty if it is not known.
+        name: &'a [u8],
+        position: Option<Position>,
+        /// How well it heard us. `None` for an advert.
+        their_snr: Option<Db>,
+    },
+}
+
+/// An answer to a text command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandReply<'a> {
+    pub to: Origin,
+    pub text: &'a str,
+    /// Print `  -> ` in front, as MeshCore's console does.
+    pub framed: bool,
+    /// Send [`Event::CommandMore`] for the next part.
+    pub more: bool,
+}
+
+impl CommandReply<'_> {
+    /// What an outdated slot gives.
+    pub const EMPTY: Self = Self {
+        to: Origin::Usb,
+        text: "",
+        framed: false,
+        more: false,
+    };
+}
+
+// ---- Records ----
+
+/// Names a record in storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum RecordKey {
+    Identity(IdentitySlot),
+    Settings,
+    Access,
+    Regions,
+    Channels,
+    Signers,
+    ClockMark,
+    Client(ClientRow),
+    /// The newest timestamps of all clients.
+    Replay,
+    Contact(ContactRow),
+    /// Only in the core until the next call, because it does not keep names.
+    ContactMeta(ContactRow),
+}
+
+/// A record to save. If it is part of a change, this is the new value, which nothing uses yet.
+#[derive(Clone, Copy, Debug)]
+pub enum RecordRef<'a> {
+    /// `None` if there is no such identity.
+    Identity(Option<IdentityRecord<'a>>),
+    /// Without its fields `access` and `rules`.
+    Settings(&'a Settings),
+    Access(&'a AccessSettings),
+    Regions {
+        meta: &'a RegionMeta,
+        rows: &'a [Option<RegionRow>],
+    },
+    Channels {
+        rows: &'a [Option<ChannelRow>],
+        /// Replaces the row with this number.
+        changed: Option<(ChannelId, Option<&'a ChannelRow>)>,
+    },
+    Signers(&'a SignerList),
+    ClockMark(ClockMark),
+    /// `None` is saved as an empty row, so that an older one cannot come back.
+    Client(Option<&'a ClientEntry>),
+    /// Save `last_command` and `last_request` of each row.
+    Replay(&'a [Row<ClientEntry>]),
+    /// `None` is saved as an empty row.
+    Contact(Option<&'a ContactEntry>),
+    /// `None` if the core has been called since it was announced.
+    ContactMeta(Option<ContactMeta<'a>>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct IdentityRecord<'a> {
+    pub keys: &'a IdentityKeys,
+    pub created: EpochSecs,
+}
+
+/// What an advert says about a contact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContactMeta<'a> {
+    /// To notice a name that belongs to an earlier contact in the same row.
+    pub key: PublicKey,
+    pub node_type: NodeType,
+    /// Often UTF-8, but any bytes are possible.
+    pub name: &'a [u8],
+    pub position: Option<Position>,
+}
+
+/// A record from storage, to put in the tables before the core starts. Identities, settings
+/// and the clock mark are in [`BootState`](crate::BootState) instead.
+#[derive(Clone, Copy, Debug)]
+pub enum RecordValue<'a> {
+    Regions {
+        meta: RegionMeta,
+        rows: &'a [StoredRegion<'a>],
+    },
+    Channel(ChannelId, &'a ChannelRow),
+    Signers(&'a SignerList),
+    Client(ClientRow, &'a ClientEntry),
+    Replay {
+        row: ClientRow,
+        last_command: EpochSecs,
+        last_request: EpochSecs,
+    },
+    Contact(ContactRow, &'a ContactEntry),
+}
+
+/// A region as it is saved. Its key is calculated from the name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredRegion<'a> {
+    pub id: RegionId,
+    pub parent: RegionId,
+    pub name: &'a str,
+    pub allow_floods: bool,
+}
+
+// ---- Changes other than settings ----
+
+/// A change of the region table. It is not saved until that is asked for, as in MeshCore.
+#[derive(Clone, Copy, Debug)]
+pub enum RegionEdit<'a> {
+    /// Adds a region that allows floods, or moves a known one.
+    Put {
+        name: &'a str,
+        parent: RegionId,
+    },
+    Remove(RegionId),
+    /// Also for the wildcard.
+    AllowFloods(RegionId, bool),
+    Home(RegionId),
+    /// Replaces the whole table. Home and default are reset.
+    Replace(&'a [Option<RegionRow>]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RegionError {
+    Full,
+    /// Empty, too long, or with characters that are not allowed.
+    BadName,
+    /// The name starts with `$`.
+    Private,
+    UnknownParent,
+    /// The parent is below the region itself.
+    Loop,
+    NotFound,
+    /// Other regions are below it.
+    NotEmpty,
+    /// Not possible for the wildcard.
+    Wildcard,
+}
+
+/// A change of the channel table.
+#[derive(Clone, Copy, Debug)]
+pub enum ChannelEdit<'a> {
+    Set {
+        /// `None` takes the first empty row.
+        row: Option<ChannelId>,
+        name: &'a str,
+        secret: &'a SharedSecret,
+        key_len: ChannelKeyLen,
+    },
+    Remove(ChannelId),
+}
+
+/// Why the configuration was not changed. The old one stays in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeError {
+    /// Another change is still being saved.
+    Busy,
+    Settings(SettingsError),
+    Save(PersistError),
+    ChannelsFull,
+    UnknownChannel,
+    /// Empty or too long.
+    BadChannelName,
+    UnknownRegion,
+    /// The key starts with the same byte as that of this other identity.
+    KeyClash(IdentitySlot),
+    NoTrial,
+}
+
+impl From<SettingsError> for ChangeError {
+    fn from(error: SettingsError) -> Self {
+        Self::Settings(error)
+    }
+}
+
+/// Events that own their contents, so that hosts can save them and play them again.
+#[cfg(feature = "record")]
+pub mod owned {
+    use alloc::borrow::ToOwned;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    use amigo_proto::{PathBuf, TraceHashSize};
+    use amigo_radio::{Db, Dbm, Duration, RadioState};
+    use serde::{Deserialize, Serialize};
+
+    use super::{
+        Body, Category, Destination, Event, Location, PersistError, PowerState, Reading,
+        ReadingKind, ReplyRequest, RouteChoice, SendOptions, SendRequest, TelemetryUpdate,
+    };
+    use crate::settings::{SettingOf, SettingsChange};
+    use crate::types::{
+        EpochSecs, IdentitySlot, Link, Origin, PersistToken, Port, RegionChoice, ReplyHandle,
+        SendToken, TimeSource, TxToken,
+    };
+
+    /// See [`Event`].
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub enum OwnedEvent {
+        Received {
+            link: Link,
+            bytes: Vec<u8>,
+            snr: Db,
+            rssi: Dbm,
+            airtime: Duration,
+        },
+        Damaged {
+            link: Link,
+            airtime: Duration,
+        },
+        TxDone(TxToken),
+        TxFailed(TxToken),
+        ChannelBusy(TxToken),
+        Send {
+            token: SendToken,
+            from: IdentitySlot,
+            to: Destination,
+            body: OwnedBody,
+            options: OwnedSendOptions,
+        },
+        Cancel(SendToken),
+        Reply {
+            to: ReplyHandle,
+            bytes: Vec<u8>,
+        },
+        Command {
+            from: Origin,
+            line: String,
+        },
+        CommandMore,
+        PortRoom {
+            port: Port,
+            free: u8,
+        },
+        Telemetry(OwnedTelemetryUpdate),
+        ConfigChanged(Vec<SettingOf<String>>),
+        TimeSet {
+            time: EpochSecs,
+            source: TimeSource,
+        },
+        Persisted {
+            token: PersistToken,
+            result: Result<(), PersistError>,
+        },
+        RadioState(RadioState),
+        Power(PowerState),
+        Tick,
+    }
+
+    /// See [`Body`].
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum OwnedBody {
+        Text(Vec<u8>),
+        Command(Vec<u8>),
+        Port {
+            port: Port,
+            bytes: Vec<u8>,
+            want_reply: bool,
+        },
+        Signed {
+            port: Port,
+            bytes: Vec<u8>,
+        },
+        ChannelData {
+            data_type: u16,
+            port: Option<Port>,
+            bytes: Vec<u8>,
+        },
+        Request {
+            kind: u8,
+            bytes: Vec<u8>,
+        },
+        Login {
+            password: Vec<u8>,
+        },
+        Advert,
+        Discover {
+            types: u8,
+        },
+        Trace {
+            route: Vec<u8>,
+            hash_size: TraceHashSize,
+        },
+    }
+
+    /// See [`SendOptions`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct OwnedSendOptions {
+        pub region: RegionChoice,
+        pub route: OwnedRouteChoice,
+        pub attempts: u8,
+        pub deadline: Option<Duration>,
+        pub hold: bool,
+        pub confirm: bool,
+    }
+
+    /// See [`RouteChoice`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum OwnedRouteChoice {
+        Auto,
+        Flood,
+        Direct(PathBuf),
+        ZeroHop,
+    }
+
+    /// See [`TelemetryUpdate`].
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub enum OwnedTelemetryUpdate {
+        Set {
+            channel: u8,
+            reading: Reading,
+            category: Category,
+            max_age: Option<Duration>,
+        },
+        Clear {
+            channel: u8,
+            kind: ReadingKind,
+        },
+        Battery {
+            millivolts: Option<u16>,
+        },
+        ChipTemperature(Option<f32>),
+        Location(Option<Location>),
+        SensorSetting {
+            name: String,
+            value: String,
+        },
+    }
+
+    impl From<Event<'_>> for OwnedEvent {
+        fn from(event: Event<'_>) -> Self {
+            match event {
+                Event::Received {
+                    link,
+                    bytes,
+                    snr,
+                    rssi,
+                    airtime,
+                } => Self::Received {
+                    link,
+                    bytes: bytes.to_vec(),
+                    snr,
+                    rssi,
+                    airtime,
+                },
+                Event::Damaged { link, airtime } => Self::Damaged { link, airtime },
+                Event::TxDone(token) => Self::TxDone(token),
+                Event::TxFailed(token) => Self::TxFailed(token),
+                Event::ChannelBusy(token) => Self::ChannelBusy(token),
+                Event::Send(SendRequest {
+                    token,
+                    from,
+                    to,
+                    body,
+                    options,
+                }) => Self::Send {
+                    token,
+                    from,
+                    to,
+                    body: body.into(),
+                    options: options.into(),
+                },
+                Event::Cancel(token) => Self::Cancel(token),
+                Event::Reply(ReplyRequest { to, bytes }) => Self::Reply {
+                    to,
+                    bytes: bytes.to_vec(),
+                },
+                Event::Command { from, line } => Self::Command {
+                    from,
+                    line: line.to_owned(),
+                },
+                Event::CommandMore => Self::CommandMore,
+                Event::PortRoom { port, free } => Self::PortRoom { port, free },
+                Event::Telemetry(update) => Self::Telemetry(update.into()),
+                Event::ConfigChanged(SettingsChange(settings)) => Self::ConfigChanged(
+                    settings
+                        .iter()
+                        .map(|setting| setting.map(|text| (*text).to_owned()))
+                        .collect(),
+                ),
+                Event::TimeSet { time, source } => Self::TimeSet { time, source },
+                Event::Persisted { token, result } => Self::Persisted { token, result },
+                Event::RadioState(state) => Self::RadioState(state),
+                Event::Power(state) => Self::Power(state),
+                Event::Tick => Self::Tick,
+            }
+        }
+    }
+
+    impl OwnedEvent {
+        /// Calls `f` with the event. It cannot be returned, because a group of settings is
+        /// borrowed from a temporary list.
+        pub fn with<R>(&self, f: impl FnOnce(Event<'_>) -> R) -> R {
+            let event = match self {
+                Self::Received {
+                    link,
+                    bytes,
+                    snr,
+                    rssi,
+                    airtime,
+                } => Event::Received {
+                    link: *link,
+                    bytes,
+                    snr: *snr,
+                    rssi: *rssi,
+                    airtime: *airtime,
+                },
+                Self::Damaged { link, airtime } => Event::Damaged {
+                    link: *link,
+                    airtime: *airtime,
+                },
+                Self::TxDone(token) => Event::TxDone(*token),
+                Self::TxFailed(token) => Event::TxFailed(*token),
+                Self::ChannelBusy(token) => Event::ChannelBusy(*token),
+                Self::Send {
+                    token,
+                    from,
+                    to,
+                    body,
+                    options,
+                } => Event::Send(SendRequest {
+                    token: *token,
+                    from: *from,
+                    to: *to,
+                    body: body.borrow(),
+                    options: options.borrow(),
+                }),
+                Self::Cancel(token) => Event::Cancel(*token),
+                Self::Reply { to, bytes } => Event::Reply(ReplyRequest { to: *to, bytes }),
+                Self::Command { from, line } => Event::Command { from: *from, line },
+                Self::CommandMore => Event::CommandMore,
+                Self::PortRoom { port, free } => Event::PortRoom {
+                    port: *port,
+                    free: *free,
+                },
+                Self::Telemetry(update) => Event::Telemetry(update.borrow()),
+                Self::ConfigChanged(settings) => {
+                    let settings: Vec<_> = settings
+                        .iter()
+                        .map(|setting| setting.map(String::as_str))
+                        .collect();
+                    return f(Event::ConfigChanged(SettingsChange(&settings)));
+                }
+                Self::TimeSet { time, source } => Event::TimeSet {
+                    time: *time,
+                    source: *source,
+                },
+                Self::Persisted { token, result } => Event::Persisted {
+                    token: *token,
+                    result: *result,
+                },
+                Self::RadioState(state) => Event::RadioState(*state),
+                Self::Power(state) => Event::Power(*state),
+                Self::Tick => Event::Tick,
+            };
+            f(event)
+        }
+    }
+
+    impl From<Body<'_>> for OwnedBody {
+        fn from(body: Body<'_>) -> Self {
+            match body {
+                Body::Text(bytes) => Self::Text(bytes.to_vec()),
+                Body::Command(bytes) => Self::Command(bytes.to_vec()),
+                Body::Port {
+                    port,
+                    bytes,
+                    want_reply,
+                } => Self::Port {
+                    port,
+                    bytes: bytes.to_vec(),
+                    want_reply,
+                },
+                Body::Signed { port, bytes } => Self::Signed {
+                    port,
+                    bytes: bytes.to_vec(),
+                },
+                Body::ChannelData {
+                    data_type,
+                    port,
+                    bytes,
+                } => Self::ChannelData {
+                    data_type,
+                    port,
+                    bytes: bytes.to_vec(),
+                },
+                Body::Request { kind, bytes } => Self::Request {
+                    kind,
+                    bytes: bytes.to_vec(),
+                },
+                Body::Login { password } => Self::Login {
+                    password: password.to_vec(),
+                },
+                Body::Advert => Self::Advert,
+                Body::Discover { types } => Self::Discover { types },
+                Body::Trace { route, hash_size } => Self::Trace {
+                    route: route.to_vec(),
+                    hash_size,
+                },
+            }
+        }
+    }
+
+    impl OwnedBody {
+        pub fn borrow(&self) -> Body<'_> {
+            match self {
+                Self::Text(bytes) => Body::Text(bytes),
+                Self::Command(bytes) => Body::Command(bytes),
+                Self::Port {
+                    port,
+                    bytes,
+                    want_reply,
+                } => Body::Port {
+                    port: *port,
+                    bytes,
+                    want_reply: *want_reply,
+                },
+                Self::Signed { port, bytes } => Body::Signed { port: *port, bytes },
+                Self::ChannelData {
+                    data_type,
+                    port,
+                    bytes,
+                } => Body::ChannelData {
+                    data_type: *data_type,
+                    port: *port,
+                    bytes,
+                },
+                Self::Request { kind, bytes } => Body::Request { kind: *kind, bytes },
+                Self::Login { password } => Body::Login { password },
+                Self::Advert => Body::Advert,
+                Self::Discover { types } => Body::Discover { types: *types },
+                Self::Trace { route, hash_size } => Body::Trace {
+                    route,
+                    hash_size: *hash_size,
+                },
+            }
+        }
+    }
+
+    impl From<SendOptions<'_>> for OwnedSendOptions {
+        fn from(options: SendOptions<'_>) -> Self {
+            Self {
+                region: options.region,
+                route: match options.route {
+                    RouteChoice::Auto => OwnedRouteChoice::Auto,
+                    RouteChoice::Flood => OwnedRouteChoice::Flood,
+                    RouteChoice::Direct(path) => OwnedRouteChoice::Direct(path.into()),
+                    RouteChoice::ZeroHop => OwnedRouteChoice::ZeroHop,
+                },
+                attempts: options.attempts,
+                deadline: options.deadline,
+                hold: options.hold,
+                confirm: options.confirm,
+            }
+        }
+    }
+
+    impl OwnedSendOptions {
+        pub fn borrow(&self) -> SendOptions<'_> {
+            SendOptions {
+                region: self.region,
+                route: match &self.route {
+                    OwnedRouteChoice::Auto => RouteChoice::Auto,
+                    OwnedRouteChoice::Flood => RouteChoice::Flood,
+                    OwnedRouteChoice::Direct(path) => RouteChoice::Direct(path.as_ref()),
+                    OwnedRouteChoice::ZeroHop => RouteChoice::ZeroHop,
+                },
+                attempts: self.attempts,
+                deadline: self.deadline,
+                hold: self.hold,
+                confirm: self.confirm,
+            }
+        }
+    }
+
+    impl From<TelemetryUpdate<'_>> for OwnedTelemetryUpdate {
+        fn from(update: TelemetryUpdate<'_>) -> Self {
+            match update {
+                TelemetryUpdate::Set {
+                    channel,
+                    reading,
+                    category,
+                    max_age,
+                } => Self::Set {
+                    channel,
+                    reading,
+                    category,
+                    max_age,
+                },
+                TelemetryUpdate::Clear { channel, kind } => Self::Clear { channel, kind },
+                TelemetryUpdate::Battery { millivolts } => Self::Battery { millivolts },
+                TelemetryUpdate::ChipTemperature(value) => Self::ChipTemperature(value),
+                TelemetryUpdate::Location(location) => Self::Location(location),
+                TelemetryUpdate::SensorSetting { name, value } => Self::SensorSetting {
+                    name: name.to_owned(),
+                    value: value.to_owned(),
+                },
+            }
+        }
+    }
+
+    impl OwnedTelemetryUpdate {
+        pub fn borrow(&self) -> TelemetryUpdate<'_> {
+            match self {
+                Self::Set {
+                    channel,
+                    reading,
+                    category,
+                    max_age,
+                } => TelemetryUpdate::Set {
+                    channel: *channel,
+                    reading: *reading,
+                    category: *category,
+                    max_age: *max_age,
+                },
+                Self::Clear { channel, kind } => TelemetryUpdate::Clear {
+                    channel: *channel,
+                    kind: *kind,
+                },
+                Self::Battery { millivolts } => TelemetryUpdate::Battery {
+                    millivolts: *millivolts,
+                },
+                Self::ChipTemperature(value) => TelemetryUpdate::ChipTemperature(*value),
+                Self::Location(location) => TelemetryUpdate::Location(*location),
+                Self::SensorSetting { name, value } => {
+                    TelemetryUpdate::SensorSetting { name, value }
+                }
+            }
+        }
+    }
+}
