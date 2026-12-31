@@ -284,13 +284,22 @@ fn edges(key: SettingKey) -> (Vec<Setting<'static>>, Vec<Setting<'static>>) {
         ),
         SettingKey::AutoAdd => (vec![hops(0), hops(64)], vec![hops(65)]),
         SettingKey::TextAttempts => (
-            vec![attempts(5, 5, 5), attempts(0, 1, 1), attempts(1, 0, 1)],
             vec![
-                attempts(6, 1, 1),
-                attempts(1, 6, 1),
-                attempts(1, 1, 6),
+                attempts(4, 0, 4),
+                attempts(0, 4, 1),
+                attempts(2, 2, 1),
+                attempts(1, 0, 1),
+                attempts(0, 1, 1),
+            ],
+            vec![
                 attempts(0, 0, 1),
+                attempts(5, 0, 1),
+                attempts(0, 5, 1),
+                attempts(3, 2, 1),
                 attempts(1, 1, 0),
+                attempts(1, 1, 5),
+                // 1 in a byte.
+                attempts(255, 2, 1),
             ],
         ),
         SettingKey::SafeMode => (
@@ -796,7 +805,8 @@ fn frequency_range_is_that_of_stock() {
     }
 }
 
-/// The two identities of a node are two nodes to the outside, each with its own admins.
+/// The two identities of a node are two nodes to the outside, each with its own admins. Only a
+/// signer is trusted with both.
 #[test]
 fn admin_of_one_identity_cannot_change_the_other() {
     let combined = Settings::new(rules(Profile::Combined(EndpointKind::Sensor)));
@@ -817,7 +827,8 @@ fn admin_of_one_identity_cannot_change_the_other() {
         assert_eq!(slot.is_some(), own.contains(key), "{key:?}");
     }
     for (mine, other) in [(ENDPOINT, RELAY), (RELAY, ENDPOINT)] {
-        for origin in [admin_of(mine), signed_to(mine)] {
+        {
+            let origin = admin_of(mine);
             for setting in of(other) {
                 let mut s = combined.clone();
                 assert_eq!(
@@ -836,7 +847,8 @@ fn admin_of_one_identity_cannot_change_the_other() {
             // Those of the whole node are open to the admin of either.
             assert!(set(&mut combined.clone(), SettingOf::Cad(true), origin).is_ok());
         }
-        for origin in [Origin::Usb, Origin::Application] {
+        for origin in [signed_to(mine), Origin::Usb, Origin::Application] {
+            assert!(origin.may_change(mine) && origin.may_change(other));
             for setting in of(other) {
                 assert!(set(&mut combined.clone(), setting, origin).is_ok());
             }

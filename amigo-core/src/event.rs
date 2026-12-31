@@ -5,16 +5,19 @@
 
 use core::fmt;
 
-use amigo_proto::{NodeType, PathRef, Position, PublicKey, SharedSecret, TraceHashSize};
+use amigo_proto::{
+    NodeType, PacketHash, PathRef, Position, PublicKey, SharedSecret, TraceHashSize,
+};
 use amigo_radio::{Access, Db, Dbm, Duration, RadioConfig, RadioState};
 
 use crate::limits::MAX_ACTIONS;
-use crate::settings::{AccessSettings, Settings, SettingsChange, SettingsError};
+use crate::settings::{AccessSettings, Applied, Settings, SettingsChange, SettingsError};
 use crate::types::{
     ChannelId, ChannelKeyLen, ChannelRow, ClientEntry, ClientId, ClientRow, ClockMark,
-    ContactEntry, ContactId, ContactRow, EpochSecs, IdentityKeys, IdentitySlot, Link, Origin,
-    PersistToken, Port, RegionChoice, RegionId, RegionMeta, RegionRow, ReplyHandle, ReplySlot,
-    RxSlot, SendToken, SignerList, TimeSource, Trust, TxSlot, TxToken,
+    ContactEntry, ContactId, ContactRow, DropReason, EditToken, EpochSecs, IdentityKeys,
+    IdentitySlot, Link, Origin, PersistToken, Port, QuestionId, RegionChoice, RegionId, RegionMeta,
+    RegionRow, ReplyHandle, ReplySlot, RxSlot, SendToken, SignerList, TimeSource, TrialKind, Trust,
+    TxSlot, TxToken,
 };
 
 /// Stands in `Debug` for this many bytes that must not be shown.
@@ -58,15 +61,39 @@ pub enum Event<'a> {
     },
     /// The last reply said that there is more, and has been printed.
     CommandMore,
-    /// Messages that an application can still take. A signed command for a port without room is
-    /// refused before its number is used.
+    /// Who listens on a port, and how much more they can take. Sent when any of it changes.
+    ///
+    /// It counts every subscription for the port, also one that filters further. An answer or
+    /// confirmation can therefore be sent for a message that a filter then leaves out.
     PortRoom {
         port: Port,
-        free: u8,
+        /// Free places. A signed command must reach every listener that takes only signed ones,
+        /// so it is the lowest number among those. If there are only others, it is 255: they
+        /// lose their oldest message instead. `None` if nobody listens.
+        ///
+        /// The core counts down for each signed command that it delivers, until the next event.
+        /// Without room, it refuses the command before its number is used.
+        room: Option<u8>,
+        /// All listeners take only signed commands.
+        signed_only: bool,
     },
     Telemetry(TelemetryUpdate<'a>),
-    /// The application changes settings.
-    ConfigChanged(SettingsChange<'a>),
+    /// State of the board. Sent when any of it changes.
+    Board(BoardState),
+    /// The application changes the configuration. Answered with [`Action::Edited`].
+    Edit {
+        token: EditToken,
+        edit: Edit<'a>,
+    },
+    /// The answer to an [`Action::Ask`]: the reply to the command, or `Err` for its error text.
+    ///
+    /// The longest text is [`MAX_COMMAND_REPLY`](crate::limits::MAX_COMMAND_REPLY) bytes. The
+    /// caller cuts at the end of a line. The core cuts one that is still too long at the end of
+    /// a line, or of a character. An answer that comes too late is ignored.
+    Answer {
+        question: QuestionId,
+        text: Result<&'a str, ()>,
+    },
     TimeSet {
         time: EpochSecs,
         source: TimeSource,
@@ -208,12 +235,6 @@ pub enum TelemetryUpdate<'a> {
         channel: u8,
         kind: ReadingKind,
     },
-    /// `None` if unknown.
-    Battery {
-        millivolts: Option<u16>,
-    },
-    /// In °C.
-    ChipTemperature(Option<f32>),
     /// Where the node is, from a sensor. `None` if it does not know any more.
     Location(Option<Location>),
     /// A named setting of a sensor, for the command `sensor list`. An empty value removes it.
@@ -221,6 +242,25 @@ pub enum TelemetryUpdate<'a> {
         name: &'a str,
         value: &'a str,
     },
+}
+
+/// State of the board that changes without the core. `None` is unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub struct BoardState {
+    pub battery_millivolts: Option<u16>,
+    /// In °C.
+    pub chip_temperature: Option<f32>,
+    /// Connected to a computer.
+    pub usb: Option<bool>,
+    pub solar_charging: Option<bool>,
+    pub external_power: bool,
+    pub charging: bool,
+    /// Faults of the radio, and how often it was reset, since the start.
+    pub radio_faults: u32,
+    pub radio_resets: u32,
+    /// Something could not be saved, and still is not.
+    pub storage_fault: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -353,6 +393,80 @@ pub enum Action {
     CommandReply(ReplySlot),
     Changed(Area),
     System(SystemRequest),
+    /// For the log. Nothing depends on it.
+    Note(Note),
+    /// Something that only the caller knows or can do. Answer with [`Event::Answer`], within
+    /// [`ANSWER_TIME`](crate::limits::ANSWER_TIME) or, for a factory reset,
+    /// [`ERASE_TIME`](crate::limits::ERASE_TIME).
+    Ask {
+        question: QuestionId,
+        about: Question,
+    },
+    /// How an [`Event::Edit`] ended. Exactly one for each.
+    Edited {
+        token: EditToken,
+        result: Result<Applied, ChangeError>,
+    },
+}
+
+/// Something worth a line in the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum Note {
+    /// Only while the setting for the log is [`Packets`](crate::settings::UsbLog::Packets), like
+    /// the next one.
+    Packet {
+        hash: PacketHash,
+        header: u8,
+        hops: u8,
+        /// `None` for a packet that we sent, like the next one.
+        snr: Option<Db>,
+        rssi: Option<Dbm>,
+        airtime: Duration,
+        fate: Fate,
+    },
+    /// A packet with a bad checksum.
+    Damaged {
+        airtime: Duration,
+    },
+    TrialBegan(TrialKind),
+    TrialKept(TrialKind),
+    TrialReverted(TrialKind),
+    /// See [`BootState::signers_lost`](crate::BootState::signers_lost).
+    SignersLost,
+    /// A new contact found no row that may be evicted, like the next one for a client.
+    ContactsFull,
+    ClientsFull,
+    /// The keys of our two identities start with the same byte, so only one can be used.
+    KeysClash,
+    SaveFailed(RecordKey),
+}
+
+/// What became of a packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum Fate {
+    /// Handled here, or kept for later.
+    Heard,
+    /// To be relayed, whether or not it was also handled here.
+    Relayed,
+    Dropped(DropReason),
+    Sent,
+}
+
+/// What a command needs from the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum Question {
+    /// The last crash.
+    Crash,
+    ClearCrash,
+    /// The newest lines of the event log.
+    Events,
+    /// Change a setting of a sensor. The slot's text is its name, a space and the value.
+    SetSensor(ReplySlot),
+    /// Erase everything that was saved.
+    FactoryReset,
 }
 
 /// How urgent a save is.
@@ -394,8 +508,6 @@ pub enum SystemRequest {
     },
     /// Finish all saves first.
     PowerOff,
-    /// Erase everything that was saved.
-    FactoryReset,
     /// Lower the clock mark.
     ClockReset,
 }
@@ -778,8 +890,15 @@ pub enum RegionError {
     Wildcard,
 }
 
+/// A change that the running application makes. It cannot change contacts or signers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Edit<'a> {
+    Settings(SettingsChange<'a>),
+    Channel(ChannelEdit<'a>),
+}
+
 /// A change of the channel table.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ChannelEdit<'a> {
     Set {
         /// `None` takes the first empty row.
@@ -792,7 +911,8 @@ pub enum ChannelEdit<'a> {
 }
 
 /// Why the configuration was not changed. The old one stays in use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
 pub enum ChangeError {
     /// Another change is still being saved.
     Busy,
@@ -852,13 +972,28 @@ impl fmt::Debug for Event<'_> {
                 .field("line", &Hidden(line.len()))
                 .finish(),
             Self::CommandMore => f.write_str("CommandMore"),
-            Self::PortRoom { port, free } => f
+            Self::PortRoom {
+                port,
+                room,
+                signed_only,
+            } => f
                 .debug_struct("PortRoom")
                 .field("port", port)
-                .field("free", free)
+                .field("room", room)
+                .field("signed_only", signed_only)
                 .finish(),
             Self::Telemetry(update) => f.debug_tuple("Telemetry").field(update).finish(),
-            Self::ConfigChanged(change) => f.debug_tuple("ConfigChanged").field(change).finish(),
+            Self::Board(state) => state.fmt(f),
+            Self::Edit { token, edit } => f
+                .debug_struct("Edit")
+                .field("token", token)
+                .field("edit", edit)
+                .finish(),
+            Self::Answer { question, text } => f
+                .debug_struct("Answer")
+                .field("question", question)
+                .field("text", &text.map(|text| Hidden(text.len())))
+                .finish(),
             Self::TimeSet { time, source } => f
                 .debug_struct("TimeSet")
                 .field("time", time)
@@ -957,14 +1092,32 @@ impl fmt::Debug for TelemetryUpdate<'_> {
                 .field("channel", channel)
                 .field("kind", kind)
                 .finish(),
-            Self::Battery { millivolts } => f.debug_tuple("Battery").field(millivolts).finish(),
-            Self::ChipTemperature(value) => f.debug_tuple("ChipTemperature").field(value).finish(),
             Self::Location(location) => f.debug_tuple("Location").field(location).finish(),
             Self::SensorSetting { name, value } => f
                 .debug_struct("SensorSetting")
                 .field("name", name)
                 .field("value", &Hidden(value.len()))
                 .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for ChannelEdit<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Set {
+                row,
+                name,
+                secret,
+                key_len,
+            } => f
+                .debug_struct("Set")
+                .field("row", row)
+                .field("name", &Hidden(name.len()))
+                .field("secret", secret)
+                .field("key_len", key_len)
+                .finish(),
+            Self::Remove(row) => f.debug_tuple("Remove").field(row).finish(),
         }
     }
 }
@@ -1067,18 +1220,19 @@ pub mod owned {
     use alloc::vec::Vec;
     use core::fmt;
 
-    use amigo_proto::{PathBuf, TraceHashSize};
+    use amigo_proto::{PathBuf, SharedSecret, TraceHashSize};
     use amigo_radio::{Db, Dbm, Duration, RadioState};
     use serde::{Deserialize, Serialize};
 
     use super::{
-        Body, Category, Destination, Event, Location, PersistError, PowerState, Reading,
-        ReadingKind, ReplyRequest, RouteChoice, SendOptions, SendRequest, TelemetryUpdate,
+        BoardState, Body, Category, ChannelEdit, Destination, Edit, Event, Location, PersistError,
+        PowerState, Reading, ReadingKind, ReplyRequest, RouteChoice, SendOptions, SendRequest,
+        TelemetryUpdate,
     };
     use crate::settings::{SettingOf, SettingsChange};
     use crate::types::{
-        EpochSecs, IdentitySlot, Link, Origin, PersistToken, Port, RegionChoice, ReplyHandle,
-        SendToken, TimeSource, TxToken,
+        ChannelId, ChannelKeyLen, EditToken, EpochSecs, IdentitySlot, Link, Origin, PersistToken,
+        Port, QuestionId, RegionChoice, ReplyHandle, SendToken, TimeSource, TxToken,
     };
 
     /// See [`Event`]. `Debug` hides the contents, as it does there, but serialising does not:
@@ -1118,10 +1272,19 @@ pub mod owned {
         CommandMore,
         PortRoom {
             port: Port,
-            free: u8,
+            room: Option<u8>,
+            signed_only: bool,
         },
         Telemetry(OwnedTelemetryUpdate),
-        ConfigChanged(Vec<SettingOf<String>>),
+        Board(BoardState),
+        Edit {
+            token: EditToken,
+            edit: OwnedEdit,
+        },
+        Answer {
+            question: QuestionId,
+            text: Result<String, ()>,
+        },
         TimeSet {
             time: EpochSecs,
             source: TimeSource,
@@ -1134,6 +1297,25 @@ pub mod owned {
         Power(PowerState),
         ImageConfirmed,
         Tick,
+    }
+
+    /// See [`Edit`].
+    #[derive(Clone, PartialEq, Serialize, Deserialize)]
+    pub enum OwnedEdit {
+        Settings(Vec<SettingOf<String>>),
+        Channel(OwnedChannelEdit),
+    }
+
+    /// See [`ChannelEdit`].
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum OwnedChannelEdit {
+        Set {
+            row: Option<ChannelId>,
+            name: String,
+            secret: SharedSecret,
+            key_len: ChannelKeyLen,
+        },
+        Remove(ChannelId),
     }
 
     /// See [`Body`].
@@ -1205,10 +1387,6 @@ pub mod owned {
             channel: u8,
             kind: ReadingKind,
         },
-        Battery {
-            millivolts: Option<u16>,
-        },
-        ChipTemperature(Option<f32>),
         Location(Option<Location>),
         SensorSetting {
             name: String,
@@ -1219,6 +1397,18 @@ pub mod owned {
     impl fmt::Debug for OwnedEvent {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             self.with(|event| event.fmt(f))
+        }
+    }
+
+    impl fmt::Debug for OwnedEdit {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.with(|edit| edit.fmt(f))
+        }
+    }
+
+    impl fmt::Debug for OwnedChannelEdit {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.borrow().fmt(f)
         }
     }
 
@@ -1277,14 +1467,25 @@ pub mod owned {
                     line: line.to_owned(),
                 },
                 Event::CommandMore => Self::CommandMore,
-                Event::PortRoom { port, free } => Self::PortRoom { port, free },
+                Event::PortRoom {
+                    port,
+                    room,
+                    signed_only,
+                } => Self::PortRoom {
+                    port,
+                    room,
+                    signed_only,
+                },
                 Event::Telemetry(update) => Self::Telemetry(update.into()),
-                Event::ConfigChanged(SettingsChange(settings)) => Self::ConfigChanged(
-                    settings
-                        .iter()
-                        .map(|setting| setting.map(|text| (*text).to_owned()))
-                        .collect(),
-                ),
+                Event::Board(state) => Self::Board(state),
+                Event::Edit { token, edit } => Self::Edit {
+                    token,
+                    edit: edit.into(),
+                },
+                Event::Answer { question, text } => Self::Answer {
+                    question,
+                    text: text.map(ToOwned::to_owned),
+                },
                 Event::TimeSet { time, source } => Self::TimeSet { time, source },
                 Event::Persisted { token, result } => Self::Persisted { token, result },
                 Event::RadioState(state) => Self::RadioState(state),
@@ -1337,18 +1538,25 @@ pub mod owned {
                 Self::Reply { to, bytes } => Event::Reply(ReplyRequest { to: *to, bytes }),
                 Self::Command { from, line } => Event::Command { from: *from, line },
                 Self::CommandMore => Event::CommandMore,
-                Self::PortRoom { port, free } => Event::PortRoom {
+                Self::PortRoom {
+                    port,
+                    room,
+                    signed_only,
+                } => Event::PortRoom {
                     port: *port,
-                    free: *free,
+                    room: *room,
+                    signed_only: *signed_only,
                 },
                 Self::Telemetry(update) => Event::Telemetry(update.borrow()),
-                Self::ConfigChanged(settings) => {
-                    let settings: Vec<_> = settings
-                        .iter()
-                        .map(|setting| setting.map(String::as_str))
-                        .collect();
-                    return f(Event::ConfigChanged(SettingsChange(&settings)));
+                Self::Board(state) => Event::Board(*state),
+                Self::Edit { token, edit } => {
+                    let token = *token;
+                    return edit.with(|edit| f(Event::Edit { token, edit }));
                 }
+                Self::Answer { question, text } => Event::Answer {
+                    question: *question,
+                    text: text.as_deref().map_err(|error| *error),
+                },
                 Self::TimeSet { time, source } => Event::TimeSet {
                     time: *time,
                     source: *source,
@@ -1363,6 +1571,74 @@ pub mod owned {
                 Self::Tick => Event::Tick,
             };
             f(event)
+        }
+    }
+
+    impl From<Edit<'_>> for OwnedEdit {
+        fn from(edit: Edit<'_>) -> Self {
+            match edit {
+                Edit::Settings(SettingsChange(settings)) => Self::Settings(
+                    settings
+                        .iter()
+                        .map(|setting| setting.map(|text| (*text).to_owned()))
+                        .collect(),
+                ),
+                Edit::Channel(edit) => Self::Channel(edit.into()),
+            }
+        }
+    }
+
+    impl OwnedEdit {
+        /// Calls `f` with the edit, see [`OwnedEvent::with`].
+        pub fn with<R>(&self, f: impl FnOnce(Edit<'_>) -> R) -> R {
+            match self {
+                Self::Settings(settings) => {
+                    let settings: Vec<_> = settings
+                        .iter()
+                        .map(|setting| setting.map(String::as_str))
+                        .collect();
+                    f(Edit::Settings(SettingsChange(&settings)))
+                }
+                Self::Channel(edit) => f(Edit::Channel(edit.borrow())),
+            }
+        }
+    }
+
+    impl From<ChannelEdit<'_>> for OwnedChannelEdit {
+        fn from(edit: ChannelEdit<'_>) -> Self {
+            match edit {
+                ChannelEdit::Set {
+                    row,
+                    name,
+                    secret,
+                    key_len,
+                } => Self::Set {
+                    row,
+                    name: name.to_owned(),
+                    secret: secret.clone(),
+                    key_len,
+                },
+                ChannelEdit::Remove(row) => Self::Remove(row),
+            }
+        }
+    }
+
+    impl OwnedChannelEdit {
+        pub fn borrow(&self) -> ChannelEdit<'_> {
+            match self {
+                Self::Set {
+                    row,
+                    name,
+                    secret,
+                    key_len,
+                } => ChannelEdit::Set {
+                    row: *row,
+                    name,
+                    secret,
+                    key_len: *key_len,
+                },
+                Self::Remove(row) => ChannelEdit::Remove(*row),
+            }
         }
     }
 
@@ -1497,8 +1773,6 @@ pub mod owned {
                     max_age,
                 },
                 TelemetryUpdate::Clear { channel, kind } => Self::Clear { channel, kind },
-                TelemetryUpdate::Battery { millivolts } => Self::Battery { millivolts },
-                TelemetryUpdate::ChipTemperature(value) => Self::ChipTemperature(value),
                 TelemetryUpdate::Location(location) => Self::Location(location),
                 TelemetryUpdate::SensorSetting { name, value } => Self::SensorSetting {
                     name: name.to_owned(),
@@ -1526,10 +1800,6 @@ pub mod owned {
                     channel: *channel,
                     kind: *kind,
                 },
-                Self::Battery { millivolts } => TelemetryUpdate::Battery {
-                    millivolts: *millivolts,
-                },
-                Self::ChipTemperature(value) => TelemetryUpdate::ChipTemperature(*value),
                 Self::Location(location) => TelemetryUpdate::Location(*location),
                 Self::SensorSetting { name, value } => {
                     TelemetryUpdate::SensorSetting { name, value }

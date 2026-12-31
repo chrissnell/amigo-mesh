@@ -234,7 +234,8 @@ impl AutoAdd {
     };
 }
 
-/// How often a text is sent until it is acknowledged.
+/// How often a text is sent until it is acknowledged: 1 to 4 times in all, because there are only
+/// four attempt numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
 pub struct TextAttempts {
@@ -449,6 +450,7 @@ pub struct SettingsChange<'a>(pub &'a [Setting<'a>]);
 
 /// When a change takes effect. For a group, the last that applies to any of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
 pub enum Applied {
     Now,
     AfterReboot,
@@ -778,9 +780,8 @@ impl Settings {
                     flood,
                     no_path,
                 } = value;
-                let in_range = [direct, flood, no_path].iter().all(|n| (0..=5).contains(n));
-                // Otherwise some texts would never be sent.
-                if !in_range || direct == 0 && flood == 0 || no_path == 0 {
+                let total = u16::from(direct) + u16::from(flood);
+                if !(1..=4).contains(&total) || !(1..=4).contains(&no_path) {
                     return Err(SettingsError::OutOfRange(key));
                 }
                 self.text_attempts = value;

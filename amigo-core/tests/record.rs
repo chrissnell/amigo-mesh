@@ -4,17 +4,20 @@
 use amigo_core::config::{BoardLimits, Profile};
 use amigo_core::event::owned::OwnedEvent;
 use amigo_core::event::{
-    Action, Body, Category, Destination, Location, Outcome, PersistClass, PersistError, PowerState,
-    Reading, ReadingKind, RecordKey, ReplyRequest, RouteChoice, SendOptions, SendRequest,
-    TelemetryUpdate,
+    Action, BoardState, Body, Category, ChangeError, ChannelEdit, Destination, Edit, Fate,
+    Location, Note, Outcome, PersistClass, PersistError, PowerState, Question, Reading,
+    ReadingKind, RecordKey, ReplyRequest, RouteChoice, SendOptions, SendRequest, TelemetryUpdate,
 };
-use amigo_core::settings::{Rules, SettingOf};
+use amigo_core::settings::{Applied, Rules, SettingKey, SettingOf, SettingsError};
 use amigo_core::{
-    ClientRow, EpochSecs, Event, IdentitySlot, Link, Origin, PersistOwner, PersistToken, Port,
-    RegionChoice, RegionId, ReplyHandle, SendToken, Settings, SettingsChange, Slot, TimeSource,
+    ChannelId, ChannelKeyLen, ClientRow, ContactRow, DropReason, EditToken, EpochSecs, Event,
+    IdentitySlot, Link, Origin, PersistOwner, PersistToken, Port, QuestionId, RegionChoice,
+    RegionId, ReplyHandle, SendToken, Settings, SettingsChange, Slot, TimeSource, TrialKind,
     TxToken,
 };
-use amigo_proto::{ChannelHash, PathRef, Position, PublicKey, TraceHashSize};
+use amigo_proto::{
+    ChannelHash, PacketHash, PathRef, Position, PublicKey, SharedSecret, TraceHashSize,
+};
 use amigo_radio::{Db, Dbm, Duration, Hertz, RadioState};
 
 const ADMIN: Origin = Origin::StockAdmin {
@@ -50,7 +53,7 @@ fn bodies() -> [Body<'static>; 10] {
     ]
 }
 
-fn telemetry() -> [TelemetryUpdate<'static>; 6] {
+fn telemetry() -> [TelemetryUpdate<'static>; 4] {
     [
         TelemetryUpdate::Set {
             channel: 2,
@@ -62,10 +65,6 @@ fn telemetry() -> [TelemetryUpdate<'static>; 6] {
             channel: 2,
             kind: ReadingKind::Distance,
         },
-        TelemetryUpdate::Battery {
-            millivolts: Some(4200),
-        },
-        TelemetryUpdate::ChipTemperature(Some(41.5)),
         TelemetryUpdate::Location(Some(Location {
             position: Position {
                 latitude: -1,
@@ -163,13 +162,55 @@ fn event_serde_round_trip() {
         Event::CommandMore,
         Event::PortRoom {
             port: Port(16),
-            free: 2,
+            room: Some(2),
+            signed_only: true,
         },
-        Event::ConfigChanged(SettingsChange(&[
-            SettingOf::Name(IdentitySlot::Relay, "a \"hill\""),
-            SettingOf::AirtimeFactor(0.1),
-            SettingOf::Latitude(47.606_209),
-        ])),
+        Event::PortRoom {
+            port: Port(17),
+            room: None,
+            signed_only: false,
+        },
+        Event::Board(BoardState::default()),
+        Event::Board(BoardState {
+            battery_millivolts: Some(4200),
+            chip_temperature: Some(41.5),
+            usb: Some(true),
+            solar_charging: Some(false),
+            external_power: true,
+            charging: true,
+            radio_faults: 3,
+            radio_resets: 2,
+            storage_fault: true,
+        }),
+        Event::Edit {
+            token: EditToken(5),
+            edit: Edit::Settings(SettingsChange(&[
+                SettingOf::Name(IdentitySlot::Relay, "a \"hill\""),
+                SettingOf::AirtimeFactor(0.1),
+                SettingOf::Latitude(47.606_209),
+            ])),
+        },
+        Event::Edit {
+            token: EditToken(6),
+            edit: Edit::Channel(ChannelEdit::Set {
+                row: Some(ChannelId(15)),
+                name: "#hills",
+                secret: &SharedSecret([0xCD; 32]),
+                key_len: ChannelKeyLen::Bytes16,
+            }),
+        },
+        Event::Edit {
+            token: EditToken(7),
+            edit: Edit::Channel(ChannelEdit::Remove(ChannelId(1))),
+        },
+        Event::Answer {
+            question: QuestionId(8),
+            text: Ok("no crash"),
+        },
+        Event::Answer {
+            question: QuestionId(9),
+            text: Err(()),
+        },
         Event::TimeSet {
             time: EpochSecs(1_800_000_000),
             source: TimeSource::Gps,
@@ -194,6 +235,88 @@ fn event_serde_round_trip() {
     ] {
         round_trip(event);
     }
+}
+
+fn notes() -> Vec<Note> {
+    let packet = |snr, rssi, fate| Note::Packet {
+        hash: PacketHash([1, 2, 3, 4, 5, 6, 7, 8]),
+        header: 0x11,
+        hops: 3,
+        snr,
+        rssi,
+        airtime: Duration::from_micros(713_728),
+        fate,
+    };
+    let (snr, rssi) = (Some(Db(-13)), Some(Dbm(-401)));
+    let mut notes = vec![
+        packet(snr, rssi, Fate::Heard),
+        packet(snr, rssi, Fate::Relayed),
+        packet(None, None, Fate::Sent),
+        Note::Damaged {
+            airtime: Duration::from_micros(1),
+        },
+        Note::SignersLost,
+        Note::ContactsFull,
+        Note::ClientsFull,
+        Note::KeysClash,
+        Note::SaveFailed(RecordKey::Contact(ContactRow(199))),
+    ];
+    notes.extend(DropReason::ALL.map(|reason| packet(snr, rssi, Fate::Dropped(reason))));
+    for kind in [TrialKind::Radio, TrialKind::Power, TrialKind::DefaultRegion] {
+        notes.extend([
+            Note::TrialBegan(kind),
+            Note::TrialKept(kind),
+            Note::TrialReverted(kind),
+        ]);
+    }
+    notes
+}
+
+fn questions() -> [Question; 5] {
+    [
+        Question::Crash,
+        Question::ClearCrash,
+        Question::Events,
+        Question::SetSensor(Slot::new(2, 9)),
+        Question::FactoryReset,
+    ]
+}
+
+/// Each way an edit can end.
+fn results() -> [Result<Applied, ChangeError>; 14] {
+    [
+        Ok(Applied::Now),
+        Ok(Applied::AfterReboot),
+        Ok(Applied::Trial),
+        Err(ChangeError::Busy),
+        Err(ChangeError::Settings(SettingsError::TwoRecords)),
+        Err(ChangeError::Save(PersistError::Flash)),
+        Err(ChangeError::ChannelsFull),
+        Err(ChangeError::UnknownChannel),
+        Err(ChangeError::BadChannelName),
+        Err(ChangeError::UnknownRegion),
+        Err(ChangeError::KeyClash(IdentitySlot::Endpoint)),
+        Err(ChangeError::NoTrial),
+        Err(ChangeError::NoRandom),
+        Err(ChangeError::Settings(SettingsError::OutOfRange(
+            SettingKey::TextAttempts,
+        ))),
+    ]
+}
+
+#[test]
+fn notes_questions_and_results_round_trip() {
+    let mut actions: Vec<_> = notes().into_iter().map(Action::Note).collect();
+    actions.extend(questions().map(|about| Action::Ask {
+        question: QuestionId(3),
+        about,
+    }));
+    actions.extend(results().map(|result| Action::Edited {
+        token: EditToken(4),
+        result,
+    }));
+    let json = serde_json::to_string(&actions).unwrap();
+    assert_eq!(serde_json::from_str::<Vec<Action>>(&json).unwrap(), actions);
 }
 
 #[test]

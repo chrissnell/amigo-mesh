@@ -8,11 +8,11 @@ use core::num::NonZeroU32;
 use amigo_proto::{
     AckCode, ChannelHash, NodeType, PacketHash, PathBuf, PublicKey, RegionKey, SharedSecret,
 };
-use amigo_radio::{Db, Dbm, Duration, Instant};
+use amigo_radio::{Db, Dbm, Duration, Instant, RadioState};
 
-use crate::event::CommandReply;
+use crate::event::{CommandReply, PowerState};
 use crate::limits::{COMMAND_PREFIX, MAX_COMMAND_REPLY};
-use crate::settings::Trial;
+use crate::settings::{RelayMode, Trial};
 
 // ---- Rows by number ----
 
@@ -292,6 +292,17 @@ pub enum PersistOwner {
     Trial,
 }
 
+/// Names one [`Event::Edit`](crate::Event::Edit). The caller chooses it, different from all that
+/// have no result yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub struct EditToken(pub u32);
+
+/// Names one [`Action::Ask`](crate::Action::Ask).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub struct QuestionId(pub u32);
+
 /// Names one change of the configuration, from its check until it is saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChangeId(pub u32);
@@ -345,10 +356,13 @@ pub enum Origin {
         /// Where it is logged in.
         identity: IdentitySlot,
     },
-    /// Over the mesh, in a signed command.
+    /// Over the mesh, in a command signed by somebody on the list of signers. A signer is trusted
+    /// with the whole node: on one that relays and also has an endpoint, a command to either
+    /// identity may change both. No other origin from the mesh may do that.
     Signed {
         signer: SignerId,
-        /// Where the command was sent to. The signature covers it.
+        /// Where the command was sent to. The signature covers it, but it does not limit what
+        /// the command may change.
         identity: IdentitySlot,
     },
     /// The end of a trial that nobody confirmed.
@@ -362,11 +376,11 @@ impl Origin {
     }
 
     /// Whether it may change what belongs to one identity, such as its name, its passwords and
-    /// the rights of its clients. Being admin of one identity gives no rights over the other's.
+    /// the rights of its clients. An admin by password has no rights over the other identity.
     pub fn may_change(self, slot: IdentitySlot) -> bool {
         match self {
-            Self::StockAdmin { identity, .. } | Self::Signed { identity, .. } => identity == slot,
-            Self::Usb | Self::Application | Self::TrialRevert => true,
+            Self::StockAdmin { identity, .. } => identity == slot,
+            Self::Signed { .. } | Self::Usb | Self::Application | Self::TrialRevert => true,
         }
     }
 }
@@ -588,6 +602,7 @@ impl fmt::Debug for IdentityKeys {
 
 /// Length of a channel's key. It decides what a channel's hash is calculated from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
 pub enum ChannelKeyLen {
     Bytes16,
     Bytes32,
@@ -745,14 +760,32 @@ pub enum SeenState {
     /// Opened by us, or handled in another way that a later copy must not repeat.
     Handled,
     /// A later copy may be relayed, if the settings say so.
-    NotRelayed(NotRelayed),
+    NotRelayed(DropReason),
 }
 
-/// Why a packet was not relayed.
+/// Why nothing more was done with a received packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum NotRelayed {
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum DropReason {
+    /// Its contents cannot be read.
+    Malformed,
+    /// For another node, and not to be relayed by its kind or route.
+    NotForUs,
+    /// A repeat. MeshCore's status counts the two kinds apart.
+    DuplicateFlood,
+    DuplicateDirect,
+    /// Our own packet, sent back to us.
+    Reflected,
+    /// It did not open with any key, and was not relayed either. One that was relayed is no
+    /// drop: most likely it was for somebody else.
+    BadCheck,
+    BadSignature,
+    /// Too many of its kind at this time.
+    OverLimit,
+    /// No room to wait for its delay or for slow work with keys.
+    HeldFull,
     /// Relaying is paused, disabled or not allowed.
-    Off,
+    RelayOff,
     HopLimit,
     PathFull,
     Loop,
@@ -761,8 +794,29 @@ pub enum NotRelayed {
     /// The outgoing table is full.
     QueueFull,
     Airtime,
-    /// Not to be relayed by its kind, or it is damaged.
-    Invalid,
+}
+
+impl DropReason {
+    /// In the order of [`Counters::dropped`].
+    pub const ALL: [Self; 16] = [
+        Self::Malformed,
+        Self::NotForUs,
+        Self::DuplicateFlood,
+        Self::DuplicateDirect,
+        Self::Reflected,
+        Self::BadCheck,
+        Self::BadSignature,
+        Self::OverLimit,
+        Self::HeldFull,
+        Self::RelayOff,
+        Self::HopLimit,
+        Self::PathFull,
+        Self::Loop,
+        Self::Region,
+        Self::QueueFull,
+        Self::Airtime,
+    ];
+    pub const COUNT: usize = Self::ALL.len();
 }
 
 /// A packet to send, from its first draft until its last acknowledgement.
@@ -1189,6 +1243,7 @@ pub struct AdvertTimers {
 
 /// What can be on trial.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
 pub enum TrialKind {
     Radio,
     Power,
@@ -1202,6 +1257,46 @@ pub struct TrialSnapshot {
     pub left: Duration,
     /// Who has logged in during this trial, and must now also send a command.
     pub login: Option<ClientRow>,
+}
+
+// ---- State for reading ----
+
+/// How the node is, apart from its tables and settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub radio: RadioState,
+    pub power: PowerState,
+    pub relay: RelayMode,
+    /// `None` if no time is known.
+    pub time: Option<(EpochSecs, TimeSource)>,
+    /// By [`TrialKind`], as in [`SleepSnapshot::trials`].
+    pub trials: [Option<TrialSnapshot>; 3],
+    /// Outgoing packets that are not sent yet.
+    pub queue: u8,
+    /// See [`BootState::signers_lost`](crate::BootState::signers_lost).
+    pub signers_lost: bool,
+    /// See [`BootState::random`](crate::BootState::random).
+    pub random: bool,
+    pub counters: Counters,
+}
+
+/// Counted since the start, or since a command cleared them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    pub received_flood: u32,
+    pub received_direct: u32,
+    /// Packets with a bad checksum. They are in no other counter.
+    pub damaged: u32,
+    pub sent_flood: u32,
+    pub sent_direct: u32,
+    /// Sent although the channel never became free.
+    pub forced: u32,
+    pub tx_airtime: Duration,
+    pub rx_airtime: Duration,
+    /// Faults, as MeshCore's status reports them.
+    pub errors: u16,
+    /// The place of a reason is `reason as usize`.
+    pub dropped: [u32; DropReason::COUNT],
 }
 
 #[cfg(test)]

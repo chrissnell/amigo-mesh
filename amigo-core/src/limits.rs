@@ -11,14 +11,22 @@ use crate::types::{
 
 /// Actions that one call of the core can ask for. If more is due, it asks to be called again.
 pub const MAX_ACTIONS: usize = 16;
-/// Longest reply to a text command in bytes, without the prefix (`CommonCLI.cpp`).
-pub const MAX_COMMAND_REPLY: usize = 160;
+/// Longest reply to a text command in bytes, without the prefix. With it, this is the longest
+/// text that fits in a packet.
+pub const MAX_COMMAND_REPLY: usize = 159;
 /// Longest prefix that a reply repeats.
 pub const COMMAND_PREFIX: usize = 3;
 /// Requests of applications that wait for an answer at the same time.
 pub const PENDING_REPLIES: usize = 4;
 /// Time for an application to answer. Then the core confirms the request without an answer.
 pub const REPLY_TIME: Duration = Duration::from_secs(8);
+/// Ports that applications can listen on at the same time, without the core's own.
+pub const PORTS: usize = 8;
+/// Time to answer a [`Question`](crate::event::Question). Then the command gets an error.
+pub const ANSWER_TIME: Duration = Duration::from_secs(3);
+/// The same for [`Question::FactoryReset`](crate::event::Question::FactoryReset), because
+/// erasing is slow.
+pub const ERASE_TIME: Duration = Duration::from_secs(60);
 /// Messages held for nodes that sleep.
 pub const HELD_MESSAGES: usize = 8;
 /// Values that applications can supply for telemetry.

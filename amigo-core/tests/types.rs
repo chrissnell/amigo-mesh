@@ -1,11 +1,13 @@
 use amigo_core::event::{Action, Actions, CommandReply, Delivery, DeliveryBody, Location, Reading};
-use amigo_core::limits::{MAX_ACTIONS, MAX_TABLE_BYTES};
+use amigo_core::limits::{MAX_ACTIONS, MAX_COMMAND_REPLY, MAX_TABLE_BYTES};
 use amigo_core::{
-    ChannelRow, ClientEntry, ClientRole, ContactEntry, ContactFlags, CoreResources, InboxRow,
-    NeighbourRow, Origin, Permissions, RegionRow, ReplySlot, ReplyText, RowStore, RxRow, SeenRow,
-    SentRow, ShortStr, Slot, StoredPassword, TimeSource, Trust, TxRow, Uptime,
+    ChannelRow, ClientEntry, ClientRole, ContactEntry, ContactFlags, CoreResources, Counters,
+    DropReason, InboxRow, NeighbourRow, Origin, Permissions, RegionRow, ReplySlot, ReplyText,
+    RowStore, RxRow, SeenRow, SentRow, ShortStr, Slot, StoredPassword, TimeSource, Trust, TxRow,
+    Uptime,
 };
 use amigo_proto::Position;
+use amigo_proto::build::MAX_DATAGRAM;
 use amigo_radio::Instant;
 
 #[test]
@@ -186,6 +188,32 @@ fn stored_reply_reads_back_whole() {
         };
         assert_eq!(stored.as_reply(), reply);
     }
+}
+
+/// So `reason as usize` finds the counter of a reason.
+#[test]
+fn every_drop_reason_has_a_counter() {
+    let mut counters = Counters::default();
+    for (place, reason) in DropReason::ALL.into_iter().enumerate() {
+        assert_eq!(reason as usize, place, "{reason:?}");
+        counters.dropped[reason as usize] += 1;
+    }
+    assert_eq!(counters.dropped, [1; DropReason::COUNT]);
+}
+
+/// A text packet has four bytes of time and one of flags before the text.
+#[test]
+fn longest_reply_fills_a_packet() {
+    assert_eq!(MAX_COMMAND_REPLY, 159);
+    assert_eq!(4 + 1 + ReplyText::MAX, MAX_DATAGRAM);
+}
+
+/// Callers copy each action out of the list.
+#[test]
+fn actions_are_small_copies() {
+    const fn copy<T: Copy>() {}
+    copy::<Action>();
+    assert_eq!(size_of::<Action>(), 48);
 }
 
 #[test]

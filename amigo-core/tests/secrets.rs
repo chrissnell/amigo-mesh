@@ -3,18 +3,19 @@
 use std::fmt::Debug;
 
 use amigo_core::event::{
-    Body, CommandReply, Delivery, DeliveryBody, Destination, Event, ReplyRequest, SendOptions,
-    SendRequest, Sender, TelemetryUpdate,
+    Body, ChannelEdit, CommandReply, Delivery, DeliveryBody, Destination, Edit, Event,
+    ReplyRequest, SendOptions, SendRequest, Sender, TelemetryUpdate,
 };
 use amigo_core::settings::{SettingKey, SettingOf, SettingsError};
 use amigo_core::types::{
     InboxKind, InboxSender, InboxState, ReplyText, RxWait, TxExpects, TxOwner, TxState,
 };
 use amigo_core::{
-    ChannelId, IdentitySlot, InboxRow, Link, Origin, Port, RegionChoice, ReplyHandle, RowStore,
-    RxRow, SendToken, Setting, SettingsChange, ShortBytes, ShortStr, Slot, Trust, TxRow,
+    ChannelId, ChannelKeyLen, EditToken, IdentitySlot, InboxRow, Link, Origin, Port, QuestionId,
+    RegionChoice, ReplyHandle, RowStore, RxRow, SendToken, Setting, SettingsChange, ShortBytes,
+    ShortStr, Slot, Trust, TxRow,
 };
-use amigo_proto::{AckCode, NodeType, PacketHash, PublicKey, TraceHashSize};
+use amigo_proto::{AckCode, NodeType, PacketHash, PublicKey, SharedSecret, TraceHashSize};
 use amigo_radio::{Db, Dbm, Duration, Instant};
 
 const MARK: &str = "marker-text";
@@ -38,6 +39,14 @@ const PASSWORDS: [Setting<'static>; 3] = [
     SettingOf::GuestPassword(RELAY, MARK),
     SettingOf::ReadOnlyPassword(RELAY, MARK),
 ];
+
+/// The key starts with the text too.
+const CHANNEL: ChannelEdit<'static> = ChannelEdit::Set {
+    row: None,
+    name: MARK,
+    secret: &SharedSecret(*b"marker-text.....marker-text....."),
+    key_len: ChannelKeyLen::Bytes32,
+};
 
 fn bodies() -> [Body<'static>; 7] {
     let port = Port(300);
@@ -88,7 +97,18 @@ fn events() -> Vec<Event<'static>> {
             name: "token",
             value: MARK,
         }),
-        Event::ConfigChanged(SettingsChange(&PASSWORDS)),
+        Event::Edit {
+            token: EditToken(1),
+            edit: Edit::Settings(SettingsChange(&PASSWORDS)),
+        },
+        Event::Edit {
+            token: EditToken(1),
+            edit: Edit::Channel(CHANNEL),
+        },
+        Event::Answer {
+            question: QuestionId(1),
+            text: Ok(MARK),
+        },
     ];
     events.extend(bodies().map(|body| {
         Event::Send(SendRequest {
@@ -117,6 +137,15 @@ fn events_hide_their_contents() {
     for body in bodies() {
         check(&body);
     }
+    check(&CHANNEL);
+    let answer = Event::Answer {
+        question: QuestionId(1),
+        text: Ok(MARK),
+    };
+    assert_eq!(
+        format!("{answer:?}"),
+        "Answer { question: QuestionId(1), text: Ok(11 bytes) }"
+    );
     let text = format!("{:?}", Body::Text(BYTES));
     assert_eq!(text, "Text(11 bytes)");
     assert_eq!(format!("{:?}", Body::Login { password: BYTES }), "Login");
@@ -125,11 +154,17 @@ fn events_hide_their_contents() {
 #[test]
 #[cfg(feature = "record")]
 fn owned_events_hide_their_contents() {
-    use amigo_core::event::owned::{OwnedBody, OwnedEvent, OwnedTelemetryUpdate};
+    use amigo_core::event::owned::{
+        OwnedBody, OwnedChannelEdit, OwnedEdit, OwnedEvent, OwnedTelemetryUpdate,
+    };
+    check(&OwnedChannelEdit::from(CHANNEL));
     for event in events() {
         check(&OwnedEvent::from(event));
         if let Event::Telemetry(update) = event {
             check(&OwnedTelemetryUpdate::from(update));
+        }
+        if let Event::Edit { edit, .. } = event {
+            check(&OwnedEdit::from(edit));
         }
     }
     for body in bodies() {
