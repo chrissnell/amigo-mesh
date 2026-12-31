@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use amigo_core::event::PersistClass::{Critical, Lazy, Prompt};
 use amigo_core::event::PersistError;
+use amigo_mesh::storage::flash::FlashError;
 use amigo_mesh::storage::queue::*;
+use amigo_mesh::storage::store::StoreError;
 use amigo_radio::{Duration, Instant};
 
 type Queue = SaveQueue<u16, u32, 8, 16>;
@@ -224,6 +226,23 @@ fn no_room_is_final_and_refused_is_not() {
     assert_eq!(answer.tokens, [2]);
     assert_eq!(queue.next_due(), Some(START + RETRY_DELAY));
     assert_eq!(queue.fault(), None);
+}
+
+#[test]
+fn the_result_of_a_store_gives_an_outcome() {
+    type Error = StoreError<FlashError<()>>;
+    let flash = |error| Err::<(), Error>(StoreError::Flash(error));
+    for (result, outcome) in [
+        (Ok(()), Outcome::Saved),
+        (Err(StoreError::Full), Outcome::NoRoom),
+        (Err(StoreError::TooLong { max: 9 }), Outcome::NoRoom),
+        (Err(StoreError::Newer { needed: 9 }), Outcome::Refused),
+        (Err(StoreError::NotWritten), Outcome::Failed),
+        (flash(FlashError::Refused), Outcome::Refused),
+        (flash(FlashError::Driver(())), Outcome::Failed),
+    ] {
+        assert_eq!(Outcome::of_one(&result), outcome);
+    }
 }
 
 #[test]

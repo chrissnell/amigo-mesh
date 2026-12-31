@@ -8,3 +8,4 @@ pub mod layout;
 pub mod probe;
 pub mod queue;
 pub mod record;
+pub mod store;

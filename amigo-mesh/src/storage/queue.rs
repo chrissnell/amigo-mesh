@@ -14,6 +14,9 @@ use amigo_core::event::{PersistClass, PersistError};
 use amigo_radio::{Duration, Instant};
 use heapless::Vec;
 
+use super::flash::FlashError;
+use super::store::StoreError;
+
 /// How long a [`PersistClass::Prompt`] save waits for more changes.
 pub const PROMPT_DELAY: Duration = Duration::from_secs(5);
 /// The same for [`PersistClass::Lazy`].
@@ -39,6 +42,17 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// For a record that is in one store. [`super::store::Saved`] says more than this: look at it
+    /// too.
+    pub fn of_one<T, E>(result: &Result<T, StoreError<FlashError<E>>>) -> Self {
+        match result {
+            Ok(_) => Self::Saved,
+            Err(StoreError::Full | StoreError::TooLong { .. }) => Self::NoRoom,
+            Err(StoreError::Flash(FlashError::Refused) | StoreError::Newer { .. }) => Self::Refused,
+            Err(_) => Self::Failed,
+        }
+    }
+
     /// For a record that is in two stores.
     pub fn of_two(a: Self, b: Self) -> Self {
         match (a, b) {
