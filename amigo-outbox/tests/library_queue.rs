@@ -31,15 +31,15 @@ fn pop(flash: &mut MockFlash) -> Result<Option<u32>, Error<MockError>> {
     Ok(item.map(|bytes| u32::from_le_bytes(bytes[..4].try_into().unwrap())))
 }
 
-fn all(flash: &mut MockFlash) -> Vec<u32> {
+fn all(flash: &mut MockFlash) -> Result<Vec<u32>, Error<MockError>> {
     let mut queue = QueueStorage::new(flash, QueueConfig::new(RANGE), Cache::new_uncached());
     let mut buffer = [0; 128];
-    let mut iterator = block_on(queue.iter()).unwrap();
+    let mut iterator = block_on(queue.iter())?;
     let mut found = Vec::new();
-    while let Some(entry) = block_on(iterator.next(&mut buffer)).unwrap() {
+    while let Some(entry) = block_on(iterator.next(&mut buffer))? {
         found.push(u32::from_le_bytes(entry[..4].try_into().unwrap()));
     }
-    found
+    Ok(found)
 }
 
 fn pop_one(flash: &mut MockFlash, n: u32) -> Result<(), Error<MockError>> {
@@ -58,6 +58,7 @@ struct Outcomes {
     /// The push succeeded, but the record cannot be read.
     new_record_lost: u32,
     refuses_every_push: u32,
+    refuses_to_read: u32,
     impossible_writes: u32,
 }
 
@@ -102,7 +103,11 @@ fn cut_erase_can_lose_records_and_block_the_queue() {
 fn check(mut flash: MockFlash, n: u32, outcomes: &mut Outcomes) {
     outcomes.cuts += 1;
     let waiting: Vec<u32> = (n + 1 - WAITING..n).collect();
-    let found = all(&mut flash);
+    let Ok(found) = all(&mut flash) else {
+        // What the erase left looks like a record that is longer than the buffer.
+        outcomes.refuses_to_read += 1;
+        return;
+    };
     if waiting.iter().any(|n| !found.contains(n)) {
         outcomes.waiting_record_lost += 1;
     }
@@ -120,7 +125,7 @@ fn check(mut flash: MockFlash, n: u32, outcomes: &mut Outcomes) {
         push(&mut flash, 0).unwrap();
         return;
     }
-    let found = all(&mut flash);
+    let found = all(&mut flash).unwrap();
     if waiting.iter().any(|n| !found.contains(n)) {
         outcomes.waiting_record_lost_later += 1;
     }
