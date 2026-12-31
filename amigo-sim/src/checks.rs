@@ -194,7 +194,8 @@ pub struct AirtimeRule {
     /// MeshCore's airtime factor, in thousandths: a budget of 1 / (1 + factor) of an hour, which refills at
     /// the same rate (`src/Dispatcher.cpp:39-56`). It is full after a reboot.
     pub factor: Option<u32>,
-    /// The most in any hour, reboots included.
+    /// The most in any hour. The count starts at zero after a reboot, because a node that lost its power
+    /// cannot know what it sent. It goes on through [`crate::Fault::Sleep`].
     pub hourly: Option<Duration>,
 }
 
@@ -385,7 +386,6 @@ impl Checks {
             name: std::mem::take(&mut node.name),
             blind: node.blind,
             rules: std::mem::take(&mut node.rules),
-            sent: std::mem::take(&mut node.sent),
             counts: std::mem::take(&mut node.counts),
             // A reboot loop is a busy loop.
             calls: node.calls,

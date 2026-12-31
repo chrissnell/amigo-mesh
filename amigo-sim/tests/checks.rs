@@ -187,6 +187,22 @@ fn k7_finds_too_much_airtime() {
     only(Check::K7, &found);
 }
 
+/// Its count goes on while it sleeps, and starts at zero after a reboot.
+#[test]
+fn k7_counts_from_the_last_reboot() {
+    let run = |faults: [Fault; 2]| {
+        let (mut w, [_, b, _]) = line_every(20, None, |node| node.hourly(secs(2)));
+        w.fault_in(secs(100), b, faults[0]);
+        w.fault_in(secs(110), b, faults[1]);
+        w.run_for(secs(300));
+        let found = w.end();
+        assert!(!found.iter().any(|v| v.check == Check::K7), "{found:?}");
+        w.stats().nodes[b.index()].airtime
+    };
+    assert!(run([Fault::Sleep, Fault::Wake]) <= secs(2));
+    assert!(run([Fault::Reboot, Fault::Wake]) > secs(2));
+}
+
 #[test]
 fn k8_finds_slow_work_in_a_handler() {
     finds(Check::K8, Broken::SignsInHandler);
