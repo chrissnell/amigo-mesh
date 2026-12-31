@@ -1,15 +1,22 @@
 //! Traits for LoRa radios and front ends, the units they use, and time on air.
 //!
 //! A driver for a chip implements [`Radio`]. A board implements [`FrontEnd`], or
-//! uses [`NoFrontEnd`].
+//! uses [`NoFrontEnd`]. With the feature `mock`, the module `mock` has a scripted
+//! radio and a manual clock for tests.
 
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+// Only the mock uses it, which also keeps the mock out of firmware.
+#[cfg(feature = "mock")]
+extern crate std;
+
 pub mod airtime;
 mod config;
 mod front_end;
+#[cfg(feature = "mock")]
+pub mod mock;
 mod radio;
 mod units;
 
