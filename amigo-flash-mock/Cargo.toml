@@ -14,6 +14,7 @@ embedded-storage-async.workspace = true
 [dev-dependencies]
 embassy-futures.workspace = true
 proptest.workspace = true
+sequential-storage.workspace = true
 
 [lints]
 workspace = true
