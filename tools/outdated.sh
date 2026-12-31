@@ -14,9 +14,9 @@ latest=$(curl -fsSL https://api.github.com/repos/esp-rs/rust-build/releases/late
 [[ -n $latest ]] || { echo 'error: could not read the newest Xtensa release' >&2; failed=1; }
 echo "Xtensa: checked with $esp, newest ${latest:-unknown}"
 
-echo; echo '== Stock MeshCore, newest tags'
-tags=$(git ls-remote --tags --refs --sort=-version:refname https://github.com/meshcore-dev/MeshCore) || failed=1
-head -5 <<<"$tags"
+echo; echo '== Stock MeshCore, newest versions'
+tags=$(git ls-remote --tags --refs https://github.com/meshcore-dev/MeshCore) || failed=1
+grep -oE 'v[0-9]+(\.[0-9]+)+$' <<<"$tags" | sort -urV | sed -n 1,3p
 
 echo; echo '== Security advisories'
 for workspace in "$@"; do
