@@ -10,7 +10,7 @@ use amigo_proto::{
 };
 use amigo_radio::{Db, Dbm, Duration, Instant, RadioState};
 
-use crate::event::{CommandReply, PowerState};
+use crate::event::{CommandReply, Hidden, PowerState};
 use crate::limits::{COMMAND_PREFIX, MAX_COMMAND_REPLY};
 use crate::settings::{RelayMode, Trial};
 
@@ -343,6 +343,25 @@ impl IdentitySlot {
     pub const ALL: [Self; 2] = [Self::Endpoint, Self::Relay];
 }
 
+/// Who gives a command at the node itself. A command from the mesh arrives in a packet, so nobody
+/// can claim here to be an admin or a signer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum LocalOrigin {
+    Usb,
+    /// The firmware that this library is part of.
+    Application,
+}
+
+impl From<LocalOrigin> for Origin {
+    fn from(origin: LocalOrigin) -> Self {
+        match origin {
+            LocalOrigin::Usb => Self::Usb,
+            LocalOrigin::Application => Self::Application,
+        }
+    }
+}
+
 /// Who asks for a change, or gives a command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
@@ -666,6 +685,11 @@ impl ContactFlags {
     pub const ADMIN: Self = Self(0x40);
     /// An application writes to it, so it is never evicted.
     pub const IN_USE: Self = Self(0x80);
+    /// Those that an application may set. The core sets the others.
+    pub const SETTABLE: Self = Self::FAVOURITE
+        .with(Self::TELEMETRY_BASE)
+        .with(Self::TELEMETRY_LOCATION)
+        .with(Self::TELEMETRY_ENVIRONMENT);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -746,7 +770,7 @@ pub enum ClientRole {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SeenRow {
     pub hash: PacketHash,
-    /// Seconds since start.
+    /// Seconds since start, or 0 if it is from before.
     pub at: u32,
     pub state: SeenState,
 }
@@ -763,10 +787,22 @@ pub enum SeenState {
     NotRelayed(DropReason),
 }
 
-/// Why nothing more was done with a received packet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
-pub enum DropReason {
+macro_rules! drop_reasons {
+    ($($(#[$doc:meta])* $name:ident,)+) => {
+        /// Why nothing more was done with a received packet.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+        pub enum DropReason { $($(#[$doc])* $name,)+ }
+
+        impl DropReason {
+            /// In the order of [`Counters::dropped`].
+            pub const ALL: &'static [Self] = &[$(Self::$name,)+];
+            pub const COUNT: usize = Self::ALL.len();
+        }
+    };
+}
+
+drop_reasons! {
     /// Its contents cannot be read.
     Malformed,
     /// For another node, and not to be relayed by its kind or route.
@@ -794,29 +830,8 @@ pub enum DropReason {
     /// The outgoing table is full.
     QueueFull,
     Airtime,
-}
-
-impl DropReason {
-    /// In the order of [`Counters::dropped`].
-    pub const ALL: [Self; 16] = [
-        Self::Malformed,
-        Self::NotForUs,
-        Self::DuplicateFlood,
-        Self::DuplicateDirect,
-        Self::Reflected,
-        Self::BadCheck,
-        Self::BadSignature,
-        Self::OverLimit,
-        Self::HeldFull,
-        Self::RelayOff,
-        Self::HopLimit,
-        Self::PathFull,
-        Self::Loop,
-        Self::Region,
-        Self::QueueFull,
-        Self::Airtime,
-    ];
-    pub const COUNT: usize = Self::ALL.len();
+    /// It was to be relayed, but the radio did not send it.
+    RadioFailed,
 }
 
 /// A packet to send, from its first draft until its last acknowledgement.
@@ -1129,8 +1144,8 @@ impl RegionMeta {
     };
 }
 
-/// A channel.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A channel. `Debug` hides its name, because the key of a channel like `#name` follows from it.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ChannelRow {
     /// Zero after the first 16 bytes, if the key is that short.
     pub secret: SharedSecret,
@@ -1142,6 +1157,17 @@ pub struct ChannelRow {
 impl ChannelRow {
     /// Longest name in bytes.
     pub const NAME: usize = 32;
+}
+
+impl fmt::Debug for ChannelRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChannelRow")
+            .field("secret", &self.secret)
+            .field("key_len", &self.key_len)
+            .field("hash", &self.hash)
+            .field("name", &Hidden(self.name.as_str().len()))
+            .finish()
+    }
 }
 
 /// Start of the hash over the check bytes and encrypted contents of a packet that we sent.
@@ -1221,8 +1247,8 @@ pub struct SleepSnapshot {
     pub budget: Duration,
     /// Time since `budget` was last filled up.
     pub budget_age: Duration,
-    /// The newest packets, so that they are not relayed or delivered again.
-    pub seen: [Option<SeenRow>; Self::SEEN],
+    /// The newest packets, oldest first, so that they are not relayed or delivered again.
+    pub seen: [Option<SeenBefore>; Self::SEEN],
     /// Time until the next local and flooded advert, by identity. `None` if turned off.
     pub adverts: [AdvertTimers; 2],
     /// By [`TrialKind`]: radio, power, default region. All can run at once.
@@ -1232,6 +1258,16 @@ pub struct SleepSnapshot {
 
 impl SleepSnapshot {
     pub const SEEN: usize = 64;
+}
+
+/// A packet that was seen before the node slept.
+///
+/// It has no time, because that of [`SeenRow::at`] ends with the start it was counted from.
+/// Loaded with 0 there and in this order, these are the first to make room for new ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeenBefore {
+    pub hash: PacketHash,
+    pub state: SeenState,
 }
 
 /// Time until the next adverts of one identity.
@@ -1267,8 +1303,12 @@ pub struct Status {
     pub radio: RadioState,
     pub power: PowerState,
     pub relay: RelayMode,
-    /// `None` if no time is known.
-    pub time: Option<(EpochSecs, TimeSource)>,
+    /// There is always one for outgoing packets. If the real time is not known, its source is
+    /// [`TimeSource::Unknown`], and it counts on from the last saved time or from the build's.
+    pub time: (EpochSecs, TimeSource),
+    /// The limit on the time on air in an hour that is in force, in per mille. `None` if there is
+    /// none, because it is turned off or none is known for the frequency.
+    pub legal_limit: Option<u16>,
     /// By [`TrialKind`], as in [`SleepSnapshot::trials`].
     pub trials: [Option<TrialSnapshot>; 3],
     /// Outgoing packets that are not sent yet.
@@ -1295,6 +1335,9 @@ pub struct Counters {
     pub rx_airtime: Duration,
     /// Faults, as MeshCore's status reports them.
     pub errors: u16,
+    /// By [`IdentitySlot`]: packets whose first byte is that of the identity, but which no key
+    /// opened. Also those that were then relayed, which [`DropReason::BadCheck`] leaves out.
+    pub failed_checks: [u32; 2],
     /// The place of a reason is `reason as usize`.
     pub dropped: [u32; DropReason::COUNT],
 }

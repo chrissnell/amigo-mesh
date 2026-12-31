@@ -31,6 +31,13 @@ pub const ERASE_TIME: Duration = Duration::from_secs(60);
 pub const HELD_MESSAGES: usize = 8;
 /// Values that applications can supply for telemetry.
 pub const TELEMETRY_VALUES: usize = 16;
+/// Named settings of sensors that applications can supply.
+pub const SENSOR_SETTINGS: usize = 8;
+/// Longest name of one in bytes.
+pub const SENSOR_NAME: usize = 15;
+/// Longest value of one in bytes. With its name it fits in one reply, which also has a line in
+/// front and up to 16 bytes behind.
+pub const SENSOR_VALUE: usize = 47;
 
 /// Clients whose path from before a new one is kept.
 pub const OLD_PATHS: usize = 4;

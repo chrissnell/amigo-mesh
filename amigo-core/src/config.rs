@@ -1,13 +1,16 @@
 //! What the application fixes in code, and what the core starts with.
 
-use amigo_proto::PublicKey;
+use core::fmt;
+
+use amigo_proto::{NodeType, PublicKey, SharedSecret};
 use amigo_radio::{Dbm, Hertz, RadioState};
 
+use crate::event::Hidden;
 use crate::settings::{Setting, Settings};
 use crate::types::{
-    AirtimeSnapshot, ChannelKeyLen, ClockMark, EpochSecs, IdentityKeys, SleepSnapshot, TimeSource,
+    AirtimeSnapshot, ChannelKeyLen, ClockMark, ContactFlags, EpochSecs, IdentityKeys,
+    SleepSnapshot, TimeSource,
 };
-use amigo_proto::SharedSecret;
 
 /// What kind of node this is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -89,8 +92,10 @@ pub struct NodeConfig {
     pub build_time: EpochSecs,
 }
 
-/// A channel that the application has in its code.
-#[derive(Clone, Debug)]
+/// A channel that the application has in its code. `Debug` hides its name, see [`ChannelRow`].
+///
+/// [`ChannelRow`]: crate::ChannelRow
+#[derive(Clone)]
 pub struct CodeChannel {
     /// At most 32 bytes.
     pub name: &'static str,
@@ -99,12 +104,56 @@ pub struct CodeChannel {
     pub key_len: ChannelKeyLen,
 }
 
+impl fmt::Debug for CodeChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodeChannel")
+            .field("name", &Hidden(self.name.len()))
+            .field("secret", &self.secret)
+            .field("key_len", &self.key_len)
+            .finish()
+    }
+}
+
 /// A contact that the application has in its code. It is never evicted.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct CodeContact {
     pub name: &'static str,
     pub key: PublicKey,
-    pub node_type: amigo_proto::NodeType,
+    pub node_type: NodeType,
+    flags: ContactFlags,
+}
+
+impl CodeContact {
+    /// Of `flags`, only those in [`ContactFlags::SETTABLE`] count. The others belong to the
+    /// core, and are dropped here.
+    pub const fn new(
+        name: &'static str,
+        key: PublicKey,
+        node_type: NodeType,
+        flags: ContactFlags,
+    ) -> Self {
+        Self {
+            name,
+            key,
+            node_type,
+            flags: ContactFlags(flags.0 & ContactFlags::SETTABLE.0),
+        }
+    }
+
+    pub const fn flags(&self) -> ContactFlags {
+        self.flags
+    }
+}
+
+impl fmt::Debug for CodeContact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodeContact")
+            .field("name", &Hidden(self.name.len()))
+            .field("key", &self.key)
+            .field("node_type", &self.node_type)
+            .field("flags", &self.flags)
+            .finish()
+    }
 }
 
 /// Why the node has started.

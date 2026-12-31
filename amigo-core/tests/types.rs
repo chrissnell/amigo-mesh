@@ -1,13 +1,16 @@
+use amigo_core::config::CodeContact;
 use amigo_core::event::{Action, Actions, CommandReply, Delivery, DeliveryBody, Location, Reading};
-use amigo_core::limits::{MAX_ACTIONS, MAX_COMMAND_REPLY, MAX_TABLE_BYTES};
+use amigo_core::limits::{
+    MAX_ACTIONS, MAX_COMMAND_REPLY, MAX_TABLE_BYTES, SENSOR_NAME, SENSOR_SETTINGS, SENSOR_VALUE,
+};
 use amigo_core::{
     ChannelRow, ClientEntry, ClientRole, ContactEntry, ContactFlags, CoreResources, Counters,
-    DropReason, InboxRow, NeighbourRow, Origin, Permissions, RegionRow, ReplySlot, ReplyText,
-    RowStore, RxRow, SeenRow, SentRow, ShortStr, Slot, StoredPassword, TimeSource, Trust, TxRow,
-    Uptime,
+    DropReason, InboxRow, LocalOrigin, NeighbourRow, Origin, Permissions, RegionRow, ReplySlot,
+    ReplyText, RowStore, RxRow, SeenRow, SentRow, ShortStr, Slot, StoredPassword, TimeSource,
+    Trust, TxRow, Uptime,
 };
-use amigo_proto::Position;
 use amigo_proto::build::MAX_DATAGRAM;
+use amigo_proto::{NodeType, Position, PublicKey};
 use amigo_radio::Instant;
 
 #[test]
@@ -114,6 +117,30 @@ fn contact_flags_combine() {
     assert_eq!(flags.without(ContactFlags::ADMIN), ContactFlags::FAVOURITE);
 }
 
+#[test]
+fn code_cannot_set_the_flags_of_the_core() {
+    let flags =
+        |bits| CodeContact::new("", PublicKey([0; 32]), NodeType::CHAT, ContactFlags(bits)).flags();
+    assert_eq!(flags(0xFF), ContactFlags(0x0F));
+    assert_eq!(flags(0x05), ContactFlags(0x05));
+    for core in [ContactFlags::ADMIN, ContactFlags::IN_USE] {
+        assert_eq!(flags(core.0), ContactFlags(0));
+    }
+}
+
+#[test]
+fn local_origins_keep_their_rights() {
+    assert_eq!(Origin::from(LocalOrigin::Usb), Origin::Usb);
+    assert_eq!(Origin::from(LocalOrigin::Application), Origin::Application);
+}
+
+/// One line of `sensor list`, with the first line and what follows it (`CommonCLI.cpp:337`).
+#[test]
+fn a_sensor_setting_fits_in_a_reply() {
+    let line = SENSOR_NAME + "=".len() + SENSOR_VALUE + "\n".len();
+    assert!(format!("{SENSOR_SETTINGS} vars\n").len() + line + 16 <= MAX_COMMAND_REPLY);
+}
+
 /// The limits are constants beside [`CoreResources`], so a larger row does not compile, also for
 /// the chip. This keeps them in step: a smaller row is noticed too.
 #[test]
@@ -190,13 +217,14 @@ fn stored_reply_reads_back_whole() {
     }
 }
 
-/// So `reason as usize` finds the counter of a reason.
+/// One macro makes the enum and the list, so neither can have a reason that the other lacks.
+/// `reason as usize` finds the counter of a reason.
 #[test]
 fn every_drop_reason_has_a_counter() {
     let mut counters = Counters::default();
-    for (place, reason) in DropReason::ALL.into_iter().enumerate() {
-        assert_eq!(reason as usize, place, "{reason:?}");
-        counters.dropped[reason as usize] += 1;
+    for (place, reason) in DropReason::ALL.iter().enumerate() {
+        assert_eq!(*reason as usize, place, "{reason:?}");
+        counters.dropped[*reason as usize] += 1;
     }
     assert_eq!(counters.dropped, [1; DropReason::COUNT]);
 }

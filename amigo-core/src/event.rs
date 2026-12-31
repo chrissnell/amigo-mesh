@@ -15,9 +15,9 @@ use crate::settings::{AccessSettings, Applied, Settings, SettingsChange, Setting
 use crate::types::{
     ChannelId, ChannelKeyLen, ChannelRow, ClientEntry, ClientId, ClientRow, ClockMark,
     ContactEntry, ContactId, ContactRow, DropReason, EditToken, EpochSecs, IdentityKeys,
-    IdentitySlot, Link, Origin, PersistToken, Port, QuestionId, RegionChoice, RegionId, RegionMeta,
-    RegionRow, ReplyHandle, ReplySlot, RxSlot, SendToken, SignerList, TimeSource, TrialKind, Trust,
-    TxSlot, TxToken,
+    IdentitySlot, Link, LocalOrigin, Origin, PersistToken, Port, QuestionId, RegionChoice,
+    RegionId, RegionMeta, RegionRow, ReplyHandle, ReplySlot, RxSlot, SendToken, SignerList,
+    TimeSource, TrialKind, Trust, TxSlot, TxToken,
 };
 
 /// Stands in `Debug` for this many bytes that must not be shown.
@@ -56,11 +56,11 @@ pub enum Event<'a> {
     /// A text command from the console or from the application. Those from the mesh arrive
     /// in packets.
     Command {
-        from: Origin,
+        from: LocalOrigin,
         line: &'a str,
     },
-    /// The last reply said that there is more, and has been printed.
-    CommandMore,
+    /// The last reply to this origin said that there is more, and has been printed.
+    CommandMore(LocalOrigin),
     /// Who listens on a port, and how much more they can take. Sent when any of it changes.
     ///
     /// It counts every subscription for the port, also one that filters further. An answer or
@@ -77,6 +77,10 @@ pub enum Event<'a> {
         /// All listeners take only signed commands.
         signed_only: bool,
     },
+    /// Whether an application takes texts from contacts. Sent when it changes, and false at the
+    /// start. While it is false, the core does not confirm such a text, so that its sender does
+    /// not believe that somebody has read it.
+    TextListeners(bool),
     Telemetry(TelemetryUpdate<'a>),
     /// State of the board. Sent when any of it changes.
     Board(BoardState),
@@ -146,6 +150,8 @@ pub enum Body<'a> {
     Signed {
         port: Port,
         bytes: &'a [u8],
+        /// As in `Port`.
+        want_reply: bool,
     },
     ChannelData {
         data_type: u16,
@@ -179,7 +185,12 @@ pub enum Body<'a> {
 pub struct SendOptions<'a> {
     pub region: RegionChoice,
     pub route: RouteChoice<'a>,
-    /// 0 takes the number from the settings.
+    /// How often a text or a confirmed message is sent at most. 0 takes the numbers from
+    /// [`Settings::text_attempts`].
+    ///
+    /// 1 to 4 are that many attempts in all. They go in the order of the settings, along the path
+    /// and then as floods, and stop early or repeat the last kind to reach the number. More than
+    /// 4 counts as 4, because there are only four attempt numbers.
     pub attempts: u8,
     /// Until a reply arrives, or how long to hold the message.
     pub deadline: Option<Duration>,
@@ -238,6 +249,11 @@ pub enum TelemetryUpdate<'a> {
     /// Where the node is, from a sensor. `None` if it does not know any more.
     Location(Option<Location>),
     /// A named setting of a sensor, for the command `sensor list`. An empty value removes it.
+    ///
+    /// It is dropped, and never cut, if it is longer than
+    /// [`SENSOR_NAME`](crate::limits::SENSOR_NAME) or
+    /// [`SENSOR_VALUE`](crate::limits::SENSOR_VALUE), or if there are
+    /// [`SENSOR_SETTINGS`](crate::limits::SENSOR_SETTINGS) others already. What is known stays.
     SensorSetting {
         name: &'a str,
         value: &'a str,
@@ -405,8 +421,17 @@ pub enum Action {
     /// How an [`Event::Edit`] ended. Exactly one for each.
     Edited {
         token: EditToken,
-        result: Result<Applied, ChangeError>,
+        result: Result<EditDone, ChangeError>,
     },
+}
+
+/// What an edit did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum EditDone {
+    Settings(Applied),
+    /// The channel's row, also if the core chose it.
+    Channel(ChannelId),
 }
 
 /// Something worth a line in the log.
@@ -431,7 +456,10 @@ pub enum Note {
     },
     TrialBegan(TrialKind),
     TrialKept(TrialKind),
-    TrialReverted(TrialKind),
+    TrialReverted {
+        kind: TrialKind,
+        why: RevertReason,
+    },
     /// See [`BootState::signers_lost`](crate::BootState::signers_lost).
     SignersLost,
     /// A new contact found no row that may be evicted, like the next one for a client.
@@ -440,6 +468,17 @@ pub enum Note {
     /// The keys of our two identities start with the same byte, so only one can be used.
     KeysClash,
     SaveFailed(RecordKey),
+}
+
+/// Why a trial ended with the old value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum RevertReason {
+    /// Nobody confirmed it in time.
+    TimeOut,
+    /// The node restarted. Waking from sleep is no restart.
+    Restart,
+    Command,
 }
 
 /// What became of a packet.
@@ -816,7 +855,7 @@ pub struct IdentityRecord<'a> {
 
 /// What an advert says about a contact. Save the whole of it when it is announced: the core has
 /// compared it with [`ContactEntry::meta`] before.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ContactMeta<'a> {
     /// To notice a name that belongs to an earlier contact in the same row.
     pub key: PublicKey,
@@ -971,7 +1010,8 @@ impl fmt::Debug for Event<'_> {
                 .field("from", from)
                 .field("line", &Hidden(line.len()))
                 .finish(),
-            Self::CommandMore => f.write_str("CommandMore"),
+            Self::CommandMore(from) => f.debug_tuple("CommandMore").field(from).finish(),
+            Self::TextListeners(any) => f.debug_tuple("TextListeners").field(any).finish(),
             Self::PortRoom {
                 port,
                 room,
@@ -1030,10 +1070,15 @@ impl fmt::Debug for Body<'_> {
                 .field("bytes", &Hidden(bytes.len()))
                 .field("want_reply", want_reply)
                 .finish(),
-            Self::Signed { port, bytes } => f
+            Self::Signed {
+                port,
+                bytes,
+                want_reply,
+            } => f
                 .debug_struct("Signed")
                 .field("port", port)
                 .field("bytes", &Hidden(bytes.len()))
+                .field("want_reply", want_reply)
                 .finish(),
             Self::ChannelData {
                 data_type,
@@ -1119,6 +1164,17 @@ impl fmt::Debug for ChannelEdit<'_> {
                 .finish(),
             Self::Remove(row) => f.debug_tuple("Remove").field(row).finish(),
         }
+    }
+}
+
+impl fmt::Debug for ContactMeta<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContactMeta")
+            .field("key", &self.key)
+            .field("node_type", &self.node_type)
+            .field("name", &Hidden(self.name.len()))
+            .field("position", &self.position)
+            .finish()
     }
 }
 
@@ -1231,8 +1287,8 @@ pub mod owned {
     };
     use crate::settings::{SettingOf, SettingsChange};
     use crate::types::{
-        ChannelId, ChannelKeyLen, EditToken, EpochSecs, IdentitySlot, Link, Origin, PersistToken,
-        Port, QuestionId, RegionChoice, ReplyHandle, SendToken, TimeSource, TxToken,
+        ChannelId, ChannelKeyLen, EditToken, EpochSecs, IdentitySlot, Link, LocalOrigin,
+        PersistToken, Port, QuestionId, RegionChoice, ReplyHandle, SendToken, TimeSource, TxToken,
     };
 
     /// See [`Event`]. `Debug` hides the contents, as it does there, but serialising does not:
@@ -1266,15 +1322,16 @@ pub mod owned {
             bytes: Vec<u8>,
         },
         Command {
-            from: Origin,
+            from: LocalOrigin,
             line: String,
         },
-        CommandMore,
+        CommandMore(LocalOrigin),
         PortRoom {
             port: Port,
             room: Option<u8>,
             signed_only: bool,
         },
+        TextListeners(bool),
         Telemetry(OwnedTelemetryUpdate),
         Board(BoardState),
         Edit {
@@ -1331,6 +1388,7 @@ pub mod owned {
         Signed {
             port: Port,
             bytes: Vec<u8>,
+            want_reply: bool,
         },
         ChannelData {
             data_type: u16,
@@ -1466,7 +1524,8 @@ pub mod owned {
                     from,
                     line: line.to_owned(),
                 },
-                Event::CommandMore => Self::CommandMore,
+                Event::CommandMore(from) => Self::CommandMore(from),
+                Event::TextListeners(any) => Self::TextListeners(any),
                 Event::PortRoom {
                     port,
                     room,
@@ -1537,7 +1596,8 @@ pub mod owned {
                 Self::Cancel(token) => Event::Cancel(*token),
                 Self::Reply { to, bytes } => Event::Reply(ReplyRequest { to: *to, bytes }),
                 Self::Command { from, line } => Event::Command { from: *from, line },
-                Self::CommandMore => Event::CommandMore,
+                Self::CommandMore(from) => Event::CommandMore(*from),
+                Self::TextListeners(any) => Event::TextListeners(*any),
                 Self::PortRoom {
                     port,
                     room,
@@ -1656,9 +1716,14 @@ pub mod owned {
                     bytes: bytes.to_vec(),
                     want_reply,
                 },
-                Body::Signed { port, bytes } => Self::Signed {
+                Body::Signed {
+                    port,
+                    bytes,
+                    want_reply,
+                } => Self::Signed {
                     port,
                     bytes: bytes.to_vec(),
+                    want_reply,
                 },
                 Body::ChannelData {
                     data_type,
@@ -1700,7 +1765,15 @@ pub mod owned {
                     bytes,
                     want_reply: *want_reply,
                 },
-                Self::Signed { port, bytes } => Body::Signed { port: *port, bytes },
+                Self::Signed {
+                    port,
+                    bytes,
+                    want_reply,
+                } => Body::Signed {
+                    port: *port,
+                    bytes,
+                    want_reply: *want_reply,
+                },
                 Self::ChannelData {
                     data_type,
                     port,

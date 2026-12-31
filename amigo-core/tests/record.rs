@@ -4,16 +4,17 @@
 use amigo_core::config::{BoardLimits, Profile};
 use amigo_core::event::owned::OwnedEvent;
 use amigo_core::event::{
-    Action, BoardState, Body, Category, ChangeError, ChannelEdit, Destination, Edit, Fate,
-    Location, Note, Outcome, PersistClass, PersistError, PowerState, Question, Reading,
-    ReadingKind, RecordKey, ReplyRequest, RouteChoice, SendOptions, SendRequest, TelemetryUpdate,
+    Action, BoardState, Body, Category, ChangeError, ChannelEdit, Destination, Edit, EditDone,
+    Fate, Location, Note, Outcome, PersistClass, PersistError, PowerState, Question, Reading,
+    ReadingKind, RecordKey, ReplyRequest, RevertReason, RouteChoice, SendOptions, SendRequest,
+    TelemetryUpdate,
 };
 use amigo_core::settings::{Applied, Rules, SettingKey, SettingOf, SettingsError};
 use amigo_core::{
     ChannelId, ChannelKeyLen, ClientRow, ContactRow, DropReason, EditToken, EpochSecs, Event,
-    IdentitySlot, Link, Origin, PersistOwner, PersistToken, Port, QuestionId, RegionChoice,
-    RegionId, ReplyHandle, SendToken, Settings, SettingsChange, Slot, TimeSource, TrialKind,
-    TxToken,
+    IdentitySlot, Link, LocalOrigin, Origin, PersistOwner, PersistToken, Port, QuestionId,
+    RegionChoice, RegionId, ReplyHandle, SendToken, Settings, SettingsChange, Slot, TimeSource,
+    TrialKind, TxToken,
 };
 use amigo_proto::{
     ChannelHash, PacketHash, PathRef, Position, PublicKey, SharedSecret, TraceHashSize,
@@ -25,7 +26,7 @@ const ADMIN: Origin = Origin::StockAdmin {
     identity: IdentitySlot::Relay,
 };
 
-fn bodies() -> [Body<'static>; 10] {
+fn bodies() -> [Body<'static>; 11] {
     let port = Port(300);
     let bytes: &[u8] = &[0, 1, 0xFF];
     [
@@ -36,7 +37,16 @@ fn bodies() -> [Body<'static>; 10] {
             bytes,
             want_reply: true,
         },
-        Body::Signed { port, bytes },
+        Body::Signed {
+            port,
+            bytes,
+            want_reply: true,
+        },
+        Body::Signed {
+            port,
+            bytes,
+            want_reply: false,
+        },
         Body::ChannelData {
             data_type: 0xFF00,
             port: Some(port),
@@ -156,10 +166,13 @@ fn event_serde_round_trip() {
             bytes: b"yes",
         }),
         Event::Command {
-            from: ADMIN,
+            from: LocalOrigin::Usb,
             line: "set name \"é\"",
         },
-        Event::CommandMore,
+        Event::CommandMore(LocalOrigin::Usb),
+        Event::CommandMore(LocalOrigin::Application),
+        Event::TextListeners(true),
+        Event::TextListeners(false),
         Event::PortRoom {
             port: Port(16),
             room: Some(2),
@@ -261,13 +274,20 @@ fn notes() -> Vec<Note> {
         Note::KeysClash,
         Note::SaveFailed(RecordKey::Contact(ContactRow(199))),
     ];
-    notes.extend(DropReason::ALL.map(|reason| packet(snr, rssi, Fate::Dropped(reason))));
+    notes.extend(
+        DropReason::ALL
+            .iter()
+            .map(|reason| packet(snr, rssi, Fate::Dropped(*reason))),
+    );
     for kind in [TrialKind::Radio, TrialKind::Power, TrialKind::DefaultRegion] {
-        notes.extend([
-            Note::TrialBegan(kind),
-            Note::TrialKept(kind),
-            Note::TrialReverted(kind),
-        ]);
+        notes.extend([Note::TrialBegan(kind), Note::TrialKept(kind)]);
+        for why in [
+            RevertReason::TimeOut,
+            RevertReason::Restart,
+            RevertReason::Command,
+        ] {
+            notes.push(Note::TrialReverted { kind, why });
+        }
     }
     notes
 }
@@ -283,11 +303,12 @@ fn questions() -> [Question; 5] {
 }
 
 /// Each way an edit can end.
-fn results() -> [Result<Applied, ChangeError>; 14] {
+fn results() -> [Result<EditDone, ChangeError>; 15] {
     [
-        Ok(Applied::Now),
-        Ok(Applied::AfterReboot),
-        Ok(Applied::Trial),
+        Ok(EditDone::Settings(Applied::Now)),
+        Ok(EditDone::Settings(Applied::AfterReboot)),
+        Ok(EditDone::Settings(Applied::Trial)),
+        Ok(EditDone::Channel(ChannelId(15))),
         Err(ChangeError::Busy),
         Err(ChangeError::Settings(SettingsError::TwoRecords)),
         Err(ChangeError::Save(PersistError::Flash)),

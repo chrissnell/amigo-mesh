@@ -2,21 +2,25 @@
 
 use std::fmt::Debug;
 
+use amigo_core::config::{BoardLimits, CodeChannel, CodeContact, Profile, StartKind};
 use amigo_core::event::{
-    Body, ChannelEdit, CommandReply, Delivery, DeliveryBody, Destination, Edit, Event,
-    ReplyRequest, SendOptions, SendRequest, Sender, TelemetryUpdate,
+    Body, ChannelEdit, CommandReply, ContactMeta, Delivery, DeliveryBody, Destination, Edit, Event,
+    RecordRef, RecordValue, ReplyRequest, SendOptions, SendRequest, Sender, TelemetryUpdate,
 };
-use amigo_core::settings::{SettingKey, SettingOf, SettingsError};
+use amigo_core::settings::{Rules, SettingOf};
 use amigo_core::types::{
     InboxKind, InboxSender, InboxState, ReplyText, RxWait, TxExpects, TxOwner, TxState,
 };
 use amigo_core::{
-    ChannelId, ChannelKeyLen, EditToken, IdentitySlot, InboxRow, Link, Origin, Port, QuestionId,
-    RegionChoice, ReplyHandle, RowStore, RxRow, SendToken, Setting, SettingsChange, ShortBytes,
+    BootState, ChannelId, ChannelKeyLen, ChannelRow, ClockMark, ContactFlags, EditToken, EpochSecs,
+    IdentitySlot, InboxRow, Link, LocalOrigin, NodeConfig, Origin, Port, QuestionId, RegionChoice,
+    ReplyHandle, RowStore, RxRow, SendToken, Setting, Settings, SettingsChange, ShortBytes,
     ShortStr, Slot, Trust, TxRow,
 };
-use amigo_proto::{AckCode, NodeType, PacketHash, PublicKey, SharedSecret, TraceHashSize};
-use amigo_radio::{Db, Dbm, Duration, Instant};
+use amigo_proto::{
+    AckCode, ChannelHash, NodeType, PacketHash, PublicKey, SharedSecret, TraceHashSize,
+};
+use amigo_radio::{Db, Dbm, Duration, Hertz, Instant, RadioState};
 
 const MARK: &str = "marker-text";
 const BYTES: &[u8] = MARK.as_bytes();
@@ -58,7 +62,11 @@ fn bodies() -> [Body<'static>; 7] {
             bytes: BYTES,
             want_reply: true,
         },
-        Body::Signed { port, bytes: BYTES },
+        Body::Signed {
+            port,
+            bytes: BYTES,
+            want_reply: true,
+        },
         Body::ChannelData {
             data_type: 0xFF00,
             port: Some(port),
@@ -90,7 +98,7 @@ fn events() -> Vec<Event<'static>> {
             bytes: BYTES,
         }),
         Event::Command {
-            from: Origin::Usb,
+            from: LocalOrigin::Usb,
             line: MARK,
         },
         Event::Telemetry(TelemetryUpdate::SensorSetting {
@@ -181,9 +189,6 @@ fn settings_hide_passwords() {
     check(&SettingsChange(&PASSWORDS));
     let name: Setting<'_> = SettingOf::Name(RELAY, "hill");
     assert_eq!(format!("{name:?}"), "Name(Relay, \"hill\")");
-    for key in SettingKey::ALL {
-        check(&SettingsError::TooLong(*key));
-    }
 }
 
 #[test]
@@ -232,6 +237,84 @@ fn deliveries_and_replies_hide_their_contents() {
         framed: true,
         more: false,
     });
+}
+
+/// The key of a channel like `#name` follows from its name.
+#[test]
+fn names_of_channels_and_contacts_are_hidden() {
+    const SECRET: SharedSecret = SharedSecret(*b"marker-text.....marker-text.....");
+    const CHANNELS: &[CodeChannel] = &[CodeChannel {
+        name: MARK,
+        secret: SECRET,
+        key_len: ChannelKeyLen::Bytes16,
+    }];
+    const CONTACTS: &[CodeContact] = &[CodeContact::new(
+        MARK,
+        PublicKey([0; 32]),
+        NodeType::CHAT,
+        ContactFlags::FAVOURITE,
+    )];
+    check(&CHANNELS);
+    check(&CONTACTS);
+    let config = NodeConfig {
+        profile: Profile::Companion,
+        relay_allowed: false,
+        sleeps: false,
+        board: BoardLimits {
+            min_frequency: Hertz(0),
+            max_frequency: Hertz(0),
+            min_power: Dbm(0),
+            max_power: Dbm(0),
+            default_power: Dbm(0),
+            fem_rx_gain: false,
+            fem_tx_gain: false,
+            adc_multiplier: false,
+        },
+        settings: &PASSWORDS,
+        channels: CHANNELS,
+        signers: &[],
+        contacts: CONTACTS,
+        version: "",
+        board_name: "",
+        build_date: "",
+        build_time: EpochSecs(0),
+    };
+    check(&config);
+    check(&BootState {
+        config,
+        settings: Settings::new(Rules::new(&config, true)),
+        keys: [None, None],
+        keys_created: [EpochSecs(0); 2],
+        clock_mark: ClockMark::default(),
+        time: None,
+        airtime: None,
+        radio: RadioState::Starting,
+        start: StartKind::PowerOn,
+        sleep: None,
+        signers_lost: false,
+        random: true,
+    });
+
+    let row = ChannelRow {
+        secret: SECRET,
+        key_len: ChannelKeyLen::Bytes16,
+        hash: ChannelHash([0]),
+        name: ShortStr::new(MARK).unwrap(),
+    };
+    check(&row);
+    check(&RecordValue::Channel(ChannelId(0), &row));
+    check(&RecordRef::Channels {
+        rows: &[Some(row.clone())],
+        changed: Some((ChannelId(0), Some(&row))),
+    });
+    let meta = ContactMeta {
+        key: PublicKey([0; 32]),
+        node_type: NodeType::CHAT,
+        name: BYTES,
+        position: None,
+    };
+    check(&meta);
+    check(&RecordRef::ContactMeta(Some(meta)));
 }
 
 #[test]

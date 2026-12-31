@@ -740,6 +740,33 @@ fn remote_radio_change_is_a_trial() {
     assert_eq!((s.radio, s.radio_trial), (c, None));
 }
 
+/// The radio still uses the first change then. `apply` cannot know that, so the core must time
+/// out the values in use, whatever the settings say.
+#[test]
+fn second_radio_change_forgets_the_values_in_use() {
+    let ((first, a), (second, _), (third, c)) = (radio(8), radio(9), radio(10));
+    let mut running = repeater();
+    set(&mut running, first, Origin::Usb).unwrap();
+    set(&mut running, second, ADMIN).unwrap();
+    running.radio_trial.as_mut().unwrap().phase = TrialPhase::Running;
+
+    let mut s = running.clone();
+    assert_eq!(set(&mut s, third, ADMIN), Ok(Applied::Trial));
+    let armed = Trial {
+        old: a,
+        new: c,
+        phase: TrialPhase::Armed,
+    };
+    assert_eq!((s.radio, s.radio_trial), (c, Some(armed)));
+
+    // Back to the confirmed value, or a change over USB: no trial is left at all.
+    for (change, origin, radio) in [(first, ADMIN, a), (third, Origin::Usb, c)] {
+        let mut s = running.clone();
+        assert_eq!(set(&mut s, change, origin), Ok(Applied::AfterReboot));
+        assert_eq!((s.radio, s.radio_trial), (radio, None));
+    }
+}
+
 #[test]
 fn only_less_power_is_a_trial() {
     let mut s = repeater();
