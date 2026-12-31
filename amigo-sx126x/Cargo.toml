@@ -14,6 +14,7 @@ embedded-hal.workspace = true
 embedded-hal-async.workspace = true
 
 [dev-dependencies]
+amigo-stock.workspace = true
 proptest.workspace = true
 
 [lints]

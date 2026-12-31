@@ -152,6 +152,7 @@ name = "amigo-sx126x"
 version = "0.1.0"
 dependencies = [
  "amigo-radio",
+ "amigo-stock",
  "embedded-hal 1.0.0",
  "embedded-hal-async",
  "proptest",
