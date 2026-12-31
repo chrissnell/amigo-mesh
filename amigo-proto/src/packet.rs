@@ -61,6 +61,30 @@ pub struct Packet<'a> {
 }
 
 impl<'a> Packet<'a> {
+    /// A packet of our own to send.
+    ///
+    /// Refuses more than 184 bytes of payload, and a trace as a flood, because a trace names its
+    /// own route (`src/Mesh.cpp:638-641`). [`Packet::parse`] does accept a flooded trace.
+    pub fn new(
+        route: Route,
+        payload_type: PayloadType,
+        path: PathRef<'a>,
+        payload: &'a [u8],
+    ) -> Result<Self, BuildError> {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(BuildError::TooLarge);
+        }
+        if route.is_flood() && payload_type == PayloadType::Trace {
+            return Err(BuildError::Invalid);
+        }
+        Ok(Self {
+            route,
+            payload_type,
+            path,
+            payload,
+        })
+    }
+
     /// Reads a frame, by the same rule as `Dispatcher::tryParsePacket` (`src/Dispatcher.cpp:149-189`).
     ///
     /// The payload is not looked at, so a packet of any type is accepted, even with no payload.
@@ -240,6 +264,24 @@ mod tests {
         let mut out = [0; MAX_FRAME];
         assert_eq!(packet.write(&mut out), Err(BuildError::TooLarge));
         assert_eq!(out, [0; MAX_FRAME]);
+    }
+
+    /// `src/Mesh.cpp:590,638-641`
+    #[test]
+    fn new_packet_limits() {
+        let path = PathRef::empty(PathHashSize::One);
+        let new = |route, kind, payload| Packet::new(route, kind, path, payload).err();
+        assert_eq!(new(Route::Flood, PayloadType::RawCustom, &[0; 184]), None);
+        let too_large = Some(BuildError::TooLarge);
+        assert_eq!(
+            new(Route::Flood, PayloadType::RawCustom, &[0; 185]),
+            too_large
+        );
+        assert_eq!(new(Route::Direct, PayloadType::Trace, &[0; 9]), None);
+        let invalid = Some(BuildError::Invalid);
+        assert_eq!(new(Route::Flood, PayloadType::Trace, &[0; 9]), invalid);
+        let region = Route::TransportFlood([TransportCode([1, 0]), TransportCode([0, 0])]);
+        assert_eq!(new(region, PayloadType::Trace, &[0; 9]), invalid);
     }
 
     /// `src/Mesh.cpp:43`

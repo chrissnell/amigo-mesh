@@ -1,7 +1,11 @@
-//! Any bytes as a frame: nothing panics, and what is accepted is written back as it was.
+//! Any bytes as a frame: nothing panics, MeshCore's own decoder reads the same, and what is
+//! accepted is written back as it was.
+//!
+//! Needs the libraries that `make stock` builds.
 #![no_main]
 
 use amigo_proto::*;
+use amigo_stock::{Decoded, Files, Program, StockLib, StockNode, Version};
 use libfuzzer_sys::fuzz_target;
 
 /// The payload is written back as it was, if it was accepted.
@@ -112,8 +116,34 @@ fn path(path: PathRef<'_>) {
     assert_eq!(path.without_first().is_some(), path.first().is_some());
 }
 
+thread_local! {
+    static STOCK: StockNode = StockLib::open(Version::Current, Program::Repeater)
+        .and_then(|lib| StockNode::boot(&lib, 1, Files::new()))
+        .unwrap();
+}
+
+/// Our reading in the form of MeshCore's. Codes that are not there count as zeros.
+fn as_decoded(packet: &Packet<'_>) -> Decoded {
+    let header = Header {
+        route: packet.route.route_type(),
+        payload_type: packet.payload_type,
+    };
+    let [first, second] = packet.route.codes().unwrap_or([TransportCode([0; 2]); 2]);
+    Decoded {
+        header: header.to_byte(),
+        path_len: packet.path.path_len().to_byte(),
+        transport_codes: [first.0[0], first.0[1], second.0[0], second.0[1]],
+        path: packet.path.as_bytes().to_vec(),
+        payload: packet.payload.to_vec(),
+    }
+}
+
 fuzz_target!(|frame: &[u8]| {
-    let Ok(packet) = Packet::parse(frame) else {
+    let parsed = Packet::parse(frame);
+    let stock = STOCK.with(|node| node.decode(frame));
+    assert_eq!(parsed.as_ref().ok().map(as_decoded), stock);
+
+    let Ok(packet) = parsed else {
         return;
     };
     let mut out = [0; MAX_FRAME];
