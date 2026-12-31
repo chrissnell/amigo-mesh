@@ -16,21 +16,23 @@
 use crate::Seq;
 use crate::policy::RecordInfo;
 
-const VERSION: u8 = 1;
+/// Also in the checksum of each head.
+pub const VERSION: u8 = 1;
 
-pub const HEAD_SIZE: u32 = 32;
-pub const HEADS: [u32; 2] = [0, HEAD_SIZE];
+pub const HEAD_SIZE: u32 = amigo_pages::Head::SIZE as u32;
 pub const NOTES: [u32; 2] = [2 * HEAD_SIZE, 3 * HEAD_SIZE];
 pub const STATES: u32 = 4 * HEAD_SIZE;
 pub const SLOTS: usize = 128;
 /// Everything before the records.
-pub const META_SIZE: u32 = STATES + SLOTS as u32;
+pub const META_SIZE: usize = STATES as usize + SLOTS;
+
+pub type Page = amigo_pages::Page<META_SIZE>;
 
 /// Generation of a page without a head.
 pub const ABSENT: u32 = 0;
 /// Generation of a page that has lost its head, but still holds records.
 pub const RESCUED: u32 = 1;
-pub const FIRST_GENERATION: u32 = 2;
+pub const FIRST_GENERATION: u32 = amigo_pages::Head::FIRST_GENERATION;
 
 /// Totals are since the flash was first used, up to the moment this page was opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,81 +67,44 @@ impl Head {
     };
 
     pub fn encode(&self) -> [u8; HEAD_SIZE as usize] {
-        let words = [
-            self.generation,
-            u32::from(self.page) | u32::from(self.longest) << 16,
-            self.used,
-            self.recycled,
-            self.removed,
-            self.damaged,
-            self.numbers,
-        ];
-        let mut bytes = [0; HEAD_SIZE as usize];
-        let mut crc = Crc::versioned();
-        let (chunks, _) = bytes.as_chunks_mut::<4>();
-        let mut chunks = chunks.iter_mut();
-        for (word, chunk) in words.iter().zip(&mut chunks) {
-            *chunk = word.to_le_bytes();
-            crc.add(chunk);
-        }
-        if let Some(last) = chunks.next() {
-            *last = crc.finish().to_le_bytes();
-        }
-        bytes
+        amigo_pages::Head::from(self).encode(VERSION)
     }
 
     pub fn decode(bytes: &[u8; HEAD_SIZE as usize]) -> Option<Self> {
-        let (chunks, _) = bytes.as_chunks::<4>();
-        let words: &[[u8; 4]; 8] = chunks.try_into().ok()?;
-        let [data @ .., crc] = words;
-        let mut check = Crc::versioned();
-        data.iter().for_each(|word| check.add(word));
-        if check.finish() != u32::from_le_bytes(*crc) {
-            return None;
+        amigo_pages::Head::decode(bytes, VERSION).map(Self::from)
+    }
+}
+
+impl From<&Head> for amigo_pages::Head {
+    fn from(head: &Head) -> Self {
+        Self {
+            generation: head.generation,
+            page: head.page,
+            longest: head.longest,
+            words: [
+                head.used,
+                head.recycled,
+                head.removed,
+                head.damaged,
+                head.numbers,
+            ],
         }
-        let [generation, place, used, recycled, removed, damaged, numbers] =
-            data.map(u32::from_le_bytes);
-        let [a, b, c, d] = place.to_le_bytes();
-        (generation >= FIRST_GENERATION).then_some(Self {
-            generation,
-            page: u16::from_le_bytes([a, b]),
+    }
+}
+
+impl From<amigo_pages::Head> for Head {
+    fn from(head: amigo_pages::Head) -> Self {
+        let [used, recycled, removed, damaged, numbers] = head.words;
+        Self {
+            generation: head.generation,
+            page: head.page,
             used,
             recycled,
             removed,
             damaged,
             numbers,
-            longest: u16::from_le_bytes([c, d]),
-        })
-    }
-}
-
-/// CRC-32, as in Ethernet and zip.
-struct Crc(u32);
-
-impl Crc {
-    fn new() -> Self {
-        Self(u32::MAX)
-    }
-
-    /// For a head. Another version of the format gives another result.
-    fn versioned() -> Self {
-        let mut crc = Self::new();
-        crc.add(&[VERSION]);
-        crc
-    }
-
-    fn add(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 ^= u32::from(*byte);
-            for _ in 0..8 {
-                let carry = self.0 & 1;
-                self.0 = (self.0 >> 1) ^ (0xEDB8_8320 * carry);
-            }
+            longest: head.longest,
         }
-    }
-
-    fn finish(&self) -> u32 {
-        !self.0
     }
 }
 
@@ -245,13 +210,6 @@ mod tests {
         numbers: 640,
         longest: 1024,
     };
-
-    #[test]
-    fn crc_matches_the_standard() {
-        let mut crc = Crc::new();
-        crc.add(b"123456789");
-        assert_eq!(crc.finish(), 0xCBF4_3926);
-    }
 
     #[test]
     fn head_round_trips_and_every_flipped_bit_is_found() {
