@@ -133,6 +133,18 @@ pub struct TableEntry {
     pub size: u32,
 }
 
+#[cfg(feature = "esp32s3")]
+impl From<esp_bootloader_esp_idf::partitions::PartitionEntry> for TableEntry {
+    fn from(entry: esp_bootloader_esp_idf::partitions::PartitionEntry) -> Self {
+        Self {
+            kind: entry.raw_type(),
+            subtype: entry.raw_subtype(),
+            offset: entry.offset(),
+            size: entry.len(),
+        }
+    }
+}
+
 /// Where a partition is. Its end never passes the range of an address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Region {
