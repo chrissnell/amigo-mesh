@@ -79,6 +79,7 @@ help:
 	@echo 'make mixed      simulations of our nodes with stock ones (SEEDS=$(SEEDS))'
 	@echo 'make sim-long   long simulations (SEEDS=$(SEEDS))'
 	@echo 'make fuzz       each fuzz target for FUZZ_SECONDS=$(FUZZ_SECONDS)'
+	@echo 'make lock       update the lock files after changing a Cargo.toml'
 	@echo 'make outdated   newer dependencies, toolchains and stock releases; advisories'
 	@echo 'make dist       release files, in target/dist/'
 	@echo 'make flash APP=$(APP) BOARD=v4-r8 PORT=/dev/...'
@@ -206,9 +207,14 @@ flash: esp-rust
 	@test -n "$(PORT)" || { echo 'flash: name the port, so that the wrong board is not overwritten: PORT=/dev/...'; exit 1; }
 	$(on-esp) BOARD=$(BOARD) PORT=$(PORT) tools/apps.sh flash $(APP)
 
-# ---- Newer versions ----
+# ---- Dependencies ----
 
-.PHONY: outdated
+.PHONY: lock outdated
+# Every workspace that uses a changed crate must record the change in its own lock file.
+lock: host-rust
+	@set -e; for w in $(WORKSPACES); do echo "lock: $$w"; (cd $$w && $(on-host) cargo update --workspace); done
+	tools/check-locks.sh $(addsuffix /Cargo.lock,$(WORKSPACES))
+
 outdated: host-rust
 	@set -e; for w in $(WORKSPACES); do echo; echo "== $$w"; \
 		(cd $$w && $(on-host) cargo update --dry-run --verbose); done
