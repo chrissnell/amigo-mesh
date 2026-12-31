@@ -54,7 +54,9 @@ CAST_LINTS := -D clippy::cast_possible_truncation -D clippy::cast_sign_loss
 
 # Every directory with firmware is found here, so a new one needs no change to this file.
 APPS := $(patsubst %/Cargo.toml,%,$(wildcard apps/*/Cargo.toml examples/*/Cargo.toml))
-WORKSPACES := . tools/bare-probe fuzz $(APPS)
+# Images that test the bootloader on a board. They are not applications, and are never released.
+BENCH := bootloader/bench
+WORKSPACES := . tools/bare-probe fuzz $(BENCH) $(APPS)
 PACKAGES := $(addprefix -p ,$(FIRMWARE_CRATES))
 
 SEEDS ?= 30
@@ -84,6 +86,10 @@ help:
 	@echo 'make dist       release files, in target/dist/'
 	@echo 'make flash APP=$(APP) BOARD=v4-r8 PORT=/dev/...'
 	@echo
+	@echo 'make bootloader-check    build the bootloader twice from source and compare (needs Docker)'
+	@echo 'make bootloader-tests    names of the tests of the bootloader on a board'
+	@echo 'make bootloader-test TEST=... PORT=/dev/...    ERASES the board; see $(BENCH)/README.md'
+	@echo
 	@echo 'Needs rustup, cargo-nextest $(NEXTEST_VERSION), cargo-deny $(DENY_VERSION), espflash $(ESPFLASH_VERSION), and:'
 	@echo '  rustup toolchain install stable --component clippy,rustfmt --target $(BARE_TARGET)'
 	@echo '  espup install --name $(ESP_TOOLCHAIN) --toolchain-version $(ESP_RUST) --targets esp32s3'
@@ -96,7 +102,7 @@ print-%:
 # ---- verify ----
 
 .PHONY: verify verify-start verify-end
-verify: verify-start lint probe stock golden-check test mixed-once app size verify-end
+verify: verify-start lint probe stock golden-check test mixed-once bootloader app size verify-end
 
 verify-start:
 	@mkdir -p target && rm -f $(NOT_RUN)
@@ -143,6 +149,7 @@ clippy: host-rust
 clippy-firmware: esp-rust
 	$(on-esp) cargo clippy --locked --release -p amigo-mesh --lib --features esp32s3 --target $(ESP_TARGET) -Zbuild-std=core -- -D warnings
 	$(on-esp) tools/apps.sh clippy $(APPS)
+	cd $(BENCH) && $(on-esp) cargo clippy --locked --release -- -D warnings
 
 deps-check: host-rust
 	$(on-host) tools/check-deps.sh
@@ -189,11 +196,11 @@ golden-check: host-rust
 
 # ---- Firmware ----
 
-BOOTLOADER = $(wildcard bootloader/*.bin)
-PARTITIONS = $(wildcard amigo-mesh/partitions/16mb.csv)
+BOOTLOADER := bootloader/esp32s3-rollback.bin
+PARTITIONS := amigo-mesh/partitions/16mb.csv
 export ESPFLASH BOOTLOADER PARTITIONS
 
-.PHONY: app size dist flash
+.PHONY: app size dist flash bootloader bootloader-check bootloader-tests bootloader-test
 app: esp-rust
 	$(on-esp) tools/apps.sh build $(APPS)
 
@@ -203,9 +210,26 @@ size:
 dist: app
 	$(on-esp) tools/apps.sh dist $(APPS)
 
+# Checks the checked-in bootloader, and builds the images that test it.
+bootloader: esp-rust
+	bootloader/check.sh
+	cd $(BENCH) && $(on-esp) cargo build --locked --release
+	$(BENCH)/bench.py images
+
+bootloader-check:
+	bootloader/build.sh check
+
+bootloader-tests:
+	@$(BENCH)/bench.py list
+
 flash: esp-rust
 	@test -n "$(PORT)" || { echo 'flash: name the port, so that the wrong board is not overwritten: PORT=/dev/...'; exit 1; }
 	$(on-esp) BOARD=$(BOARD) PORT=$(PORT) tools/apps.sh flash $(APP)
+
+bootloader-test: bootloader
+	@test -n "$(PORT)" || { echo 'bootloader-test: name the port, so that the wrong board is not erased: PORT=/dev/...'; exit 1; }
+	@test -n "$(TEST)" || { echo 'bootloader-test: name the test: TEST=...; see make bootloader-tests'; exit 1; }
+	$(BENCH)/bench.py run $(TEST) --port $(PORT)
 
 # ---- Dependencies ----
 

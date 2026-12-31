@@ -34,18 +34,14 @@ elf() {
     echo "$1/target/$2/$target/release/$(basename "$1")"
 }
 
-bootloader() {
-    # shellcheck disable=SC2206
-    local files=($BOOTLOADER)
-    if [[ ${#files[@]} -gt 1 ]]; then
-        echo "error: more than one bootloader: $BOOTLOADER" >&2
-        exit 1
-    elif [[ ${#files[@]} -eq 0 && -d bootloader ]]; then
-        echo "error: bootloader/ has no .bin file" >&2
-        exit 1
-    fi
-    echo "${files[0]:-}"
-}
+# Never leave these to espflash: its own bootloader cannot undo a bad update, and its own
+# partition table has no place for our data.
+if [[ $action == flash || $action == dist ]]; then
+    for file in "$BOOTLOADER" "$PARTITIONS"; do
+        [[ -f $file ]] || { echo "error: $file is missing" >&2; exit 1; }
+    done
+    bootloader/check.sh
+fi
 
 if [[ $# -eq 0 ]]; then
     tools/nothing-to-run.sh "$action of firmware" 'no applications'
@@ -81,16 +77,17 @@ for app in "$@"; do
             ;;
         dist)
             cp "$(elf "$app" "$board")" "target/dist/$name.elf"
-            "$ESPFLASH" save-image "${chip[@]}" ${PARTITIONS:+--partition-table "$PARTITIONS"} \
+            "$ESPFLASH" save-image "${chip[@]}" --partition-table "$PARTITIONS" \
                 "$(elf "$app" "$board")" "target/dist/$name.bin"
             ;;
         flash)
             [[ $board == default || $board == "${BOARD:-}" ]] || continue
             flashed=1
             in_app "$app" "$board" build
-            boot=$(bootloader)
+            # `otadata` may select the other slot. Without it the bootloader starts `ota_0`.
             "$ESPFLASH" flash "${chip[@]}" --port "$PORT" --non-interactive --monitor \
-                ${boot:+--bootloader "$boot"} ${PARTITIONS:+--partition-table "$PARTITIONS"} \
+                --bootloader "$BOOTLOADER" --partition-table "$PARTITIONS" \
+                --target-app-partition ota_0 --erase-parts otadata \
                 "$(elf "$app" "$board")"
             ;;
         *)
@@ -106,13 +103,9 @@ flash)
     [[ -n ${flashed:-} ]] || { echo "flash: choose the board: BOARD=$(boards "$1" | paste -sd'|' -)" >&2; exit 1; }
     ;;
 dist)
-    boot=$(bootloader)
-    if [[ -n $boot ]]; then
-        cp "$boot" target/dist/
-    else
-        tools/nothing-to-run.sh 'bootloader in the release' 'no bootloader/*.bin'
-    fi
-    [[ -z $PARTITIONS ]] || cp "$PARTITIONS" target/dist/partitions-16mb.csv
+    cp "$BOOTLOADER" target/dist/bootloader-esp32s3.bin
+    cp bootloader/LICENSES.txt target/dist/bootloader-LICENSES.txt
+    cp "$PARTITIONS" target/dist/partitions-16mb.csv
     cd target/dist
     shasum -a 256 -- * >"$root/target/SHA256SUMS"
     mv "$root/target/SHA256SUMS" .
