@@ -1,0 +1,62 @@
+# Runs only when a version tag is pushed. All other checks run on the developer's
+# computer, with `make verify`.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Makefile holds every version.
+      - name: Read versions
+        run: |
+          for name in HOST_RUST ESP_RUST ESP_TOOLCHAIN BARE_TARGET NEXTEST_VERSION DENY_VERSION ESPFLASH_VERSION ESPUP_VERSION; do
+            value=$(make -s "print-$name")
+            test -n "$value"
+            echo "$name=$value" >>"$GITHUB_ENV"
+          done
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends build-essential libudev-dev pkg-config
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$HOST_RUST" --profile minimal --component clippy,rustfmt --target "$BARE_TARGET"
+          rustup default "$HOST_RUST"
+          echo "HOST_TOOLCHAIN=$HOST_RUST" >>"$GITHUB_ENV"
+
+      - name: Install tools
+        run: |
+          cargo install --locked "cargo-nextest@$NEXTEST_VERSION"
+          cargo install --locked "cargo-deny@$DENY_VERSION"
+          cargo install --locked "espflash@$ESPFLASH_VERSION"
+          cargo install --locked "espup@$ESPUP_VERSION"
+
+      - name: Install the Xtensa toolchain
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # espup reads release lists, which are rate limited
+        run: espup install --name "$ESP_TOOLCHAIN" --toolchain-version "$ESP_RUST" --targets esp32s3
+
+      - name: Verify
+        run: make verify
+
+      - name: Build the release files
+        run: make dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes target/dist/*

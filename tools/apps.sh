@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Usage: apps.sh clippy|build|size|dist|flash DIRECTORY...
+# `flash` also reads BOARD and PORT. The Makefile sets ESPFLASH, BOOTLOADER and PARTITIONS.
 # An application that has the features `v4` and `v4-r8` is built once for each.
 set -euo pipefail
 root=$PWD
@@ -84,7 +85,7 @@ for app in "$@"; do
                 "$(elf "$app" "$board")" "target/dist/$name.bin"
             ;;
         flash)
-            [[ $board == default || $board == "$BOARD" ]] || continue
+            [[ $board == default || $board == "${BOARD:-}" ]] || continue
             flashed=1
             in_app "$app" "$board" build
             boot=$(bootloader)

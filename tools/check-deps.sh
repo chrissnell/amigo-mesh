@@ -12,7 +12,7 @@ check() {
     found=$(grep -E "^amigo-" <<<"$tree" | grep -vxE "$1${2:+|$2}" || true)
     found+=$(grep -E "$3" <<<"$tree" || true)
     if [[ -n $found ]]; then
-        echo "error: $1 must not depend on:" $found >&2
+        echo "error: $1 must not depend on: ${found//$'\n'/ }" >&2
         failed=1
     fi
 }
