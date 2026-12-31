@@ -8,7 +8,7 @@ use amigo_core::settings::{
     UsbLog, may_handle_private_key,
 };
 use amigo_core::{
-    EpochSecs, IdentitySlot, Origin, Setting, Settings, SettingsChange, SignerId, Slot,
+    EpochSecs, IdentitySlot, NodeConfig, Origin, Setting, Settings, SettingsChange, SignerId, Slot,
 };
 use amigo_radio::{Dbm, Duration, Hertz, LoraParams};
 use proptest::prelude::*;
@@ -841,6 +841,38 @@ fn admin_of_one_identity_cannot_change_the_other() {
                 assert!(set(&mut combined.clone(), setting, origin).is_ok());
             }
         }
+    }
+}
+
+#[test]
+fn rules_come_from_the_config() {
+    let expected = Rules {
+        relay_allowed: false,
+        sleeps: true,
+        ..rules(Profile::Combined(EndpointKind::Chat))
+    };
+    let config = NodeConfig {
+        profile: expected.profile,
+        relay_allowed: expected.relay_allowed,
+        sleeps: expected.sleeps,
+        board: expected.board,
+        settings: &[],
+        channels: &[],
+        signers: &[],
+        contacts: &[],
+        version: "",
+        board_name: "",
+        build_date: "",
+        build_time: EpochSecs(0),
+    };
+    for image_confirmed in [false, true] {
+        assert_eq!(
+            Rules::new(&config, image_confirmed),
+            Rules {
+                image_confirmed,
+                ..expected
+            }
+        );
     }
 }
 

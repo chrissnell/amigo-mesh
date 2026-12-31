@@ -2,8 +2,8 @@ use amigo_core::event::{Action, Actions, CommandReply, Delivery, DeliveryBody, L
 use amigo_core::limits::{MAX_ACTIONS, MAX_TABLE_BYTES};
 use amigo_core::{
     ChannelRow, ClientEntry, ClientRole, ContactEntry, ContactFlags, CoreResources, InboxRow,
-    NeighbourRow, Permissions, RegionRow, ReplySlot, RowStore, RxRow, SeenRow, SentRow, ShortStr,
-    Slot, StoredPassword, TimeSource, Trust, TxRow, Uptime,
+    NeighbourRow, Origin, Permissions, RegionRow, ReplySlot, ReplyText, RowStore, RxRow, SeenRow,
+    SentRow, ShortStr, Slot, StoredPassword, TimeSource, Trust, TxRow, Uptime,
 };
 use amigo_proto::Position;
 use amigo_radio::Instant;
@@ -167,6 +167,25 @@ fn short_texts_are_never_cut() {
     assert_eq!(ShortStr::<4>::new("abcde"), None);
     assert_eq!(ShortStr::<4>::new("abé").unwrap().as_str(), "abé");
     assert_eq!(ShortStr::<255>::new(&"x".repeat(256)), None);
+}
+
+#[test]
+fn stored_reply_reads_back_whole() {
+    for (framed, more) in [(true, false), (false, true)] {
+        let stored = ReplyText {
+            to: Origin::Application,
+            text: ShortStr::new("> 1").unwrap(),
+            framed,
+            more,
+        };
+        let reply = CommandReply {
+            to: Origin::Application,
+            text: "> 1",
+            framed,
+            more,
+        };
+        assert_eq!(stored.as_reply(), reply);
+    }
 }
 
 #[test]

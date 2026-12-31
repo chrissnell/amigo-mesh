@@ -40,10 +40,16 @@ pub const MAX_TABLE_BYTES: usize = 57_896;
 /// ```
 /// use amigo_core::CoreResources;
 /// let most = CoreResources::<256>::new();
+/// let most_channels = CoreResources::<1, 1, 1, 1, 1, 1, 1, 1, 256, 1>::new();
 /// ```
 /// ```compile_fail
 /// use amigo_core::CoreResources;
 /// let too_many = CoreResources::<257>::new();
+/// ```
+///
+/// ```compile_fail
+/// use amigo_core::CoreResources;
+/// let too_many_channels = CoreResources::<1, 1, 1, 1, 1, 1, 1, 1, 257, 1>::new();
 /// ```
 pub struct CoreResources<
     const CONTACTS: usize = 200,

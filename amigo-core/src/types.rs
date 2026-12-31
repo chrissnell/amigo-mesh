@@ -618,8 +618,12 @@ pub struct ContactEntry {
     pub last_heard: EpochSecs,
 }
 
-/// The start of a SHA-256 hash over what an advert says about its sender. It shows whether an
-/// advert has something new, without reading storage. One change in 16 million is missed.
+/// Shows whether an advert has something new, without reading storage.
+///
+/// The first 12 bits are for name and type, the others for the position. Each is the start of a
+/// SHA-256 hash, or 1 if that is 0. An advert without a position leaves the second part as it
+/// is, so a node that sends adverts with and without one in turn does not cause a save each
+/// time. One change in 4,096 is missed, until the next change.
 ///
 /// If the save fails, set it to [`NONE`](Self::NONE), so that the next advert is saved again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -788,7 +792,18 @@ pub struct TxRow {
     pub acks: [AckCode; 4],
     /// The whole packet. In [`TxState::Preparing`], its header, region codes and path are
     /// there already, with the final payload type, route and hash size. After them is the
-    /// payload before encryption or signing, and the region codes are still zero.
+    /// payload before encryption, without padding, and the region codes are still zero.
+    ///
+    /// What the draft waits for follows from its payload:
+    ///
+    /// - An advert, or a signed answer that a command's number is too old: the signature. Its 64
+    ///   bytes are there from the start. In the answer they are the last ones, also inside a
+    ///   path return, and begin with the port, low byte first: the signature covers the port,
+    ///   but the answer has no field for it. The secret is known, as it opened the command.
+    /// - A signed command: first the signature, then the secret. The signature is added at the
+    ///   end. Without it, the payload is exactly as long as its header and data length say, and
+    ///   with it 64 bytes longer.
+    /// - Anything else: the secret.
     pub bytes: ShortBytes<{ amigo_radio::MAX_FRAME }>,
 }
 
