@@ -307,11 +307,11 @@ pub struct QuestionId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChangeId(pub u32);
 
-/// The right to answer one request, once.
+/// The right to answer one request, once. It ends when its [`PendingReply`] does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
 pub struct ReplyHandle {
-    pub row: RxSlot,
+    pub row: Slot<PendingReply>,
     /// The identity that was asked, and that answers.
     pub identity: IdentitySlot,
     /// Bytes that fit in the reply. It depends on how the request came.
@@ -1016,15 +1016,15 @@ pub struct InboxRow {
     pub channel: Option<ChannelId>,
     pub kind: InboxKind,
     pub sent_at: Option<EpochSecs>,
-    /// The request's tag, which a reply repeats.
+    /// Of a request, response or trace. A reply repeats that of its request.
     pub tag: u32,
     pub snr: Db,
     pub rssi: Dbm,
     pub hops: u8,
     pub flooded: bool,
     pub admin_session: bool,
-    /// Bytes that fit in a reply. `None` if none is possible, or it was sent.
-    pub reply_limit: Option<u8>,
+    /// `None` if no answer is possible.
+    pub reply: Option<ReplyHandle>,
     /// Bytes of a name at the start of `data`.
     pub name_len: u8,
     pub data: ShortBytes<{ InboxRow::DATA }>,
@@ -1040,10 +1040,32 @@ impl InboxRow {
 pub enum InboxState {
     /// Not delivered before its number is saved.
     Saving(PersistToken),
-    /// Announced. The caller reads it before it calls the core again.
+    /// Announced. The caller reads it before it calls the core again, and then the row is free,
+    /// also if an answer is still awaited.
     Delivered,
-    /// Delivered. After this time, the core confirms it without an answer.
-    AwaitingReply { until: Instant },
+}
+
+/// What the core needs to answer a request after its [`InboxRow`] is gone.
+///
+/// The core keeps [`PENDING_REPLIES`](crate::limits::PENDING_REPLIES) of them. If there is no
+/// free one, it refuses the request as busy, before it uses the number of a signed command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingReply {
+    /// Who asked. If its row is gone, so is the way to answer.
+    pub peer: PeerId,
+    /// The identity that was asked.
+    pub identity: IdentitySlot,
+    pub link: Link,
+    pub port: Port,
+    /// The request's tag, which the reply repeats.
+    pub tag: u32,
+    /// Bytes that fit in the reply.
+    pub limit: u8,
+    /// Then the core confirms the request without an answer. It is set when the request is
+    /// delivered, and does not count while a signed command is still being saved.
+    pub until: Instant,
+    /// The path that the request came by, if it was flooded. The reply tells it to the sender.
+    pub flooded: Option<PathBuf>,
 }
 
 /// Who sent a message in the inbox.

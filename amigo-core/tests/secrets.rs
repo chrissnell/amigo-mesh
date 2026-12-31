@@ -336,7 +336,7 @@ fn rows_hide_their_contents() {
         hops: 0,
         flooded: false,
         admin_session: false,
-        reply_limit: None,
+        reply: None,
         name_len: 0,
         data: ShortBytes::new(BYTES).unwrap(),
     };

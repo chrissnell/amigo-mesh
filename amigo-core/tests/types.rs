@@ -5,9 +5,9 @@ use amigo_core::limits::{
 };
 use amigo_core::{
     ChannelRow, ClientEntry, ClientRole, ContactEntry, ContactFlags, CoreResources, Counters,
-    DropReason, InboxRow, LocalOrigin, NeighbourRow, Origin, Permissions, RegionRow, ReplySlot,
-    ReplyText, RowStore, RxRow, SeenRow, SentRow, ShortStr, Slot, StoredPassword, TimeSource,
-    Trust, TxRow, Uptime,
+    DropReason, InboxRow, LocalOrigin, NeighbourRow, Origin, PendingReply, Permissions, RegionRow,
+    ReplySlot, ReplyText, RowStore, RxRow, SeenRow, SentRow, ShortStr, Slot, StoredPassword,
+    TimeSource, Trust, TxRow, Uptime,
 };
 use amigo_proto::build::MAX_DATAGRAM;
 use amigo_proto::{NodeType, Position, PublicKey};
@@ -157,13 +157,15 @@ fn row_sizes() {
         size_of::<Option<ChannelRow>>(),
         size_of::<SentRow>(),
     ];
-    assert_eq!(sizes, [148, 152, 16, 320, 296, 280, 44, 52, 67, 8]);
+    assert_eq!(sizes, [148, 152, 16, 320, 296, 272, 44, 52, 67, 8]);
     let counts = [200, 32, 512, 16, 8, 4, 50, 32, 16, 64];
     let rows: usize = sizes.iter().zip(counts).map(|(size, n)| size * n).sum();
     let generations = 2 * (200 + 32 + 16 + 8 + 4);
-    assert_eq!(rows + generations, 57_232);
+    assert_eq!(rows + generations, 57_200);
     // With what is left: old paths, signers and region data.
     assert_eq!(size_of::<CoreResources>(), MAX_TABLE_BYTES);
+    // In a table of its own, so that waiting for an answer holds up no delivery.
+    assert_eq!(size_of::<Option<PendingReply>>(), 96);
 }
 
 #[test]

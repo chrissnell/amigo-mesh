@@ -271,6 +271,8 @@ fn notes() -> Vec<Note> {
         Note::SignersLost,
         Note::ContactsFull,
         Note::ClientsFull,
+        Note::TelemetryFull,
+        Note::SensorSettingsFull,
         Note::KeysClash,
         Note::SaveFailed(RecordKey::Contact(ContactRow(199))),
     ];

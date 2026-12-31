@@ -465,6 +465,13 @@ pub enum Note {
     /// A new contact found no row that may be evicted, like the next one for a client.
     ContactsFull,
     ClientsFull,
+    /// A telemetry value found no place, because there are
+    /// [`TELEMETRY_VALUES`](crate::limits::TELEMETRY_VALUES) others. Said once, and again only
+    /// after one has found a place, like the next one.
+    TelemetryFull,
+    /// A setting of a sensor found no place, or it was too long. See
+    /// [`TelemetryUpdate::SensorSetting`].
+    SensorSettingsFull,
     /// The keys of our two identities start with the same byte, so only one can be used.
     KeysClash,
     SaveFailed(RecordKey),

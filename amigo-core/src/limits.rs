@@ -5,8 +5,8 @@ use core::mem::size_of;
 use amigo_radio::Duration;
 
 use crate::types::{
-    ChannelRow, ClientEntry, ContactEntry, InboxRow, NeighbourRow, OldPath, RegionMeta, RegionRow,
-    RowStore, Rows, RxRow, SeenRow, SentRow, SignerList, TxRow,
+    ChannelRow, ClientEntry, ContactEntry, InboxRow, NeighbourRow, OldPath, PendingReply,
+    RegionMeta, RegionRow, RowStore, Rows, RxRow, SeenRow, SentRow, SignerList, TxRow,
 };
 
 /// Actions that one call of the core can ask for. If more is due, it asks to be called again.
@@ -44,7 +44,7 @@ pub const OLD_PATHS: usize = 4;
 
 /// Limit for [`CoreResources`] in its default size. It is what that needs, so nothing can grow
 /// unnoticed.
-pub const MAX_TABLE_BYTES: usize = 57_896;
+pub const MAX_TABLE_BYTES: usize = 57_864;
 
 /// The memory for all tables. The application makes one, in a `static`, and lends it to the core.
 ///
@@ -191,11 +191,13 @@ const _: () = {
     assert!(size_of::<Option<SeenRow>>() <= 16);
     assert!(size_of::<Option<TxRow>>() <= 320);
     assert!(size_of::<Option<RxRow>>() <= 296);
-    assert!(size_of::<Option<InboxRow>>() <= 280);
+    assert!(size_of::<Option<InboxRow>>() <= 272);
     assert!(size_of::<Option<NeighbourRow>>() <= 44);
     assert!(size_of::<Option<RegionRow>>() <= 52);
     assert!(size_of::<Option<ChannelRow>>() <= 67);
     assert!(size_of::<SentRow>() <= 8);
     assert!(size_of::<Option<OldPath>>() <= 72);
     assert!(size_of::<CoreResources>() <= MAX_TABLE_BYTES);
+    // Not in `CoreResources`.
+    assert!(size_of::<Option<PendingReply>>() <= 96);
 };
