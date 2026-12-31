@@ -27,6 +27,9 @@
 //!   either there or not, and never in part.
 //! - Its number is never given to another record, also when the queue is empty.
 //! - When the flash is full, a [`FullPolicy`] chooses what goes. [`Stats::removed`] counts it.
+//! - If the power fails while the records that stay are copied, the interrupted copy takes up
+//!   room until its page is erased. After many such cuts in a row, more of the oldest records are
+//!   removed than the policy chose. They are counted too, and new records are still accepted.
 //! - Records lost to damaged flash are counted in [`Stats::damaged`].
 //!
 //! # Use of flash

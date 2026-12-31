@@ -17,6 +17,11 @@ pub struct RecordInfo {
 pub trait FullPolicy {
     /// Whether to keep this record. Called for each record of the oldest page, in the order
     /// they were written. If too little would go, the oldest go as well.
+    ///
+    /// If this is interrupted by a power cut, the choice stands, and the records that were kept
+    /// are not asked about again until their next turn. Two exceptions: if the cut came while the
+    /// choice was being written, those not reached are kept too, and if nothing was to go, all
+    /// are asked about again.
     fn keep(&mut self, info: &RecordInfo) -> bool;
 
     /// If true, nothing is removed, and `push` fails with `Full` instead.

@@ -319,6 +319,20 @@ pub fn cut_everywhere<P: FullPolicy + Clone>(
     }
 }
 
+/// An outbox whose next push thins.
+pub fn before_thinning<P: FullPolicy + Clone>(policy: P, pages: usize, op: &Op) -> Pair<P> {
+    let mut pair = Pair::new(pages, policy);
+    loop {
+        let mut next = pair.fork();
+        next.apply(op).unwrap();
+        if next.stats().removed > 0 {
+            pair.compare(None);
+            return pair;
+        }
+        pair.apply(op).unwrap();
+    }
+}
+
 impl<P: FullPolicy + Clone> Pair<P> {
     pub fn any_number(&self, random: &mut Random) -> u32 {
         let index = random.below(self.list.len() as u64 + 1) as usize;
