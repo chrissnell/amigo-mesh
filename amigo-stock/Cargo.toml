@@ -18,3 +18,10 @@ unused_dependencies = "allow"
 [lints.clippy]
 allow_attributes_without_reason = "deny"
 undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+libc = "0.2.192"
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+sha2.workspace = true
+toml = "1.2.3"

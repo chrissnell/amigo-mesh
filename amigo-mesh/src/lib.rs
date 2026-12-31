@@ -2,3 +2,5 @@
 
 #![no_std]
 #![cfg_attr(not(feature = "esp32s3"), forbid(unsafe_code))]
+
+pub mod storage;
