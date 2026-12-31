@@ -167,14 +167,39 @@ impl<const META: usize> Page<META> {
             return Err(Error::BadLayout);
         }
         let page = Self::erase(flash, start, head.longest).await?;
-        let bytes = head.encode(format);
-        for copy in 0..2 {
-            let address = start + copy * Head::SIZE as u32;
-            if !write(flash, address, &bytes).await? {
+        let written = write_head(flash, start, &head.encode(format)).await?;
+        Ok(written.then_some(page))
+    }
+
+    /// Erases a page that is to be filled before it is taken into use, and checks that it is
+    /// blank. `None` if it is not: the page is worn out. The head is only written by
+    /// [`NewPage::take_into_use`].
+    pub async fn prepare<F: NorFlash>(
+        flash: &mut F,
+        start: u32,
+        format: u8,
+        head: &Head,
+    ) -> Result<Option<NewPage<META>>, Error<F::Error>> {
+        if !Self::supports::<F>() {
+            return Err(Error::BadLayout);
+        }
+        let page = Self::erase(flash, start, head.longest).await?;
+        for offset in (0..F::ERASE_SIZE).step_by(CHUNK) {
+            let mut chunk = [0; CHUNK];
+            let len = CHUNK.min(F::ERASE_SIZE - offset);
+            let Some(chunk) = chunk.get_mut(..len) else {
+                break;
+            };
+            read(flash, start + offset as u32, chunk).await?;
+            if chunk.iter().any(|byte| *byte != 0xFF) {
                 return Ok(None);
             }
         }
-        Ok(Some(page))
+        Ok(Some(NewPage {
+            page,
+            head: head.encode(format),
+            complete: true,
+        }))
     }
 
     /// The head of the page at `start`, which is number `index` of its store. `None` if the page
@@ -330,6 +355,73 @@ impl<const META: usize> Page<META> {
     fn max<F: NorFlash>(&self) -> usize {
         usize::from(self.longest).min(Self::longest_item::<F>(usize::MAX))
     }
+}
+
+/// A page that is being filled and is not in use yet, from [`Page::prepare`]. Until
+/// [`NewPage::take_into_use`] it has no head, so after a power cut it is a free page, whatever is
+/// in it. Then it is erased and filled again, and torn items take no room for good.
+///
+/// Dropping it has the same effect as a power cut.
+#[must_use = "it does not count until it is taken into use"]
+#[derive(Debug)]
+pub struct NewPage<const META: usize> {
+    page: Page<META>,
+    head: [u8; Head::SIZE],
+    /// False if an operation failed or was dropped, so that something may be missing.
+    complete: bool,
+}
+
+impl<const META: usize> NewPage<META> {
+    /// As [`Page::append`]. After an error the page can no longer be taken into use.
+    pub async fn append<F: MultiwriteNorFlash>(
+        &mut self,
+        flash: &mut F,
+        item: &[u8],
+    ) -> Result<Append, Error<F::Error>> {
+        let complete = core::mem::replace(&mut self.complete, false);
+        let result = self.page.append(flash, item).await?;
+        self.complete = complete;
+        Ok(result)
+    }
+
+    /// As [`Page::room_left`].
+    pub async fn room_left<F: MultiwriteNorFlash>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<usize, Error<F::Error>> {
+        self.page.room_left(flash).await
+    }
+
+    /// Writes the head. From then on the page is the newest, so everything that it is to have at
+    /// the start must be in it: an item for which `append` returned [`Append::Failed`] is not.
+    ///
+    /// `None` if the flash did not keep the head: the page is worn out. The next start may still
+    /// find it in use, because one copy is enough. So if another page is taken instead, it needs
+    /// a higher generation than this one had. After an error, read the pages again.
+    pub async fn take_into_use<F: NorFlash>(
+        self,
+        flash: &mut F,
+    ) -> Result<Option<Page<META>>, Error<F::Error>> {
+        if !self.complete {
+            return Err(Error::Incomplete);
+        }
+        let written = write_head(flash, self.page.start, &self.head).await?;
+        Ok(written.then_some(self.page))
+    }
+}
+
+/// Writes both copies. False if the flash did not keep one.
+async fn write_head<F: NorFlash>(
+    flash: &mut F,
+    start: u32,
+    head: &[u8; Head::SIZE],
+) -> Result<bool, Error<F::Error>> {
+    for copy in 0..2 {
+        if !write(flash, start + copy * Head::SIZE as u32, head).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Reads from anywhere, for the bytes that the store manages.

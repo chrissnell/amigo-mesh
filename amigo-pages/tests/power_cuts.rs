@@ -49,7 +49,6 @@ impl<'a> Map<'a> {
                 from = found.after;
             }
         }
-        map.empty_oldest().await?;
         Ok(map)
     }
 
@@ -95,42 +94,49 @@ impl<'a> Map<'a> {
         Ok(true)
     }
 
+    /// Fills a page and takes it into use. If that is the last one, the last items of the oldest
+    /// go with it, so that the oldest can be erased next time.
     async fn open_page(&mut self) -> Result<()> {
+        let order = self.order();
         let free =
             in_turn(self.current(), self.pages.len()).find(|index| self.pages[*index].0 == 0);
-        let index = free.unwrap_or_else(|| self.order()[0]);
+        let index = free.unwrap_or_else(|| order[0]);
         assert!(self.index.iter().flatten().all(|(page, _)| *page != index));
         let generation = self.current().map_or(1, |current| self.pages[current].0) + 1;
         self.pages[index].0 = 0;
-        let start = (index * SECTOR_SIZE) as u32;
+
         let head = Head {
             generation,
             ..head(0, index as u16)
         };
-        let page = Page::create(self.flash, start, FORMAT, &head).await?;
-        self.pages[index] = (generation, page.ok_or(Error::NotWritten)?);
-        self.empty_oldest().await
-    }
+        let start = (index * SECTOR_SIZE) as u32;
+        let new = Page::prepare(self.flash, start, FORMAT, &head).await?;
+        let mut new = new.ok_or(Error::NotWritten)?;
 
-    /// If no page is free, copies the last items out of the oldest, so that it can be erased.
-    async fn empty_oldest(&mut self) -> Result<()> {
-        if self.pages.iter().any(|page| page.0 == 0) {
-            return Ok(());
-        }
-        let (oldest, current) = (self.order()[0], self.current().unwrap());
-        let mut from = Position::START;
-        loop {
+        let mut moved = vec![];
+        let others = order.iter().filter(|other| **other != index);
+        if others.clone().count() + 1 == self.pages.len() {
+            let oldest = *others.clone().next().unwrap();
+            let mut from = Position::START;
             let page = &mut self.pages[oldest].1;
-            let next = page.next(self.flash, from, &mut self.buffer).await?;
-            let Some(found) = next else {
-                return Ok(());
-            };
-            from = found.after;
-            if self.index[usize::from(self.buffer[0])] == Some((oldest, found.at)) {
-                let item = self.buffer[..found.len].to_vec();
-                assert!(self.append(current, &item).await?, "too much for one page");
+            while let Some(found) = page.next(self.flash, from, &mut self.buffer).await? {
+                from = found.after;
+                let key = usize::from(self.buffer[0]);
+                if self.index[key] == Some((oldest, found.at)) {
+                    let item = &self.buffer[..found.len];
+                    let Append::Stored(at) = new.append(self.flash, item).await? else {
+                        panic!("too much for one page");
+                    };
+                    moved.push((key, at));
+                }
             }
         }
+        let page = new.take_into_use(self.flash).await?;
+        self.pages[index] = (generation, page.ok_or(Error::NotWritten)?);
+        for (key, at) in moved {
+            self.index[key] = Some((index, at));
+        }
+        Ok(())
     }
 }
 
@@ -211,10 +217,14 @@ fn cut_every_step(pages: usize) {
                     let head = Page::<META>::read_head(&mut cut, address, index, FORMAT);
                     heads_left += u32::from(block_on(head).unwrap().is_some());
                 }
-                // The next starts may be interrupted too.
+                // The same save may be interrupted again after the next starts. A start writes
+                // nothing, so it cannot be.
                 for _ in 0..random.below(3) {
-                    cut.cut_power_at(Cut::Step(random.below(8)));
-                    let _ = block_on(Map::open(&mut cut));
+                    let steps = cut.stats().steps;
+                    let mut map = open(&mut cut);
+                    assert_eq!(map.flash.stats().steps, steps);
+                    map.flash.cut_power_at(Cut::Step(random.below(300)));
+                    let _ = block_on(map.set(new.0, &new.1));
                     cut.power_on();
                 }
 
@@ -236,6 +246,44 @@ fn cut_every_step_with_2_pages() {
 #[test]
 fn cut_every_step_with_4_pages() {
     cut_every_step(4);
+}
+
+/// The power fails again and again while a page is filled. That must not use up any room.
+#[test]
+fn many_cuts_while_a_page_is_filled() {
+    for seed in 0..seeds(4) {
+        let pages = 2 + (seed % 2) as usize;
+        let mut random = Random(seed);
+        let mut flash = MockFlash::new(pages * SECTOR_SIZE, seed);
+        let mut model = Model::new();
+        // With long values, so that what is copied takes most of a page.
+        let long = |random: &mut Random| {
+            let len = 170 + random.below(20) as usize;
+            (random.below(KEYS as u64) as u8, random.bytes(len))
+        };
+        let mut opened = 0;
+        while opened < 6 {
+            let new = long(&mut random);
+            let mut whole = flash.clone();
+            let before = whole.stats();
+            block_on(open(&mut whole).set(new.0, &new.1)).unwrap();
+            let steps = whole.stats().steps - before.steps;
+            if whole.stats().erases > before.erases {
+                opened += 1;
+                for _ in 0..60 {
+                    // Before the save itself, which takes less than 60 steps.
+                    flash.cut_power_at(Cut::Step(random.below(steps - 60)));
+                    block_on(open(&mut flash).set(new.0, &new.1)).unwrap_err();
+                    flash.power_on();
+                    assert_eq!(contents(&mut open(&mut flash)), model);
+                }
+            }
+            block_on(open(&mut flash).set(new.0, &new.1)).unwrap();
+            apply(&mut model, &new);
+            assert_eq!(contents(&mut open(&mut flash)), model);
+        }
+        assert_eq!(flash.stats().impossible_words, 0);
+    }
 }
 
 /// Why a removed key must be noted in a newer page before its page is erased.
