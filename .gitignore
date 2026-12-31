@@ -1,0 +1,10 @@
+target/
+scratch/
+.context/
+.claude/
+CLAUDE.md
+
+# Only user documentation is published. Everything else in docs/ stays local.
+/docs/*
+!/docs/guide/
+!/docs/ports.md
