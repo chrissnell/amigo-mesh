@@ -1,0 +1,51 @@
+[package]
+name = "amigo-mesh"
+description = "MeshCore node runtime and application interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+# The hardware layer. Off by default, so that the rest builds and tests on a computer.
+esp32s3 = [
+    "dep:esp-bootloader-esp-idf",
+    "dep:esp-hal",
+    "dep:esp-rtos",
+]
+
+[dependencies]
+amigo-core.workspace = true
+amigo-proto.workspace = true
+amigo-radio.workspace = true
+crc.workspace = true
+embassy-executor.workspace = true
+embassy-futures.workspace = true
+embassy-sync.workspace = true
+embassy-time.workspace = true
+embedded-storage-async.workspace = true
+esp-bootloader-esp-idf = { workspace = true, optional = true, features = ["esp32s3"] }
+esp-hal = { workspace = true, optional = true, features = ["esp32s3", "rt", "unstable"] }
+esp-rtos = { workspace = true, optional = true, features = ["embassy", "esp32s3"] }
+heapless.workspace = true
+rand_chacha.workspace = true
+sequential-storage.workspace = true
+
+[dev-dependencies]
+amigo-flash-mock.workspace = true
+amigo-radio = { workspace = true, features = ["mock"] }
+critical-section = { workspace = true, features = ["std"] }
+proptest.workspace = true
+trybuild.workspace = true
+
+[lints.cargo]
+unused_dependencies = "allow"
+
+[lints.clippy]
+allow_attributes_without_reason = "deny"
+
+# `unsafe` is forbidden in `src/lib.rs` instead, because the hardware layer needs it.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

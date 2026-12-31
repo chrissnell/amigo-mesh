@@ -1,0 +1,23 @@
+[package]
+name = "amigo-proto"
+description = "MeshCore packet and payload formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+# Lets hosts save and compare values. Never enabled in firmware.
+record = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

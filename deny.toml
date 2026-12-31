@@ -1,0 +1,29 @@
+# Used for every workspace here. Advisories are checked by `make outdated`, so
+# that `make verify` gives the same answer today and next month.
+
+[graph]
+all-features = true
+
+[licenses]
+# No GPL, LGPL or AGPL: this library is MIT, and is linked statically.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+]
+# The fuzzing engine. It is never part of a library or of firmware.
+exceptions = [{ crate = "libfuzzer-sys", allow = ["NCSA"] }]
+unused-allowed-license = "allow"
+unused-license-exception = "allow"
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
