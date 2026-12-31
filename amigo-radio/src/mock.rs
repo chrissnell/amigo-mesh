@@ -1,8 +1,10 @@
-//! A scripted radio and a manual clock, for tests.
+//! A scripted radio, a front end and a manual clock, for tests.
 //!
 //! [`MockRadio::new`] gives two halves. The radio goes to the code under test. The
 //! [`MockControl`] stays with the test: it plays received frames and faults, and
 //! shows what was asked of the radio.
+//!
+//! [`MockFrontEnd`] is for tests of a driver. [`MockRadio`] has no front end inside.
 //!
 //! No time passes by itself. A frame goes out when [`ManualClock::advance`] has
 //! passed its time on air.
@@ -20,8 +22,8 @@ use std::vec::Vec;
 
 use crate::airtime::time_on_air;
 use crate::{
-    Access, Applied, Clock, Dbm, DelayNs, Duration, Frame, Health, Instant, MAX_FRAME, Radio,
-    RadioConfig, RadioEvent, TxStart, Verdict,
+    Access, Applied, Clock, Db, Dbm, DelayNs, Duration, Frame, FrontEnd, FrontEndMode, Health,
+    Instant, MAX_FRAME, Radio, RadioConfig, RadioEvent, TxStart, Verdict,
 };
 
 /// The range of an SX1262, which the mock limits its power to.
@@ -97,6 +99,8 @@ pub enum Call {
         /// Whether to respect a busy channel.
         access: Access,
     },
+    /// [`Radio::arriving`]
+    Arriving,
     /// [`Radio::check`]
     Check,
     /// [`Radio::recalibrate`]
@@ -118,6 +122,7 @@ impl Call {
             Self::Service => CallKind::Service,
             Self::Configure(_) => CallKind::Configure,
             Self::Transmit { .. } => CallKind::Transmit,
+            Self::Arriving => CallKind::Arriving,
             Self::Check => CallKind::Check,
             Self::Recalibrate => CallKind::Recalibrate,
             Self::Reset { .. } => CallKind::Reset,
@@ -133,6 +138,7 @@ pub enum CallKind {
     Service,
     Configure,
     Transmit,
+    Arriving,
     Check,
     Recalibrate,
     Reset,
@@ -192,12 +198,21 @@ enum Mode {
     },
 }
 
+/// Something on its way to the radio.
+#[derive(Debug)]
+struct Incoming {
+    begins: Instant,
+    ends: Instant,
+    arrival: Arrival,
+}
+
 #[derive(Debug)]
 struct State {
     mode: Mode,
     config: Option<RadioConfig>,
-    /// Sorted by time.
-    arriving: VecDeque<(Instant, Arrival)>,
+    /// Sorted by the time each ends. `settle` removes what began while the radio was
+    /// not receiving.
+    incoming: VecDeque<Incoming>,
     /// Arrived while receiving, and not yet read.
     unread: VecDeque<Arrival>,
     waker: Option<Waker>,
@@ -210,6 +225,7 @@ struct State {
     next_tx: Option<TxFault>,
     noise_floor: Option<Dbm>,
     device_errors: u16,
+    receive_amplifier: bool,
 
     calls: Vec<(Instant, Call)>,
     cancelled: u32,
@@ -227,13 +243,28 @@ enum TxFault {
 impl State {
     /// Brings the radio up to date: whatever has arrived by now was heard or missed.
     fn settle(&mut self, now: Instant) {
-        while let Some((_, arrival)) = self.arriving.pop_front_if(|(due, _)| *due <= now) {
-            if self.mode == Mode::Receiving && self.fault.is_none() {
-                self.unread.push_back(arrival);
+        if self.mode != Mode::Receiving || self.fault.is_some() {
+            self.lose_incoming(now);
+        }
+        while let Some(heard) = self.incoming.pop_front_if(|incoming| incoming.ends <= now) {
+            self.unread.push_back(heard.arrival);
+        }
+    }
+
+    /// Loses whatever has begun to arrive by now.
+    fn lose_incoming(&mut self, now: Instant) {
+        for incoming in mem::take(&mut self.incoming) {
+            if incoming.begins <= now {
+                self.lose(&incoming.arrival);
             } else {
-                self.lose(&arrival);
+                self.incoming.push_back(incoming);
             }
         }
+    }
+
+    /// Whether a packet is arriving. Call `settle` first.
+    fn is_arriving(&self, now: Instant) -> bool {
+        self.incoming.iter().any(|incoming| incoming.begins <= now)
     }
 
     fn lose(&mut self, arrival: &Arrival) {
@@ -242,8 +273,11 @@ impl State {
         }
     }
 
-    /// Changes the mode. This destroys unread frames and ends a transmission.
-    fn enter(&mut self, mode: Mode) {
+    /// Changes the mode. This destroys unread and arriving frames, and ends a
+    /// transmission.
+    fn enter(&mut self, now: Instant, mode: Mode) {
+        self.settle(now);
+        self.lose_incoming(now);
         while let Some(arrival) = self.unread.pop_front() {
             self.lose(&arrival);
         }
@@ -289,15 +323,17 @@ pub struct MockControl {
 
 /// Notices when the future of a call is dropped before it has finished.
 struct Unfinished<'a> {
+    clock: &'a ManualClock,
     state: &'a Mutex<State>,
     call: CallKind,
 }
 
 impl Drop for Unfinished<'_> {
     fn drop(&mut self) {
+        let now = self.clock.now();
         let mut state = lock(self.state);
         state.cancelled += 1;
-        state.enter(Mode::Stopped);
+        state.enter(now, Mode::Stopped);
         let allowed = state.cancel_allowed;
         drop(state);
         assert!(
@@ -315,7 +351,7 @@ impl MockRadio {
         let state = Arc::new(Mutex::new(State {
             mode: Mode::Stopped,
             config: None,
-            arriving: VecDeque::new(),
+            incoming: VecDeque::new(),
             unread: VecDeque::new(),
             waker: None,
             fault: None,
@@ -326,6 +362,7 @@ impl MockRadio {
             next_tx: None,
             noise_floor: None,
             device_errors: 0,
+            receive_amplifier: true,
             calls: Vec::new(),
             cancelled: 0,
             cancel_allowed: false,
@@ -364,6 +401,7 @@ impl MockRadio {
         };
 
         let unfinished = Unfinished {
+            clock: &self.clock,
             state: &self.state,
             call: kind,
         };
@@ -390,7 +428,7 @@ impl MockRadio {
             state.fail_next.remove(i);
             // As the trait demands: no half-applied settings.
             if matches!(kind, CallKind::Configure | CallKind::Reset) {
-                state.enter(Mode::Stopped);
+                state.enter(now, Mode::Stopped);
             }
             return Err(MockError::Injected);
         }
@@ -442,8 +480,8 @@ impl Radio for MockRadio {
     }
 
     async fn configure(&mut self, c: &RadioConfig) -> Result<Applied, MockError> {
-        self.call(Call::Configure(*c), |state, _| {
-            state.enter(Mode::Stopped);
+        self.call(Call::Configure(*c), |state, now| {
+            state.enter(now, Mode::Stopped);
             if state.chip_dead() {
                 return Err(MockError::NoAnswer);
             }
@@ -456,10 +494,11 @@ impl Radio for MockRadio {
             state.config = Some(*c);
             state.mode = Mode::Receiving;
             let power = c.power.clamp(CHIP_POWER.0, CHIP_POWER.1);
+            let fem_rx_gain = state.receive_amplifier.then_some(c.fem_rx_gain);
             Ok(Applied {
                 power,
                 chip_power: power,
-                fem_rx_gain: Some(c.fem_rx_gain),
+                fem_rx_gain,
             })
         })
         .await
@@ -481,7 +520,8 @@ impl Radio for MockRadio {
                 if state.mode != Mode::Receiving {
                     return Err(MockError::NotReceiving);
                 }
-                if access == Access::IfClear && state.busy_until.is_some_and(|until| now < until) {
+                let noise = state.busy_until.is_some_and(|until| now < until);
+                if access == Access::IfClear && (noise || state.is_arriving(now)) {
                     return Ok(TxStart::Busy);
                 }
                 let airtime = state.airtime(frame.len());
@@ -490,10 +530,21 @@ impl Radio for MockRadio {
                     Some(TxFault::Fails) => (Some(now + airtime), RadioEvent::TxFailed),
                     Some(TxFault::NeverFinishes) => (None, RadioEvent::TxFailed),
                 };
-                state.enter(Mode::Transmitting { ends, result });
+                state.enter(now, Mode::Transmitting { ends, result });
                 Ok(TxStart::Started { airtime })
             },
         )
+        .await
+    }
+
+    async fn arriving(&mut self) -> Result<bool, MockError> {
+        self.call(Call::Arriving, |state, now| {
+            if state.chip_dead() {
+                Err(MockError::NoAnswer)
+            } else {
+                Ok(state.is_arriving(now))
+            }
+        })
         .await
     }
 
@@ -529,8 +580,8 @@ impl Radio for MockRadio {
 
     async fn reset(&mut self) -> Result<(), MockError> {
         let power_cut = mem::replace(&mut lock(&self.state).reset_unconfirmed, true);
-        self.call(Call::Reset { power_cut }, |state, _| {
-            state.enter(Mode::Stopped);
+        self.call(Call::Reset { power_cut }, |state, now| {
+            state.enter(now, Mode::Stopped);
             state.fault = match state.fault {
                 None | Some((_, Cure::Configure | Cure::Resets(0 | 1))) => None,
                 Some((verdict, Cure::Resets(u32::MAX))) => Some((verdict, Cure::Resets(u32::MAX))),
@@ -548,8 +599,8 @@ impl Radio for MockRadio {
     }
 
     async fn sleep(&mut self) -> Result<(), MockError> {
-        self.call(Call::Sleep, |state, _| {
-            state.enter(Mode::Stopped);
+        self.call(Call::Sleep, |state, now| {
+            state.enter(now, Mode::Stopped);
             if state.chip_dead() {
                 Err(MockError::NoAnswer)
             } else {
@@ -570,9 +621,33 @@ impl MockControl {
     ///
     /// The radio misses it unless it is receiving then.
     pub fn play_at(&self, due: Instant, arrival: Arrival) {
+        self.add(Incoming {
+            begins: due,
+            ends: due,
+            arrival,
+        });
+    }
+
+    /// Plays an arrival that begins now and ends after `time`.
+    ///
+    /// Until then [`Radio::arriving`] is true and the channel is busy. It is lost if
+    /// the radio is not receiving all that time, so any call that stops reception
+    /// destroys it.
+    pub fn play_for(&self, time: Duration, arrival: Arrival) {
+        let begins = self.clock.now();
+        self.add(Incoming {
+            begins,
+            ends: begins + time,
+            arrival,
+        });
+    }
+
+    fn add(&self, incoming: Incoming) {
         let mut state = lock(&self.state);
-        let place = state.arriving.partition_point(|(other, _)| *other <= due);
-        state.arriving.insert(place, (due, arrival));
+        let place = state
+            .incoming
+            .partition_point(|other| other.ends <= incoming.ends);
+        state.incoming.insert(place, incoming);
         let waker = state.waker.take();
         drop(state);
         if let Some(waker) = waker {
@@ -593,6 +668,8 @@ impl MockControl {
     }
 
     /// Makes the channel busy for `time` from now. `Access::Force` ignores it.
+    ///
+    /// This is noise and not a packet, so [`Radio::arriving`] stays false.
     pub fn busy_for(&self, time: Duration) {
         lock(&self.state).busy_until = Some(self.clock.now() + time);
     }
@@ -624,7 +701,9 @@ impl MockControl {
     /// that a repair has not worked. `Verdict::Ok` gives a fault that no check finds.
     pub fn fault(&self, verdict: Verdict, cure: Cure) {
         let mut state = lock(&self.state);
-        state.settle(self.clock.now());
+        let now = self.clock.now();
+        state.settle(now);
+        state.lose_incoming(now);
         state.fault = Some((verdict, cure));
     }
 
@@ -640,6 +719,12 @@ impl MockControl {
         let mut state = lock(&self.state);
         state.noise_floor = noise_floor;
         state.device_errors = device_errors;
+    }
+
+    /// Takes away the switch for the front end's receive amplifier, so that
+    /// [`Applied::fem_rx_gain`] is `None`.
+    pub fn no_receive_amplifier(&self) {
+        lock(&self.state).receive_amplifier = false;
     }
 
     /// Stops dropped calls from panicking. They are still counted.
@@ -677,5 +762,96 @@ impl MockControl {
     #[must_use]
     pub fn tx_cut_off(&self) -> u32 {
         lock(&self.state).tx_cut_off
+    }
+}
+
+/// A call that changes a [`FrontEnd`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontEndCall {
+    /// [`FrontEnd::set_mode`]
+    SetMode(FrontEndMode),
+    /// [`FrontEnd::set_receive_gain`]
+    SetReceiveGain(bool),
+}
+
+/// A front end that records what a driver asks of it. Clones share the same state, so
+/// a test keeps one and gives the other to the driver.
+#[derive(Clone, Debug)]
+pub struct MockFrontEnd(Arc<Mutex<FrontEndState>>);
+
+#[derive(Debug)]
+struct FrontEndState {
+    transmit_gain: Db,
+    receive_amplifier: Option<Db>,
+    amplifier_on: bool,
+    mode: FrontEndMode,
+    calls: Vec<FrontEndCall>,
+}
+
+impl MockFrontEnd {
+    /// The most this front end gives at the antenna.
+    pub const MAX_OUTPUT: Dbm = Dbm::from_whole(22);
+
+    /// A front end in receive mode, with these gains. `receive_amplifier` is `None` for
+    /// a board that cannot switch one. It starts switched off.
+    #[must_use]
+    pub fn new(transmit_gain: Db, receive_amplifier: Option<Db>) -> Self {
+        Self(Arc::new(Mutex::new(FrontEndState {
+            transmit_gain,
+            receive_amplifier,
+            amplifier_on: false,
+            mode: FrontEndMode::Receive,
+            calls: Vec::new(),
+        })))
+    }
+
+    /// The present mode.
+    #[must_use]
+    pub fn mode(&self) -> FrontEndMode {
+        lock(&self.0).mode
+    }
+
+    /// All changes asked for so far, in order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<FrontEndCall> {
+        lock(&self.0).calls.clone()
+    }
+
+    /// Like [`calls`](Self::calls), and empties the list.
+    #[must_use]
+    pub fn take_calls(&self) -> Vec<FrontEndCall> {
+        mem::take(&mut lock(&self.0).calls)
+    }
+}
+
+impl FrontEnd for MockFrontEnd {
+    fn max_output(&self) -> Dbm {
+        Self::MAX_OUTPUT
+    }
+
+    fn chip_power(&self, at_antenna: Dbm) -> Dbm {
+        at_antenna.min(Self::MAX_OUTPUT) - lock(&self.0).transmit_gain
+    }
+
+    fn receive_gain(&self) -> Db {
+        let state = lock(&self.0);
+        state
+            .receive_amplifier
+            .filter(|_| state.amplifier_on)
+            .unwrap_or_default()
+    }
+
+    fn set_receive_gain(&mut self, on: bool) -> Option<bool> {
+        let mut state = lock(&self.0);
+        state.calls.push(FrontEndCall::SetReceiveGain(on));
+        state.receive_amplifier?;
+        state.amplifier_on = on;
+        Some(on)
+    }
+
+    async fn set_mode(&mut self, mode: FrontEndMode) {
+        let mut state = lock(&self.0);
+        state.calls.push(FrontEndCall::SetMode(mode));
+        state.mode = mode;
     }
 }

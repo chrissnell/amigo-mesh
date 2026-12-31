@@ -7,11 +7,12 @@ use std::task::{Context, Poll, Waker};
 
 use amigo_radio::airtime::time_on_air;
 use amigo_radio::mock::{
-    Arrival, Call, CallKind, Cure, ManualClock, MockControl, MockError, MockRadio,
+    Arrival, Call, CallKind, Cure, FrontEndCall, ManualClock, MockControl, MockError, MockFrontEnd,
+    MockRadio,
 };
 use amigo_radio::{
-    Access, Clock, Db, Dbm, DelayNs, Duration, Frame, Hertz, Instant, LoraParams, Radio,
-    RadioConfig, RadioEvent, TxStart, Verdict,
+    Access, Clock, Db, Dbm, DelayNs, Duration, Frame, FrontEnd, FrontEndMode, Hertz, Instant,
+    LoraParams, Radio, RadioConfig, RadioEvent, TxStart, Verdict,
 };
 
 const LORA: LoraParams = LoraParams {
@@ -108,15 +109,16 @@ fn mock_counts_cancelled_calls() {
     assert!(poll(pin!(radio.service(&mut buf))).is_pending());
     assert!(poll(pin!(radio.configure(&CONFIG))).is_pending());
     assert!(poll(pin!(radio.transmit(b"x", Access::Force))).is_pending());
+    assert!(poll(pin!(radio.arriving())).is_pending());
     assert!(poll(pin!(radio.check())).is_pending());
     assert!(poll(pin!(radio.recalibrate())).is_pending());
     assert!(poll(pin!(radio.reset())).is_pending());
     assert!(poll(pin!(radio.sleep())).is_pending());
-    assert_eq!(control.cancelled(), 7);
+    assert_eq!(control.cancelled(), 8);
 
     // A future that never ran has done nothing.
     drop(radio.reset());
-    assert_eq!(control.cancelled(), 7);
+    assert_eq!(control.cancelled(), 8);
     assert_eq!(
         verdict(&mut radio),
         Verdict::NotReceiving,
@@ -254,6 +256,194 @@ fn halves_can_move_between_threads() {
     fn is_send<T: Send>() {}
     is_send::<MockRadio>();
     is_send::<MockControl>();
+}
+
+// ---- A packet that is arriving ----
+
+const HALF: Duration = Duration::from_millis(100);
+
+fn arriving(radio: &mut MockRadio) -> Result<bool, MockError> {
+    run(radio.arriving())
+}
+
+#[test]
+fn arriving_from_begin_to_end_and_consumes_nothing() {
+    let (mut radio, control, clock) = receiving();
+    assert_eq!(arriving(&mut radio), Ok(false));
+    control.play_for(HALF * 2, frame(b"whole"));
+    for _ in 0..2 {
+        assert_eq!(arriving(&mut radio), Ok(true));
+        assert!(!has_work(&mut radio), "it has not ended");
+        assert_eq!(service(&mut radio), Ok(RadioEvent::Idle));
+        run(radio.recalibrate()).unwrap();
+        assert_eq!(verdict(&mut radio), Verdict::Ok);
+        clock.advance(HALF);
+    }
+    for _ in 0..2 {
+        assert_eq!(arriving(&mut radio), Ok(false), "it has ended");
+        assert!(has_work(&mut radio));
+    }
+
+    // One packet waits to be read while the next arrives.
+    control.play_for(HALF, Arrival::Damaged { len: 9 });
+    assert_eq!(arriving(&mut radio), Ok(true));
+    let mut buf = Frame::new();
+    let airtime = time_on_air(&LORA, 5);
+    assert_eq!(
+        run(radio.service(&mut buf)),
+        Ok(RadioEvent::Received { airtime })
+    );
+    assert_eq!(buf.bytes(), b"whole");
+    assert_eq!(arriving(&mut radio), Ok(true));
+    clock.advance(HALF);
+    let airtime = time_on_air(&LORA, 9);
+    assert_eq!(service(&mut radio), Ok(RadioEvent::Damaged { airtime }));
+    assert_eq!(control.frames_lost(), 0);
+}
+
+#[test]
+fn arriving_packet_makes_the_channel_busy() {
+    let (mut radio, control, clock) = receiving();
+    control.play_for(HALF, frame(b"x"));
+    assert_eq!(
+        run(radio.transmit(&[0; 20], Access::IfClear)),
+        Ok(TxStart::Busy)
+    );
+    assert_eq!(control.frames_lost(), 0);
+    assert_eq!(run(radio.transmit(&[0; 20], Access::Force)), Ok(STARTED));
+    assert_eq!(control.frames_lost(), 1);
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(service(&mut radio), Ok(RadioEvent::TxDone));
+    assert!(!has_work(&mut radio));
+}
+
+#[test]
+fn busy_channel_is_not_an_arriving_packet() {
+    let (mut radio, control, _) = receiving();
+    control.busy_for(HALF);
+    assert_eq!(arriving(&mut radio), Ok(false));
+}
+
+#[test]
+fn nothing_arrives_unless_receiving() {
+    let clock = ManualClock::new(Instant::from_micros(0));
+    let (mut radio, control) = MockRadio::new(&clock);
+    let long = Duration::from_secs(60);
+    control.play_for(long, frame(b"not configured"));
+    assert_eq!(arriving(&mut radio), Ok(false));
+    run(radio.configure(&CONFIG)).unwrap();
+    assert_eq!(arriving(&mut radio), Ok(false), "its beginning was missed");
+
+    run(radio.transmit(&[0; 20], Access::Force)).unwrap();
+    control.play_for(long, frame(b"while sending"));
+    assert_eq!(arriving(&mut radio), Ok(false));
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(arriving(&mut radio), Ok(false));
+    assert_eq!(
+        service(&mut radio),
+        Ok(RadioEvent::TxDone),
+        "the result is still there"
+    );
+    assert_eq!(arriving(&mut radio), Ok(false));
+
+    run(radio.sleep()).unwrap();
+    control.play_for(long, frame(b"asleep"));
+    assert_eq!(arriving(&mut radio), Ok(false));
+
+    control.fail_next(CallKind::Configure);
+    run(radio.configure(&CONFIG)).unwrap_err();
+    control.play_for(long, frame(b"stopped by an error"));
+    assert_eq!(arriving(&mut radio), Ok(false));
+    clock.advance(long);
+    assert_eq!(control.frames_lost(), 4);
+}
+
+#[test]
+fn what_stops_reception_destroys_an_arriving_packet() {
+    let (mut radio, control, clock) = receiving();
+    control.play_for(HALF, frame(b"1"));
+    run(radio.configure(&CONFIG)).unwrap();
+    assert_eq!(
+        (arriving(&mut radio), control.frames_lost()),
+        (Ok(false), 1)
+    );
+    control.play_for(HALF, frame(b"2"));
+    run(radio.reset()).unwrap();
+    assert_eq!(
+        (arriving(&mut radio), control.frames_lost()),
+        (Ok(false), 2)
+    );
+    control.play_for(HALF, frame(b"3"));
+    control.deaf();
+    assert_eq!(
+        (arriving(&mut radio), control.frames_lost()),
+        (Ok(false), 3)
+    );
+    control.heal();
+    clock.advance(HALF);
+    assert!(!has_work(&mut radio));
+    assert_eq!(control.frames_lost(), 3);
+}
+
+#[test]
+fn arriving_can_fail_without_harm() {
+    let (mut radio, control, clock) = receiving();
+    control.play_for(HALF, frame(b"x"));
+    control.fail_next(CallKind::Arriving);
+    assert_eq!(arriving(&mut radio), Err(MockError::Injected));
+    assert_eq!(arriving(&mut radio), Ok(true));
+    clock.advance(HALF);
+    assert!(has_work(&mut radio));
+
+    control.dead_until_reset(1);
+    assert_eq!(arriving(&mut radio), Err(MockError::NoAnswer));
+    assert_eq!(control.calls().last().unwrap().1, Call::Arriving);
+}
+
+// ---- The front end ----
+
+#[test]
+fn receive_amplifier_is_switched_and_kept_through_modes() {
+    let gain = Db::from_whole(17);
+    let mut front_end = MockFrontEnd::new(Db::from_whole(12), Some(gain));
+    let seen = front_end.clone();
+    assert_eq!(front_end.receive_gain(), Db(0));
+    assert_eq!(front_end.set_receive_gain(true), Some(true));
+    run(front_end.set_mode(FrontEndMode::Transmit));
+    assert_eq!(seen.mode(), FrontEndMode::Transmit);
+    run(front_end.set_mode(FrontEndMode::Receive));
+    assert_eq!(front_end.receive_gain(), gain);
+    assert_eq!(front_end.set_receive_gain(false), Some(false));
+    assert_eq!(front_end.receive_gain(), Db(0));
+    assert_eq!(
+        front_end.chip_power(Dbm::from_whole(30)),
+        Dbm::from_whole(10)
+    );
+    assert_eq!(
+        seen.take_calls(),
+        [
+            FrontEndCall::SetReceiveGain(true),
+            FrontEndCall::SetMode(FrontEndMode::Transmit),
+            FrontEndCall::SetMode(FrontEndMode::Receive),
+            FrontEndCall::SetReceiveGain(false),
+        ]
+    );
+    assert!(seen.calls().is_empty());
+}
+
+#[test]
+fn board_without_a_receive_amplifier() {
+    let mut front_end = MockFrontEnd::new(Db(0), None);
+    assert_eq!(front_end.set_receive_gain(true), None);
+    assert_eq!(front_end.receive_gain(), Db(0));
+
+    let (mut radio, control, _) = receiving();
+    assert_eq!(
+        run(radio.configure(&CONFIG)).unwrap().fem_rx_gain,
+        Some(true)
+    );
+    control.no_receive_amplifier();
+    assert_eq!(run(radio.configure(&CONFIG)).unwrap().fem_rx_gain, None);
 }
 
 // ---- One result for each transmission ----

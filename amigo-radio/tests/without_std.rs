@@ -34,10 +34,11 @@ impl<F: FrontEnd, C: Clock, D: DelayNs> Radio for Driver<F, C, D> {
     async fn configure(&mut self, c: &RadioConfig) -> Result<Applied, ()> {
         let power = c.power.min(self.front_end.max_output());
         let chip_power = self.front_end.chip_power(power);
+        let fem_rx_gain = self.front_end.set_receive_gain(c.fem_rx_gain);
         Ok(Applied {
             power,
             chip_power,
-            fem_rx_gain: None,
+            fem_rx_gain,
         })
     }
 
@@ -47,6 +48,10 @@ impl<F: FrontEnd, C: Clock, D: DelayNs> Radio for Driver<F, C, D> {
         Ok(TxStart::Started {
             airtime: Duration::ZERO,
         })
+    }
+
+    async fn arriving(&mut self) -> Result<bool, ()> {
+        Ok(false)
     }
 
     async fn check(&mut self) -> Result<Health, ()> {
@@ -110,6 +115,7 @@ async fn use_all(radio: &mut impl Radio<Error = ()>) -> Result<(), ()> {
         radio.check().await?.noise_floor,
         Some(Dbm::from_whole(-117) - Db(0))
     );
+    assert!(!radio.arriving().await?);
     radio.recalibrate().await?;
     radio.sleep().await
 }
