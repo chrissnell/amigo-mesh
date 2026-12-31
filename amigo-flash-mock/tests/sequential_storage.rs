@@ -213,6 +213,10 @@ fn cut_during_an_erase_can_lose_both_values() {
             Ok(()) => assert_eq!(fetch(&mut flash, KEY).unwrap().unwrap(), numbered(n + 1)),
             Err(error) => {
                 assert_eq!(error, Error::Corrupted {});
+                for _ in 0..5 {
+                    let again = store(&mut flash, KEY, &numbered(n + 1));
+                    assert_eq!(again, Err(Error::Corrupted {}));
+                }
                 stuck += 1;
             }
         }
