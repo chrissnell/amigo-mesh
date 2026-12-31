@@ -7,6 +7,7 @@ members = [
     "amigo-sx126x",
     "amigo-mesh",
     "amigo-outbox",
+    "amigo-pages",
     "amigo-sim",
     "amigo-stock",
     "amigo-flash-mock",
@@ -27,6 +28,7 @@ publish = false
 [workspace.dependencies]
 amigo-core = { path = "amigo-core" }
 amigo-flash-mock = { path = "amigo-flash-mock" }
+amigo-pages = { path = "amigo-pages" }
 amigo-proto = { path = "amigo-proto" }
 amigo-radio = { path = "amigo-radio" }
 amigo-stock = { path = "amigo-stock" }

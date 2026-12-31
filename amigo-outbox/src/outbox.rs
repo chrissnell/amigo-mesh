@@ -3,20 +3,19 @@
 use core::fmt;
 use core::ops::Range;
 
+use amigo_pages::{Append, Step, WORD, in_turn, item_size, read, write};
 use embedded_storage_async::nor_flash::MultiwriteNorFlash;
 
 use crate::Seq;
 use crate::format::{
-    ABSENT, FIRST_GENERATION, HEAD_SIZE, HEADS, Head, Mark, NOTES, RECORD_HEADER, RESCUED,
-    RecordHeader, SLOTS, STATES, SlotState,
+    ABSENT, FIRST_GENERATION, HEAD_SIZE, Head, Mark, NOTES, Page, RECORD_HEADER, RESCUED,
+    RecordHeader, SLOTS, STATES, SlotState, VERSION,
 };
 use crate::numbers::{self, Numbers};
-use crate::page::{self, Append, Place, Step, item_size, page_room};
 use crate::policy::FullPolicy;
 
 /// Pages of records that are needed: one being filled, and one free to thin into.
 const MIN_PAGES: usize = 2;
-const WORD: usize = 4;
 /// Tries to write a record to one page, if the flash holds something else afterwards.
 const APPEND_TRIES: usize = 3;
 
@@ -66,6 +65,19 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
 }
 
 impl<E: fmt::Debug> core::error::Error for Error<E> {}
+
+impl<E> From<amigo_pages::Error<E>> for Error<E> {
+    fn from(error: amigo_pages::Error<E>) -> Self {
+        use amigo_pages::Error as Pages;
+        match error {
+            Pages::Flash(error) => Self::Flash(error),
+            Pages::NotWritten => Self::NotWritten,
+            Pages::BufferTooSmall { needed } => Self::BufferTooSmall { needed },
+            Pages::BadLayout => Self::BadLayout,
+            _ => Self::Library,
+        }
+    }
+}
 
 /// A record that is waiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,17 +200,9 @@ where
     /// Longest record that can be stored.
     pub const MAX_RECORD: usize = Self::LONGEST_ITEM.saturating_sub(RECORD_HEADER);
 
-    const LONGEST_ITEM: usize = {
-        let buffer = BUFFER / WORD * WORD;
-        let page = (page_room::<F>() - page::ITEM_OVERHEAD) / WORD * WORD;
-        if buffer < page { buffer } else { page }
-    };
+    const LONGEST_ITEM: usize = Page::longest_item::<F>(BUFFER);
 
-    const SUPPORTED: bool = F::ERASE_SIZE >= 1024
-        && F::ERASE_SIZE <= 32768
-        && WORD.is_multiple_of(F::WRITE_SIZE)
-        && WORD.is_multiple_of(F::READ_SIZE)
-        && BUFFER >= RECORD_HEADER + WORD;
+    const SUPPORTED: bool = Page::supports::<F>() && BUFFER >= RECORD_HEADER + WORD;
 
     /// Reads everything once, and completes what a power cut interrupted. It never erases.
     ///
@@ -435,19 +439,15 @@ where
         self.start + (index * F::ERASE_SIZE) as u32
     }
 
-    fn place(&self, index: usize) -> Place {
-        Place {
-            start: self.address(index),
-            tail: self.info(index).tail,
-            limit: Self::LONGEST_ITEM as u16,
-            oversized: None,
-        }
+    fn page(&self, index: usize) -> Page {
+        let tail = self.info(index).tail;
+        Page::restore(self.address(index), tail, Self::LONGEST_ITEM as u16)
     }
 
     async fn states(&mut self, index: usize) -> Result<[SlotState; SLOTS], Error<F::Error>> {
         let mut bytes = [0; SLOTS];
         let address = self.address(index) + STATES;
-        page::read(&mut self.flash, address, &mut bytes).await?;
+        read(&mut self.flash, address, &mut bytes).await?;
         Ok(bytes.map(SlotState))
     }
 
@@ -459,16 +459,19 @@ where
         mut see: impl FnMut(RecordHeader, &[u8]) -> Step,
     ) -> Result<Option<usize>, Error<F::Error>> {
         let states = self.states(index).await?;
-        let mut place = self.place(index);
-        let visited = page::visit(&mut self.flash, &mut place, &mut self.buffer, |item| {
-            match RecordHeader::split(item) {
-                Some((header, bytes)) if !state_of(&states, header.slot).is_gone() => {
-                    see(header, bytes)
-                }
-                _ => Step::Next,
-            }
-        })
-        .await?;
+        let mut page = self.page(index);
+        let visited = page
+            .visit(
+                &mut self.flash,
+                &mut self.buffer,
+                |item| match RecordHeader::split(item) {
+                    Some((header, bytes)) if !state_of(&states, header.slot).is_gone() => {
+                        see(header, bytes)
+                    }
+                    _ => Step::Next,
+                },
+            )
+            .await?;
         Ok(visited.stopped)
     }
 
@@ -503,7 +506,7 @@ where
             }
             let address = address + first as u32;
             let mut old = [0; WORD];
-            page::read(&mut self.flash, address, &mut old).await?;
+            read(&mut self.flash, address, &mut old).await?;
             let mut new = old;
             for (slot, state) in (first..).zip(&mut new) {
                 if slots & slot_bit(slot) != 0 {
@@ -511,9 +514,7 @@ where
                 }
             }
             if new != old {
-                page::write(&mut self.flash, address, &new)
-                    .await
-                    .map_err(Error::Flash)?;
+                write(&mut self.flash, address, &new).await?;
             }
         }
         Ok(())
@@ -541,20 +542,21 @@ where
             live: 0,
             ..PageInfo::EMPTY
         };
-        let mut place = self.place(index);
-        let visited = page::visit(&mut self.flash, &mut place, &mut self.buffer, |item| {
-            let Some((header, _)) = RecordHeader::split(item) else {
-                return Step::Next;
-            };
-            if slots & slot_bit(header.slot.into()) != 0 {
-                return Step::Clear;
-            }
-            if !state_of(&states, header.slot).is_gone() {
-                after.add(header.seq);
-            }
-            Step::Next
-        })
-        .await?;
+        let mut page = self.page(index);
+        let visited = page
+            .visit(&mut self.flash, &mut self.buffer, |item| {
+                let Some((header, _)) = RecordHeader::split(item) else {
+                    return Step::Next;
+                };
+                if slots & slot_bit(header.slot.into()) != 0 {
+                    return Step::Clear;
+                }
+                if !state_of(&states, header.slot).is_gone() {
+                    after.add(header.seq);
+                }
+                Step::Next
+            })
+            .await?;
 
         let expected = u32::from(before.live).saturating_sub(slots.count_ones());
         let lost = expected.saturating_sub(after.live.into());
@@ -562,12 +564,14 @@ where
         if let Some(info) = self.info_mut(index) {
             *info = PageInfo {
                 generation: before.generation,
-                tail: place.tail,
+                tail: page.tail(),
                 bad: before.bad,
                 ..after
             };
         }
-        visited.not_cleared.map_or(Ok(()), Err)
+        visited
+            .not_cleared
+            .map_or(Ok(()), |error| Err(error.into()))
     }
 
     /// Writes the record that is in the buffer to the current page, behind `header`. False if
@@ -584,7 +588,7 @@ where
         if let Some((target, _)) = self.buffer.split_first_chunk_mut::<RECORD_HEADER>() {
             *target = header.encode();
         }
-        let mut place = self.place(current.index);
+        let mut page = self.page(current.index);
         let Some(item) = self.buffer.get(..len) else {
             return Ok(false);
         };
@@ -595,15 +599,15 @@ where
             if room < item_size(len) {
                 break;
             }
-            stored = page::append(&mut self.flash, &mut place, item).await? == Append::Stored;
+            stored = matches!(page.append(&mut self.flash, item).await?, Append::Stored(_));
             if stored {
                 room -= item_size(len);
                 break;
             }
-            room = page::room_left(&mut self.flash, &mut place).await?;
+            room = page.room_left(&mut self.flash).await?;
         }
         if let Some(info) = self.info_mut(current.index) {
-            info.tail = place.tail;
+            info.tail = page.tail();
         }
         if !stored {
             self.current = Some(Current { room: 0, ..current });
@@ -707,7 +711,7 @@ where
         };
 
         let states = self.states(oldest).await?;
-        let mut place = self.place(oldest);
+        let mut page = self.page(oldest);
         let (mut all, mut keep, mut size): (Slots, Slots, usize) = (0, 0, 0);
         let Self {
             flash,
@@ -715,7 +719,7 @@ where
             buffer,
             ..
         } = self;
-        page::visit(flash, &mut place, buffer, |item| {
+        page.visit(flash, buffer, |item| {
             if let Some((header, bytes)) = RecordHeader::split(item)
                 && !state_of(&states, header.slot).is_gone()
             {
@@ -815,8 +819,7 @@ where
         if self.announced != Some(index) {
             return Ok(());
         }
-        if let Some(head) = self.read_head(index, HEADS).await?
-            && usize::from(head.page) == index
+        if let Some(head) = self.read_head(index).await?
             && head.generation < self.base.generation
         {
             let tally = Tally::of(&self.states(index).await?, 0);
@@ -832,10 +835,10 @@ where
 
     /// In turn, so that pages wear evenly.
     fn next_free_page(&self) -> Option<usize> {
-        let first = self.current.map_or(0, |current| current.index + 1);
+        let current = self.current.map(|current| current.index);
         self.announced
             .into_iter()
-            .chain((0..self.page_count).map(|offset| (first + offset) % self.page_count.max(1)))
+            .chain(in_turn(current, self.page_count))
             .find(|index| self.is_free(*index))
     }
 
@@ -869,16 +872,12 @@ where
         }
 
         let start = self.address(index);
-        let end = start + F::ERASE_SIZE as u32;
-        self.flash.erase(start, end).await.map_err(Error::Flash)?;
-        let head = self.base.encode();
-        for offset in HEADS {
-            if !page::write(&mut self.flash, start + offset, &head)
-                .await
-                .map_err(Error::Flash)?
-            {
-                return Ok(false);
-            }
+        let head = (&self.base).into();
+        if Page::create(&mut self.flash, start, VERSION, &head)
+            .await?
+            .is_none()
+        {
+            return Ok(false);
         }
         let generation = self.base.generation;
         if let Some(info) = self.info_mut(index) {
@@ -892,7 +891,7 @@ where
             index,
             used: 0,
             next_slot: 0,
-            room: page_room::<F>(),
+            room: Page::room::<F>(),
         });
         Ok(true)
     }
@@ -903,15 +902,11 @@ where
         for offset in NOTES {
             let address = self.address(index) + offset;
             let mut old = [0; HEAD_SIZE as usize];
-            page::read(&mut self.flash, address, &mut old).await?;
+            read(&mut self.flash, address, &mut old).await?;
             // Blank, or torn by a power cut while this same note was written.
             let bytes = next.encode();
             let fits = old.iter().zip(&bytes).all(|(old, new)| old & new == *new);
-            if fits
-                && page::write(&mut self.flash, address, &bytes)
-                    .await
-                    .map_err(Error::Flash)?
-            {
+            if fits && write(&mut self.flash, address, &bytes).await? {
                 break;
             }
         }
@@ -931,12 +926,9 @@ where
 
         let mut newest: Option<(usize, Head)> = None;
         for index in 0..self.page_count {
-            let Some(head) = self.read_head(index, HEADS).await? else {
+            let Some(head) = self.read_head(index).await? else {
                 continue;
             };
-            if usize::from(head.page) != index {
-                continue;
-            }
             if let Some(info) = self.info_mut(index) {
                 info.generation = head.generation;
             }
@@ -948,7 +940,10 @@ where
         let mut noted = None;
         if let Some((index, _)) = newest {
             for offset in NOTES {
-                let note = self.read_head(index, [offset; 2]).await?;
+                let mut bytes = [0; HEAD_SIZE as usize];
+                let address = self.address(index) + offset;
+                read(&mut self.flash, address, &mut bytes).await?;
+                let note = Head::decode(&bytes);
                 if note.map(|note| note.generation) > noted.map(|note: Head| note.generation) {
                     noted = note;
                 }
@@ -987,8 +982,8 @@ where
             }
         } else if let Some(current) = self.current {
             used = used.saturating_add(current.used);
-            let mut place = self.place(current.index);
-            let room = page::room_left(&mut self.flash, &mut place).await?;
+            let mut page = self.page(current.index);
+            let room = page.room_left(&mut self.flash).await?;
             self.current = Some(Current { room, ..current });
         }
         let missing = used
@@ -1011,21 +1006,10 @@ where
         Ok(())
     }
 
-    /// The first valid one of two.
-    async fn read_head(
-        &mut self,
-        index: usize,
-        offsets: [u32; 2],
-    ) -> Result<Option<Head>, Error<F::Error>> {
+    async fn read_head(&mut self, index: usize) -> Result<Option<Head>, Error<F::Error>> {
         let start = self.address(index);
-        for offset in offsets {
-            let mut bytes = [0; HEAD_SIZE as usize];
-            page::read(&mut self.flash, start + offset, &mut bytes).await?;
-            if let Some(head) = Head::decode(&bytes) {
-                return Ok(Some(head));
-            }
-        }
-        Ok(None)
+        let head = Page::read_head(&mut self.flash, start, index as u16, VERSION).await?;
+        Ok(head.map(Head::from))
     }
 
     /// Returns the counts, and the waiting record that was written last. `noted` means that the
@@ -1041,11 +1025,11 @@ where
             return Ok((Tally::default(), None));
         }
 
-        let mut place = self.place(index);
-        place.tail = page::find_tail(&mut self.flash, place.start).await?;
+        let (start, longest) = (self.address(index), Self::LONGEST_ITEM as u16);
+        let mut page = Page::load(&mut self.flash, start, longest).await?;
         let mut live: Slots = 0;
         let mut last = None;
-        page::visit(&mut self.flash, &mut place, &mut self.buffer, |item| {
+        page.visit(&mut self.flash, &mut self.buffer, |item| {
             let Some((header, _)) = RecordHeader::split(item) else {
                 return Step::Next;
             };
@@ -1058,16 +1042,10 @@ where
             Step::Next
         })
         .await?;
-        info.tail = place.tail;
-        // It is a record only if an outbox with a larger buffer filled this page.
-        if let Some(length) = place.oversized
-            && let Some(head) = self.read_head(index, HEADS).await?
-            && length <= head.longest
-        {
-            return Err(Error::BufferTooSmall {
-                needed: head.longest.into(),
-            });
-        }
+        info.tail = page.tail();
+        // Fails if an outbox with a larger buffer filled this page.
+        page.check_lengths(&mut self.flash, index as u16, VERSION)
+            .await?;
 
         if live == 0 && (noted || info.generation == ABSENT) {
             if let Some(info) = self.info_mut(index) {

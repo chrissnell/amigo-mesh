@@ -45,14 +45,13 @@
 mod format;
 mod numbers;
 mod outbox;
-mod page;
 mod policy;
 
 pub use outbox::{Error, Outbox, Record, Stats};
 pub use policy::{DropOldest, FullPolicy, RecordInfo, RefuseNew, ThinOlder};
 
 /// Bytes that one record takes in flash besides its own.
-pub const RECORD_OVERHEAD: usize = page::ITEM_OVERHEAD + format::RECORD_HEADER;
+pub const RECORD_OVERHEAD: usize = amigo_pages::ITEM_OVERHEAD + format::RECORD_HEADER;
 
 /// The number of a record. Later records have higher numbers, but not always the next one:
 /// some are skipped at each start.
