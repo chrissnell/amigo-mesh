@@ -8,6 +8,8 @@ compile_error!("choose the board: enable the feature `v4` or `v4-r8`");
 #[cfg(all(feature = "v4", feature = "v4-r8"))]
 compile_error!("the features `v4` and `v4-r8` cannot be used together: some pins differ");
 
+mod board;
+
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Ticker};
 use esp_backtrace as _;
