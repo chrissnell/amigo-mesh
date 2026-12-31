@@ -19,6 +19,7 @@ embedded-hal-async.workspace = true
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]
+amigo-stock.workspace = true
 proptest.workspace = true
 
 [lints]
