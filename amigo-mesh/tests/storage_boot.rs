@@ -563,6 +563,27 @@ fn a_lost_identity_is_replaced_and_old_secrets_are_dropped() {
     restart(&mut flash, |node| assert_eq!(node.state(), new));
 }
 
+/// The client is the only one that still knows the revision, which is the lowest there is.
+#[test]
+fn a_new_identity_avoids_the_revision_that_clients_name() {
+    let mut flash = blank_chip();
+    restart(&mut flash, |node| {
+        let mut one = client(0x41, 3);
+        one.secret = Some(SharedSecret([0x77; 32]));
+        node.put_client(0, Some(one));
+        node.save(RecordKey::Client(ClientRow(0))).unwrap();
+    });
+    for area in [CORE_A, CORE_B] {
+        write_raw(&mut flash, area, ENDPOINT, &[1]);
+    }
+    for _ in 0..2 {
+        restart(&mut flash, |node| {
+            assert!(node.boot.keys[0].is_some());
+            assert_eq!(node.state().clients[0].as_ref().unwrap().secret, None);
+        });
+    }
+}
+
 #[test]
 fn only_the_lost_identity_is_replaced() {
     let with = Start {

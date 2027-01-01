@@ -132,6 +132,33 @@ fn reused_row_never_shows_old_name() {
     });
 }
 
+/// The flash still has the older name of the same node, so that alone does not show the loss.
+#[test]
+fn a_newer_name_that_was_lost_is_saved_with_the_next_advert() {
+    let mut flash = lived_in();
+    let digest = MetaDigest([1, 2, 3]);
+    restart(&mut flash, |node| {
+        let mut known = contact(0x31, 300);
+        known.meta = digest;
+        node.put_contact(0, Some(known));
+        node.request_name(0, &meta(0x31, "Newer", None)).unwrap();
+        node.save(RecordKey::Contact(ContactRow(0))).unwrap();
+        // The power fails before the name is written.
+    });
+    restart(&mut flash, |node| {
+        let mut known = node.state().contacts[0].clone().unwrap();
+        assert_eq!(known.meta, MetaDigest::NONE);
+        node.request_name(0, &meta(0x31, "Newer", None)).unwrap();
+        node.flush();
+        known.meta = digest;
+        node.put_contact(0, Some(known));
+        node.save(RecordKey::Contact(ContactRow(0))).unwrap();
+    });
+    restart(&mut flash, |node| {
+        assert_eq!(node.state().contacts[0].as_ref().unwrap().meta, digest);
+    });
+}
+
 #[test]
 fn an_advert_without_a_position_keeps_the_old_one() {
     let mut flash = lived_in();
