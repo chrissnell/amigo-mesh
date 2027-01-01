@@ -5,7 +5,7 @@
 //! in them are made up.
 
 use amigo_core::config::{BoardLimits, EndpointKind, Profile};
-use amigo_core::event::{ContactMeta, RecordKey, StoredRegion};
+use amigo_core::event::{ContactMeta, IdentityRecord, RecordKey, StoredRegion};
 use amigo_core::settings::*;
 use amigo_core::*;
 use amigo_mesh::storage::decide::Read;
@@ -61,6 +61,8 @@ macro_rules! samples {
 }
 
 samples! {
+    identity_sample = "identity-v1",
+    identity_vacant_sample = "identity-vacant-v1",
     settings_sample = "settings-v1",
     access_sample = "access-v1",
     regions_sample = "regions-v1",
@@ -186,6 +188,24 @@ fn settings() -> Settings {
         access: Settings::new(RULES).access,
         rules: RULES,
     }
+}
+
+#[test]
+fn loads_stored_sample_v1_identity() {
+    let created = EpochSecs(1_800_000_010);
+    let private = std::array::from_fn(|i| if i < 32 { 0x50 } else { 0x61 });
+    let keys = IdentityKeys::from_private(&private).unwrap();
+    let record = IdentityRecord {
+        keys: &keys,
+        created,
+    };
+    assert_writes(&identity_sample(), |b| {
+        encode_identity(Some(record), REV, b)
+    });
+    let read = found(read_identity(&identity_sample()));
+    assert_eq!(read, Some(StoredIdentity { keys, created }));
+    assert_eq!(found(read_identity(&identity_vacant_sample())), None);
+    assert_writes(&identity_vacant_sample(), |b| encode_identity(None, REV, b));
 }
 
 #[test]
@@ -462,6 +482,7 @@ fn loads_stored_sample_v1_event() {
 fn read(name: &str, bytes: &[u8]) -> String {
     let name = name.trim_end_matches("-v1").trim_end_matches("-vacant");
     match name {
+        "identity" => format!("{:?}", read_identity(bytes)),
         "settings" => format!("{:?}", read_settings(bytes, RULES)),
         "access" => format!("{:?}", read_access(bytes, RULES)),
         "regions" => match read_regions(bytes) {

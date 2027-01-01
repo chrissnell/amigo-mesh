@@ -1,7 +1,7 @@
 //! Every record comes back as it was saved, and nothing wrong is taken for a good value.
 
 use amigo_core::config::{BoardLimits, EndpointKind, Profile};
-use amigo_core::event::{ContactMeta, RecordKey, StoredRegion};
+use amigo_core::event::{ContactMeta, IdentityRecord, RecordKey, StoredRegion};
 use amigo_core::settings::*;
 use amigo_core::*;
 use amigo_mesh::storage::decide::{Kind, Read};
@@ -523,6 +523,84 @@ fn rows_that_cannot_be_are_damage() {
     assert!(!regions(1, &long[..31]));
 }
 
+// ---- Identities ----
+
+/// Keys for any bytes. About 1 in 128 is reserved, and gives `None`.
+fn keys(mut raw: [u8; 64]) -> Option<IdentityKeys> {
+    raw[0] &= 0xF8;
+    raw[31] = raw[31] & 0x3F | 0x40;
+    IdentityKeys::from_private(&raw).ok()
+}
+
+/// The fields of an identity, written by hand.
+fn identity(private: &[u8], public: [u8; 32]) -> Vec<u8> {
+    by_hand(|e| {
+        e.put(2, private)?;
+        e.put(3, public)?;
+        e.put(4, 5_u32)
+    })
+}
+
+proptest! {
+    #[test]
+    fn roundtrip_identity(
+        raw in prop::array::uniform32(any::<[u8; 2]>()), created: u32, rev: u32,
+    ) {
+        let keys = keys(std::array::from_fn(|i| raw[i / 2][i % 2]));
+        prop_assume!(keys.is_some());
+        let keys = keys.unwrap();
+        let created = EpochSecs(created);
+        let record = IdentityRecord { keys: &keys, created };
+        let mut buffer = [0; 160];
+        let bytes = encode_identity(Some(record), rev, &mut buffer).unwrap();
+        let read = found(read_identity(bytes), rev);
+        prop_assert_eq!(read, Some(StoredIdentity { keys, created }));
+    }
+}
+
+#[test]
+fn keys_that_do_not_belong_together_are_damage() {
+    let good = keys([0x50; 64]).unwrap();
+    let public = good.public().0;
+    let private = *good.reveal_private();
+    let read = found(read_identity(&identity(&private, public)), 7).unwrap();
+    assert_eq!(read.keys, good);
+
+    // One damaged bit in the half that the public key follows from, or in the public key.
+    let mut other = private;
+    other[5] ^= 1;
+    assert_eq!(read_identity(&identity(&other, public)), Read::Corrupt);
+    let mut wrong = public;
+    wrong[31] ^= 1;
+    assert_eq!(read_identity(&identity(&private, wrong)), Read::Corrupt);
+    // Not a private key at all, and one that is too short.
+    let mut other = private;
+    other[0] |= 1;
+    assert_eq!(read_identity(&identity(&other, public)), Read::Corrupt);
+    assert_eq!(
+        read_identity(&identity(&private[..63], public)),
+        Read::Corrupt
+    );
+    assert_eq!(read_identity(&by_hand(|_| Ok(()))), Read::Corrupt);
+}
+
+/// Other nodes cannot use an address that starts like this.
+#[test]
+fn reserved_identity_is_damage() {
+    let raw = (0..=u16::MAX)
+        .map(|number| {
+            let mut raw = [0x50; 64];
+            raw[1..3].copy_from_slice(&number.to_le_bytes());
+            raw
+        })
+        .find(|raw| IdentityKeys::from_private(raw) == Err(crypto::KeyError::Reserved))
+        .unwrap();
+    for first in [0x00, 0xFF] {
+        let public = [first; 32];
+        assert_eq!(read_identity(&identity(&raw, public)), Read::Corrupt);
+    }
+}
+
 // ---- Signers, clients and contacts ----
 
 fn signer_row() -> impl Strategy<Value = SignerRow> {
@@ -687,6 +765,8 @@ fn vacant_rows_round_trip() {
     assert_eq!(found(read_client(bytes), 9), None);
     let bytes = encode_contact(None, 9, &mut buffer).unwrap();
     assert_eq!(found(read_contact(bytes), 9), None);
+    let bytes = encode_identity(None, 9, &mut buffer).unwrap();
+    assert_eq!(found(read_identity(bytes), 9), None);
     // A row without anything is damaged, not vacant.
     assert_eq!(read_client(&by_hand(|_| Ok(()))), Read::Corrupt);
     assert_eq!(read_contact(&by_hand(|_| Ok(()))), Read::Corrupt);
@@ -977,9 +1057,15 @@ fn nothing_secret_is_printed() {
     };
     let meta = encode_contact_meta(&meta, 1, &mut buffer).unwrap();
     texts.push(format!("{:?}", read_contact_meta(meta)));
+    let private: [u8; 64] = std::array::from_fn(|i| b"XXYZ"[i % 4]);
+    let public = keys(private).unwrap().public().0;
+    let identity = identity(&private, public);
+    assert!(matches!(read_identity(&identity), Read::Found { .. }));
+    texts.push(format!("{:?}", read_identity(&identity)).replace("XXYZ", "WXYZ"));
+    texts.push(format!("{:?}", Record::decode(&identity, 1)));
     for text in texts {
         // As text, and as the decimal and hex numbers of a list of bytes.
-        for part in ["WXYZ", "87, 88", "5758"] {
+        for part in ["WXYZ", "87, 88", "5758", "88, 88", "58585"] {
             assert!(!text.contains(part), "{text}");
         }
     }

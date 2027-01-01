@@ -52,10 +52,10 @@ fn key_start<const N: usize>(key: &PublicKey) -> [u8; N] {
 
 /// Marks a row that holds nobody. It is saved like any other value, so that the one before it
 /// cannot come back.
-const VACANT: u8 = 1;
+pub(super) const VACANT: u8 = 1;
 const VACANT_SIZE: usize = HEADER_SIZE + size(1);
 
-fn is_vacant(fields: &Fields<'_>) -> Result<bool, DecodeError> {
+pub(super) fn is_vacant(fields: &Fields<'_>) -> Result<bool, DecodeError> {
     Ok(fields.get(VACANT)?.unwrap_or(false))
 }
 

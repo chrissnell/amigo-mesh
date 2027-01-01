@@ -23,12 +23,14 @@
 //! - Keep the samples in `testdata/storage/`. What was saved once must load for ever.
 
 mod config;
+mod identity;
 mod key;
 mod network;
 mod node;
 mod peers;
 
 pub use config::{LoadedSettings, encode_access, encode_settings, read_access, read_settings};
+pub use identity::{StoredIdentity, encode_identity, read_identity};
 pub use key::{
     CORE_KEYS, DIAGNOSTIC_KEYS, DIAGNOSTIC_ROWS, Key, LAST_KNOWN_GOOD_KEYS, client_keys,
     contact_keys, contact_meta_keys,
@@ -733,6 +735,14 @@ mod tests {
         };
         let encoded = encode_signers(&signers, 1, b).unwrap().len();
         assert_eq!(encoded, peers::SIGNERS_SIZE);
+
+        let keys = IdentityKeys::from_private(&[0x50; 64]).unwrap();
+        let identity = event::IdentityRecord {
+            keys: &keys,
+            created: EpochSecs(1),
+        };
+        let encoded = encode_identity(Some(identity), 1, b).unwrap().len();
+        assert_eq!(encoded, super::identity::IDENTITY_SIZE);
 
         let path = PathBuf::from(PathRef::parse(0x60, &[1; 64]).unwrap());
         let client = ClientEntry {

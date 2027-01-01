@@ -6,7 +6,7 @@ use amigo_core::event::{PersistClass, RecordKey};
 use amigo_core::{ClientRow, ContactRow, IdentitySlot};
 
 use super::super::decide::Kind;
-use super::{config, network, node, peers};
+use super::{config, identity, network, node, peers};
 
 /// Names a record: one of the core's, or one of the runtime's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -117,7 +117,7 @@ impl Key {
     pub const fn limit(self) -> usize {
         match self {
             Self::Core(key) => match key {
-                RecordKey::Identity(_) => 160,
+                RecordKey::Identity(_) => identity::IDENTITY.limit,
                 RecordKey::Settings => config::SETTINGS.limit,
                 RecordKey::Access => config::ACCESS.limit,
                 RecordKey::Regions => network::REGIONS.limit,
