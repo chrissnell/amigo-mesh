@@ -737,9 +737,6 @@ fn without_a_clock_no_timestamp_is_used_before_the_mark_is_saved() {
     };
     let token = save(&node.handle(Event::Tick));
     assert_eq!(unique(&mut node), none);
-    let result = Err(PersistError::Flash);
-    node.handle(Event::Persisted { token, result });
-    assert_eq!(unique(&mut node), none);
 
     // A clock that is set does not help: the next start could still begin at the old mark.
     let time = EpochSecs(old_mark.0 + 5000);
@@ -747,12 +744,43 @@ fn without_a_clock_no_timestamp_is_used_before_the_mark_is_saved() {
     node.handle(Event::TimeSet { time, source });
     assert_eq!(unique(&mut node), none);
 
-    node.now += Duration::from_secs(600);
-    let token = save(&node.handle(Event::Tick));
     let result = Ok(());
     node.handle(Event::Persisted { token, result });
     let first = unique(&mut node).unwrap();
-    assert!(first > old_mark && first < node.core.time.mark().time);
+    assert!(first > old_mark);
+}
+
+/// Otherwise nobody could reach a node whose flash is broken.
+#[test]
+fn without_a_clock_a_failed_save_does_not_silence_the_node() {
+    for error in [
+        PersistError::Flash,
+        PersistError::Refused,
+        PersistError::Full,
+    ] {
+        let mut node = Node::just_started(without_clock());
+        let old_mark = node.core.time.mark().time;
+        let save = |node: &mut Node, result| {
+            let actions = node.handle(Event::Tick);
+            let token = actions.iter().find_map(|action| match *action {
+                Action::Persist { token, .. } => Some(token),
+                _ => None,
+            });
+            let token = token.unwrap();
+            node.handle(Event::Persisted { token, result })
+        };
+        let actions = save(&mut node, Err(error));
+        let failed = Note::SaveFailed(RecordKey::ClockMark);
+        assert!(actions.contains(&Action::Note(failed)));
+        let first = node.with(|ctx| ctx.time.unique(ctx.now)).0.unwrap();
+        assert!(first > old_mark);
+
+        // It is tried again, and then timestamps are safe.
+        node.now += Duration::from_secs(600);
+        save(&mut node, Ok(()));
+        let next = node.with(|ctx| ctx.time.unique(ctx.now)).0.unwrap();
+        assert!(next > first && next < node.core.time.mark().time);
+    }
 }
 
 #[test]

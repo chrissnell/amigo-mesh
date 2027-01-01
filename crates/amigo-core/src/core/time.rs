@@ -40,7 +40,7 @@ pub struct TimeState {
     mark: ClockMark,
     saving: Option<(PersistToken, ClockMark)>,
     retry: Option<Instant>,
-    /// No mark was saved yet since a start without a clock.
+    /// After a start without a clock, until the first save of a mark has ended.
     unsaved: bool,
     build: EpochSecs,
 }
@@ -90,8 +90,9 @@ impl TimeState {
     /// A new timestamp for a packet, higher than all before. To be taken only for a packet that
     /// is sent, because each one can be a second ahead of the time (`MeshCore.h:119`).
     ///
-    /// After a start without a clock, there is none until the first mark is saved. The time
-    /// began at the old mark, so a loss of power before that would make timestamps repeat.
+    /// After a start without a clock, there is none until the first save of a mark has ended. The
+    /// time began at the old mark, so a loss of power before that would make timestamps repeat.
+    /// If that save fails, there are timestamps all the same.
     pub fn unique(&mut self, now: Instant) -> Result<EpochSecs, FailReason> {
         if self.unsaved {
             return Err(FailReason::TimeUnknown);
@@ -185,8 +186,8 @@ pub(super) fn reserve(ctx: &mut Ctx<'_, '_>, for_time: Duration) {
     ctx.time.saving = Some((token, mark));
 }
 
-/// If a later save fails, sending goes on: a node that falls silent is worse than one whose
-/// timestamps repeat after a loss of power. But see [`TimeState::unique`] for the first save.
+/// If a save fails, also the first one, the node sends all the same: one that falls silent is
+/// worse than one whose timestamps repeat after a loss of power.
 /// One action at most.
 pub(super) fn on_persisted(
     ctx: &mut Ctx<'_, '_>,
@@ -197,10 +198,10 @@ pub(super) fn on_persisted(
         return;
     };
     ctx.time.saving = None;
+    ctx.time.unsaved = false;
     if result.is_ok() {
         ctx.time.mark = mark;
         ctx.time.retry = None;
-        ctx.time.unsaved = false;
     } else {
         ctx.time.retry = Some(ctx.now + RETRY);
         ctx.out
