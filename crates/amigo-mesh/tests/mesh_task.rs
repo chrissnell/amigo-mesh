@@ -1,0 +1,1071 @@
+//! The loop, with a stand-in for the core that does what a test says.
+
+mod node_common;
+mod storage_common;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use amigo_core::config::StartKind;
+use amigo_core::event::{
+    Area, BoardState, CommandReply, Delivery, Outcome, PersistClass, PersistError, Question,
+    RebootReason, RecordKey, RecordRef, SystemRequest,
+};
+use amigo_core::{
+    Action, Actions, ClockMark, CoreResources, EpochSecs, Event, Link, LocalOrigin, Origin,
+    PersistOwner, PersistToken, QuestionId, ReplySlot, RxSlot, SendToken, TxSlot, TxToken,
+};
+use amigo_flash_mock::Operation;
+use amigo_mesh::gate::RadioGate;
+use amigo_mesh::mesh_task::{Logic, MeshTask, Parts, RESTART_LIMIT};
+use amigo_mesh::radio_task::{RadioPort, RadioTask};
+use amigo_mesh::start::{
+    BoardCell, ConsoleCell, ConsolePort, Kept, LineTooLong, MAX_LINE, REPLY_QUEUE, Raw, ResetCause,
+};
+use amigo_mesh::storage::flash::FlashArbiter;
+use amigo_mesh::storage::record::BootRecord;
+use amigo_mesh::storage::saver::{ChaCha20Rng, Conditions, MAX_OPEN, Partitions, SeedableRng};
+use amigo_mesh::watchdog::{Beats, TIMEOUT};
+use amigo_radio::airtime::time_on_air;
+use amigo_radio::mock::{Arrival, CallKind, MockControl, MockRadio};
+use amigo_radio::{Access, Clock, Db, Dbm, Duration, Frame, Instant, RadioState};
+use embassy_futures::block_on;
+use embassy_futures::select::select;
+use node_common::*;
+use storage_common::node::{ALL, CONFIG, CONTACTS, blank_chip, fail};
+
+/// What the slots of an action name. It is there only until the next call, as in the core.
+struct Said {
+    frame: Vec<u8>,
+    text: String,
+    more: bool,
+    to: Origin,
+}
+
+type OnEvent = Box<dyn FnMut(&Event<'_>, &mut Actions, &mut Said)>;
+type OnWork = Box<dyn FnMut(&mut Actions) -> bool>;
+
+/// What the stand-in does, and what it was told.
+struct Script {
+    calls: Vec<(Instant, String)>,
+    saves: Vec<(PersistToken, Result<(), PersistError>)>,
+    on_event: OnEvent,
+    on_work: OnWork,
+    deadline: Option<Instant>,
+    /// The deadline is still there after a tick.
+    always_due: bool,
+}
+
+struct StandIn {
+    script: Rc<RefCell<Script>>,
+    calls: u8,
+    said: Said,
+}
+
+impl StandIn {
+    /// Everything that was said before is gone.
+    fn begin(&mut self, now: Instant, name: String) {
+        self.calls = self.calls.wrapping_add(1);
+        self.said = Said {
+            frame: vec![self.calls; 10],
+            text: format!("reply {}", self.calls),
+            more: false,
+            to: Origin::Usb,
+        };
+        self.script.borrow_mut().calls.push((now, name));
+    }
+}
+
+fn name(event: &Event<'_>) -> String {
+    match event {
+        Event::Command { line, .. } => format!("Command {line}"),
+        Event::RadioState(RadioState::Ready { .. }) => "Ready".into(),
+        Event::RadioState(state) => format!("{state:?}"),
+        event => {
+            let text = format!("{event:?}");
+            let end = text.find(|c: char| !c.is_alphanumeric());
+            text[..end.unwrap_or(text.len())].into()
+        }
+    }
+}
+
+impl Logic for StandIn {
+    fn handle(&mut self, now: Instant, event: Event<'_>, out: &mut Actions) {
+        assert_eq!(out.iter().count(), 0, "the last actions are still there");
+        self.begin(now, name(&event));
+        let mut script = self.script.borrow_mut();
+        if let Event::Persisted { token, result } = event {
+            script.saves.push((token, result));
+        }
+        if event == Event::Tick && !script.always_due {
+            script.deadline = None;
+        }
+        (script.on_event)(&event, out, &mut self.said);
+    }
+
+    fn work(&mut self, now: Instant, out: &mut Actions) -> bool {
+        assert_eq!(out.iter().count(), 0);
+        let worked = (self.script.borrow_mut().on_work)(out);
+        if worked {
+            self.begin(now, "work".into());
+        }
+        worked
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.script.borrow().deadline
+    }
+
+    fn frame(&self, _: TxSlot) -> &[u8] {
+        &self.said.frame
+    }
+
+    fn delivery(&self, _: RxSlot) -> Delivery<'_> {
+        Delivery::EMPTY
+    }
+
+    fn reply(&self, _: ReplySlot) -> CommandReply<'_> {
+        CommandReply {
+            to: self.said.to,
+            text: &self.said.text,
+            framed: true,
+            more: self.said.more,
+        }
+    }
+
+    fn record(&self, key: RecordKey) -> RecordRef<'_> {
+        assert_eq!(key, RecordKey::ClockMark);
+        RecordRef::ClockMark(ClockMark {
+            time: EpochSecs(1_900_000_000),
+            ..ClockMark::default()
+        })
+    }
+}
+
+/// The task of the radio, and the one of the loop.
+const RADIO_TASK: usize = 0;
+const MESH_TASK: usize = 1;
+
+struct Bench {
+    executor: Executor,
+    script: Rc<RefCell<Script>>,
+    console: Rc<RefCell<ConsolePort<'static>>>,
+    board: &'static BoardCell,
+    beats: &'static Beats,
+    radio: MockControl,
+    flash: FlashCell,
+    chip: TestChip,
+    apps: TestApps,
+}
+
+/// How a test differs from the ordinary.
+struct Like {
+    safe: bool,
+    radio_reboots: u8,
+    may_transmit: bool,
+    settings: bool,
+}
+
+const ORDINARY: Like = Like {
+    safe: false,
+    radio_reboots: 0,
+    may_transmit: true,
+    settings: true,
+};
+
+fn slot<T>() -> amigo_core::Slot<T> {
+    amigo_core::Slot::new(0, 0)
+}
+
+fn nothing() -> OnEvent {
+    Box::new(|_, _, _| {})
+}
+
+impl Bench {
+    /// The tasks have not run yet.
+    fn new(like: Like, on_event: OnEvent) -> Self {
+        let time = TestTime::new();
+        let (radio, control) = MockRadio::new(&time.clock);
+        let port: &'static mut RadioPort<Raw, TxToken> = Box::leak(Box::default());
+        let (mut link, runner, permission) = port.split();
+        if like.settings {
+            link.configure(RADIO);
+        }
+        let board: &'static BoardCell = Box::leak(Box::default());
+        let beats: &'static Beats = Box::leak(Box::default());
+        let (flash, driver) = share(blank_chip());
+        let gate = RadioGate::new(permission, board.supply());
+        let arbiter: &'static _ = Box::leak(Box::new(FlashArbiter::new(driver, gate)));
+        let part = |range| arbiter.partition(range).unwrap();
+        let ranges = stores();
+        let saver: &'static Saver = Box::leak(Box::new(Saver::new(Partitions {
+            core_a: part(ranges.core_a),
+            core_b: part(ranges.core_b),
+            last_known_good: part(ranges.last_known_good),
+            contacts: part(ranges.contacts),
+            diagnostics: part(ranges.diagnostics),
+            others: ranges.others.into_iter().map(part).collect(),
+        })));
+        let conditions = Conditions {
+            config: CONFIG,
+            image_confirmed: true,
+            time: None,
+            airtime: None,
+            radio: RadioState::Starting,
+            start: StartKind::PowerOn,
+            sleep: None,
+        };
+        let mut tables = Box::new(CoreResources::<CONTACTS, 6, 1, 1, 1, 1, 1, 8, 4, 1>::new());
+        block_on(saver.start(
+            conditions,
+            Some(&mut ChaCha20Rng::seed_from_u64(1)),
+            &mut |record| tables.restore(record),
+            time.now(),
+            async || {},
+        ));
+
+        let script = Rc::new(RefCell::new(Script {
+            calls: Vec::new(),
+            saves: Vec::new(),
+            on_event,
+            on_work: Box::new(|_| false),
+            deadline: None,
+            always_due: false,
+        }));
+        let logic = StandIn {
+            script: Rc::clone(&script),
+            calls: 0,
+            said: Said {
+                frame: Vec::new(),
+                text: String::new(),
+                more: false,
+                to: Origin::Usb,
+            },
+        };
+        let console: &'static mut ConsoleCell = Box::leak(Box::default());
+        let (console, console_port) = console.port();
+        let chip = TestChip::new(&time, ResetCause::PowerOn, [0; Kept::WORDS]);
+        let apps = TestApps::default();
+        let mut task = MeshTask::new(Parts {
+            logic,
+            apps: (!like.safe).then(|| apps.clone()),
+            radio: link,
+            saver,
+            console,
+            board,
+            beats,
+            time: time.clone(),
+            platform: chip.clone(),
+            radio_reboots: like.radio_reboots,
+            may_transmit: like.may_transmit,
+            starts: BootRecord::default(),
+        });
+        let mut executor = Executor::new(&time);
+        let radio_time = time.clone();
+        executor.spawn(async move {
+            match RadioTask::new(radio, radio_time, runner, false).run().await {}
+        });
+        executor.spawn(async move {
+            select(task.run(), saver.run(&time)).await;
+        });
+        Self {
+            executor,
+            script,
+            console: Rc::new(RefCell::new(console_port)),
+            board,
+            beats,
+            radio: control,
+            flash,
+            chip,
+            apps,
+        }
+    }
+
+    /// With a working radio, and nothing left to do.
+    fn ready(like: Like, on_event: OnEvent) -> Self {
+        let mut bench = Self::new(like, nothing());
+        bench.executor.advance(ms(1100));
+        bench.script.borrow_mut().on_event = on_event;
+        bench.take_calls();
+        let _ = bench.radio.take_calls();
+        bench
+    }
+
+    fn take_calls(&self) -> Vec<String> {
+        let calls = std::mem::take(&mut self.script.borrow_mut().calls);
+        calls.into_iter().map(|(_, name)| name).collect()
+    }
+
+    fn command(&self, line: &str) {
+        let mut console = self.console.borrow_mut();
+        let taken = now_or_never(console.command(line)).expect("the loop takes each line");
+        taken.unwrap();
+    }
+
+    fn reply(&self) -> Option<(String, bool)> {
+        let reply = now_or_never(self.console.borrow_mut().next_reply())?;
+        assert!(reply.is_framed());
+        Some((reply.text().into(), reply.has_more()))
+    }
+
+    fn sent(&self) -> Vec<Vec<u8>> {
+        let calls = self.radio.calls();
+        let frames = calls.into_iter().filter_map(|(_, call)| match call {
+            amigo_radio::mock::Call::Transmit { frame, .. } => Some(frame),
+            _ => None,
+        });
+        frames.collect()
+    }
+}
+
+fn save_token(number: u32) -> PersistToken {
+    PersistToken {
+        owner: PersistOwner::Core,
+        number,
+    }
+}
+
+fn persist(number: u32, class: PersistClass) -> Action {
+    Action::Persist {
+        token: save_token(number),
+        key: RecordKey::ClockMark,
+        class,
+    }
+}
+
+fn transmit(number: u32) -> Action {
+    Action::Transmit {
+        link: Link::LORA,
+        token: token(number),
+        slot: slot(),
+        access: Access::IfClear,
+    }
+}
+
+fn reboot(reason: RebootReason, after: Duration) -> Action {
+    Action::System(SystemRequest::Reboot { reason, after })
+}
+
+fn frame(byte: u8) -> Arrival {
+    Arrival::Frame(Frame::from_bytes(&[byte; 10], Db(20), Dbm(-400)).unwrap())
+}
+
+// ---- Order ----
+
+#[test]
+fn work_only_when_idle() {
+    let mut bench = Bench::ready(ORDINARY, nothing());
+    for byte in 0..3 {
+        bench.radio.play(frame(byte));
+        bench.executor.settle_one(RADIO_TASK);
+    }
+    bench.command("one");
+    bench.apps.request(Event::TextListeners(true));
+    bench.script.borrow_mut().deadline = Some(bench.executor.time.now());
+    let mut left = 3;
+    bench.script.borrow_mut().on_work = Box::new(move |_| {
+        left -= 1;
+        left >= 0
+    });
+    bench.executor.settle_one(MESH_TASK);
+    assert_eq!(
+        bench.take_calls(),
+        [
+            "Received",
+            "Received",
+            "Received",
+            "Command one",
+            "TextListeners",
+            "Tick",
+            "work",
+            "work",
+            "work"
+        ]
+    );
+}
+
+#[test]
+fn input_waits_at_most_one_work() {
+    let mut bench = Bench::ready(ORDINARY, nothing());
+    let console = Rc::clone(&bench.console);
+    let mut done = 0;
+    // Each piece of work takes long, and meanwhile a line is typed.
+    let clock = bench.executor.time.clock.clone();
+    bench.script.borrow_mut().on_work = Box::new(move |_| {
+        done += 1;
+        if done > 3 {
+            return false;
+        }
+        clock.advance(ms(66));
+        let line = format!("{done}");
+        now_or_never(console.borrow_mut().command(&line))
+            .unwrap()
+            .unwrap();
+        true
+    });
+    bench.command("0");
+    bench.executor.settle();
+    assert_eq!(
+        bench.take_calls(),
+        [
+            "Command 0",
+            "work",
+            "Command 1",
+            "work",
+            "Command 2",
+            "work",
+            "Command 3"
+        ]
+    );
+}
+
+#[test]
+fn inputs_go_by_urgency() {
+    let mut bench = Bench::ready(
+        ORDINARY,
+        Box::new(|event, out, _| {
+            if matches!(event, Event::Command { line: "begin", .. }) {
+                out.push(transmit(1));
+            }
+        }),
+    );
+    bench.command("begin");
+    bench.executor.settle_one(MESH_TASK);
+    // Everything else happens while the loop does not run. The transmission ends, and a
+    // frame and a damaged one arrive.
+    bench.executor.settle_one(RADIO_TASK);
+    bench
+        .executor
+        .time
+        .clock
+        .advance(time_on_air(&LORA, 10) + ms(1));
+    bench.executor.settle_one(RADIO_TASK);
+    bench.radio.play(frame(1));
+    bench.executor.settle_one(RADIO_TASK);
+    bench.radio.play(Arrival::Damaged { len: 9 });
+    bench.executor.settle_one(RADIO_TASK);
+    bench.apps.request(Event::TextListeners(true));
+    bench.command("last");
+    bench.script.borrow_mut().deadline = Some(bench.executor.time.now());
+    bench.take_calls();
+    bench.executor.settle_one(MESH_TASK);
+    let calls = bench.take_calls();
+    assert_eq!(
+        calls[..6],
+        [
+            "TxDone",
+            "Received",
+            "Damaged",
+            "Command last",
+            "TextListeners",
+            "Tick"
+        ]
+    );
+}
+
+/// A core that always has more to do than fits in one call. Nothing else may starve.
+#[test]
+fn a_deadline_in_the_past_lets_others_in() {
+    let mut bench = Bench::ready(ORDINARY, nothing());
+    bench.script.borrow_mut().deadline = Some(bench.executor.time.now());
+    bench.script.borrow_mut().always_due = true;
+    bench.command("poke");
+    let mut ticks = 0;
+    let console = Rc::clone(&bench.console);
+    let clock = bench.executor.time.clock.clone();
+    let works = Rc::new(RefCell::new(0));
+    let counted = Rc::clone(&works);
+    bench.script.borrow_mut().on_work = Box::new(move |_| {
+        *counted.borrow_mut() += 1;
+        false
+    });
+    bench.script.borrow_mut().on_event = Box::new(move |event, out, _| {
+        if *event == Event::Tick {
+            ticks += 1;
+            clock.advance(Duration::from_micros(10));
+            if ticks == 5 {
+                out.push(persist(1, PersistClass::Critical));
+                let _ = now_or_never(console.borrow_mut().command("in"));
+            }
+        }
+    });
+    // It never comes to rest, so it is polled by hand.
+    bench.radio.allow_cancelled_calls();
+    for _ in 0..300 {
+        if !bench.script.borrow().saves.is_empty() {
+            break;
+        }
+        bench.executor.poll_all_once();
+    }
+    let calls = bench.take_calls();
+    let at = |name: &str| calls.iter().position(|call| call == name);
+    assert_eq!(at("Command in"), Some(6), "right after the fifth tick");
+    assert_eq!(bench.script.borrow().saves, [(save_token(1), Ok(()))]);
+    assert!(*works.borrow() > 0);
+}
+
+#[test]
+fn actions_done_before_next_call() {
+    let mut bench = Bench::ready(
+        ORDINARY,
+        Box::new(|event, out, _| {
+            if matches!(event, Event::Command { .. }) {
+                out.push(Action::CommandReply(slot()));
+                out.push(transmit(1));
+                out.push(Action::Deliver(slot()));
+                out.push(Action::Outcome {
+                    token: SendToken(7),
+                    outcome: Outcome::Replied(slot()),
+                });
+                out.push(Action::Changed(Area::Messages));
+            }
+        }),
+    );
+    // Both lines are there at once, so nothing else runs between the two calls.
+    bench.command("one");
+    bench.radio.play(frame(1));
+    bench.executor.settle_one(RADIO_TASK);
+    bench.executor.settle();
+    let calls = bench.take_calls();
+    assert_eq!(calls[..2], ["Received", "Command one"]);
+    // What was said in the call of the command, which is the same number in all.
+    let (text, _) = bench.reply().unwrap();
+    let number: u8 = text.strip_prefix("reply ").unwrap().parse().unwrap();
+    assert_eq!(bench.sent(), [vec![number; 10]]);
+    assert_eq!(
+        bench.apps.take_seen(),
+        [
+            "deliver Endpoint",
+            "outcome 7 Replied(Slot(0, generation 0)) with reply",
+            "changed Messages"
+        ]
+    );
+}
+
+#[test]
+fn ticks_at_the_deadline() {
+    let mut bench = Bench::ready(ORDINARY, nothing());
+    let due = bench.executor.time.now() + ms(333);
+    bench.script.borrow_mut().deadline = Some(due);
+    // The loop asks for the deadline after each call.
+    bench.command("poke");
+    bench.executor.settle();
+    bench.take_calls();
+    bench.executor.advance(secs(1));
+    let calls = bench.script.borrow().calls.clone();
+    assert_eq!(calls, [(due, "Tick".to_string())]);
+}
+
+// ---- Saving ----
+
+#[test]
+fn persist_queue_full_reports_error() {
+    let mut next = 0;
+    let mut bench = Bench::ready(
+        ORDINARY,
+        Box::new(move |event, out, _| {
+            if matches!(event, Event::Command { .. }) {
+                while out.room() > 0 {
+                    next += 1;
+                    out.push(persist(next, PersistClass::Lazy));
+                }
+            }
+        }),
+    );
+    bench.command("one");
+    bench.executor.settle_one(MESH_TASK);
+    assert!(bench.script.borrow().saves.is_empty());
+    bench.command("two");
+    bench.executor.settle_one(MESH_TASK);
+    let full = bench.script.borrow().saves.clone();
+    assert!(
+        full.iter()
+            .all(|(_, result)| *result == Err(PersistError::Full))
+    );
+    assert_eq!(full.len(), 32 - MAX_OPEN);
+
+    // Each request gets one answer.
+    bench.executor.advance(secs(400));
+    let mut answers = BTreeMap::new();
+    for (token, result) in &bench.script.borrow().saves {
+        assert!(answers.insert(token.number, *result).is_none());
+    }
+    assert_eq!(answers.len(), 32);
+    assert_eq!(
+        answers.values().filter(|result| result.is_ok()).count(),
+        MAX_OPEN
+    );
+}
+
+#[test]
+fn a_failed_save_is_told_and_logged() {
+    let mut bench = Bench::ready(
+        ORDINARY,
+        Box::new(|event, out, _| {
+            if matches!(event, Event::Command { .. }) {
+                out.push(persist(1, PersistClass::Critical));
+            }
+        }),
+    );
+    fail(&mut bench.flash.borrow_mut(), Operation::Write, ALL);
+    bench.command("save");
+    bench.executor.advance(secs(5));
+    let saves = bench.script.borrow().saves.clone();
+    assert!(
+        matches!(saves[..], [(_, Err(PersistError::Flash))]),
+        "{saves:?}"
+    );
+    assert!(bench.chip.has_logged("StorageFault(Some("));
+    assert!(bench.take_calls().contains(&"BoardState".into()));
+    assert!(bench.apps.0.borrow().facts.storage_fault.is_some());
+}
+
+/// The core refuses to send until the clock mark is saved, so nothing is asked of it before.
+#[test]
+fn apps_wait_for_the_first_clock_mark() {
+    let mut first = true;
+    let on_event: OnEvent = Box::new(move |event, out, _| {
+        if *event == Event::Tick && std::mem::take(&mut first) {
+            out.push(persist(9, PersistClass::Critical));
+        }
+    });
+    let mut bench = Bench::new(ORDINARY, on_event);
+    bench.apps.request(Event::TextListeners(true));
+    bench.command("meanwhile");
+    bench.executor.advance(secs(3));
+    let calls = bench.take_calls();
+    let at = |name: &str| calls.iter().position(|call| call == name).unwrap();
+    assert!(at("Command meanwhile") < at("Persisted"));
+    assert!(at("Persisted") < at("TextListeners"));
+    assert_eq!(bench.script.borrow().saves, [(save_token(9), Ok(()))]);
+}
+
+// ---- Radio ----
+
+#[test]
+fn frames_that_were_missed_are_counted_with_their_time() {
+    let mut bench = Bench::ready(ORDINARY, nothing());
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let times = Rc::clone(&seen);
+    bench.script.borrow_mut().on_event = Box::new(move |event, _, _| {
+        if let Event::Damaged { airtime, .. } = event {
+            times.borrow_mut().push(*airtime);
+        }
+    });
+    for byte in 0..6 {
+        bench.radio.play(frame(byte));
+        bench.executor.settle_one(RADIO_TASK);
+    }
+    bench.radio.play(Arrival::Damaged { len: 50 });
+    bench.executor.settle_one(RADIO_TASK);
+    bench.executor.settle();
+    let calls = bench.take_calls();
+    assert_eq!(calls.iter().filter(|call| *call == "Received").count(), 4);
+    let all = time_on_air(&LORA, 10) + time_on_air(&LORA, 10) + time_on_air(&LORA, 50);
+    assert_eq!(*seen.borrow(), [all, Duration::ZERO, Duration::ZERO]);
+}
+
+#[test]
+fn each_transmission_has_one_result() {
+    // Two at once: the radio takes one.
+    let mut bench = Bench::ready(
+        ORDINARY,
+        Box::new(|event, out, _| {
+            if matches!(event, Event::Command { .. }) {
+                out.push(transmit(1));
+                out.push(transmit(2));
+            }
+        }),
+    );
+    bench.command("send");
+    bench.executor.advance(secs(2));
+    assert_eq!(
+        bench.take_calls()[..3],
+        ["Command send", "TxFailed", "TxDone"]
+    );
+    assert_eq!(bench.sent().len(), 1);
+}
+
+#[test]
+fn nothing_is_sent_without_keys() {
+    let like = Like {
+        may_transmit: false,
+        ..ORDINARY
+    };
+    let mut bench = Bench::ready(
+        like,
+        Box::new(|event, out, _| {
+            if matches!(event, Event::Command { .. }) {
+                out.push(transmit(1));
+            }
+        }),
+    );
+    bench.command("send");
+    bench.executor.advance(secs(2));
+    assert_eq!(bench.take_calls()[..2], ["Command send", "TxFailed"]);
+    assert!(bench.sent().is_empty());
+}
+
+/// The loop's part: the core is told of the failed radio, and each frame fails at once.
+#[test]
+fn sends_fail_with_radio_failed() {
+    let like = Like {
+        radio_reboots: 3,
+        ..ORDINARY
+    };
+    let mut bench = Bench::ready(
+        like,
+        Box::new(|event, out, _| {
+            if matches!(event, Event::Command { .. }) {
+                out.push(transmit(1));
+            }
+        }),
+    );
+    bench.radio.dead_until_reset(u32::MAX);
+    bench.executor.advance(secs(70));
+    assert!(bench.take_calls().contains(&"Failed".into()));
+    assert!(bench.chip.restarted().is_none());
+    for _ in 0..3 {
+        bench.command("send");
+        bench.executor.settle();
+        assert_eq!(bench.take_calls(), ["Command send", "TxFailed"]);
+    }
+    assert!(bench.sent().is_empty());
+}
+
+#[test]
+fn board_state_reaches_the_core() {
+    let mut bench = Bench::ready(ORDINARY, nothing());
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let states = Rc::clone(&seen);
+    bench.script.borrow_mut().on_event = Box::new(move |event, _, _| {
+        if let Event::Board(state) = event {
+            states.borrow_mut().push(*state);
+        }
+    });
+    let state = BoardState {
+        battery_millivolts: Some(3900),
+        ..BoardState::default()
+    };
+    bench.board.set_state(state);
+    bench.executor.advance(secs(3));
+    assert_eq!(*seen.borrow(), [state]);
+    bench.radio.deaf();
+    bench.executor.advance(secs(60));
+    let last = *seen.borrow().last().unwrap();
+    assert_eq!(last.battery_millivolts, Some(3900));
+    assert!(last.radio_faults > 0);
+}
+
+// ---- Console ----
+
+/// Answers each command with as many replies as its line says.
+fn in_parts() -> OnEvent {
+    let mut left = 0;
+    Box::new(move |event, out, said| {
+        match event {
+            Event::Command { line, .. } => left = line.parse().unwrap(),
+            Event::CommandMore(LocalOrigin::Usb) => {}
+            _ => return,
+        }
+        if left > 0 {
+            left -= 1;
+            said.more = left > 0;
+            said.text = format!("{left} more");
+            out.push(Action::CommandReply(slot()));
+        }
+    })
+}
+
+#[test]
+fn safe_console_answers() {
+    let like = Like {
+        safe: true,
+        ..ORDINARY
+    };
+    let mut bench = Bench::ready(like, in_parts());
+    bench.command("1");
+    bench.executor.settle();
+    assert_eq!(bench.reply(), Some(("0 more".into(), false)));
+    assert_eq!(bench.reply(), None);
+}
+
+#[test]
+fn console_answers_with_radio_failed() {
+    let like = Like {
+        radio_reboots: 3,
+        ..ORDINARY
+    };
+    let mut bench = Bench::ready(like, in_parts());
+    bench.radio.dead_until_reset(u32::MAX);
+    bench.executor.advance(secs(70));
+    assert!(bench.take_calls().contains(&"Failed".into()));
+    bench.command("1");
+    bench.executor.settle();
+    assert_eq!(bench.reply(), Some(("0 more".into(), false)));
+}
+
+#[test]
+fn console_long_reply_in_parts() {
+    let mut bench = Bench::ready(ORDINARY, in_parts());
+    bench.command("3");
+    for left in (0..3).rev() {
+        bench.executor.advance(secs(1));
+        // The next part is asked for only when this one is taken.
+        assert_eq!(bench.reply(), Some((format!("{left} more"), left > 0)));
+        assert_eq!(bench.reply(), None);
+        bench.executor.settle();
+    }
+    bench.executor.advance(secs(1));
+    assert_eq!(bench.reply(), None);
+    let more = bench.take_calls();
+    assert_eq!(more.iter().filter(|call| *call == "CommandMore").count(), 2);
+}
+
+/// A computer that stops reading must not stop the node, and gets the newest afterwards.
+#[test]
+fn console_that_reads_nothing_holds_up_nobody() {
+    let mut bench = Bench::ready(ORDINARY, in_parts());
+    for _ in 0..20 {
+        bench.command("3");
+        bench.executor.settle();
+    }
+    let mut replies = 0;
+    while bench.reply().is_some() {
+        replies += 1;
+        assert!(replies < 100);
+    }
+    assert!(replies >= REPLY_QUEUE);
+    bench.executor.settle();
+    while bench.reply().is_some() {}
+    bench.command("1");
+    bench.executor.settle();
+    assert_eq!(bench.reply(), Some(("0 more".into(), false)));
+}
+
+#[test]
+fn console_refuses_a_long_line() {
+    let bench = Bench::ready(ORDINARY, nothing());
+    bench.command(&"x".repeat(MAX_LINE));
+    let mut console = bench.console.borrow_mut();
+    let line = "x".repeat(MAX_LINE + 1);
+    assert_eq!(now_or_never(console.command(&line)), Some(Err(LineTooLong)));
+}
+
+#[test]
+fn replies_go_to_whoever_asked() {
+    let mut bench = Bench::ready(
+        ORDINARY,
+        Box::new(|event, out, said| {
+            if matches!(event, Event::Command { .. }) {
+                said.to = Origin::Application;
+                said.text = "for you".into();
+                out.push(Action::CommandReply(slot()));
+            }
+        }),
+    );
+    bench.apps.request(Event::Command {
+        from: LocalOrigin::Application,
+        line: "ver",
+    });
+    bench.executor.settle();
+    assert_eq!(bench.apps.take_seen(), ["reply for you"]);
+    assert_eq!(bench.reply(), None);
+}
+
+// ---- Questions ----
+
+fn ask(question: u32, about: Question) -> Action {
+    Action::Ask {
+        question: QuestionId(question),
+        about,
+    }
+}
+
+type Answers = Rc<RefCell<Vec<(u32, Option<String>)>>>;
+
+fn asks(about: Question) -> (OnEvent, Answers) {
+    let answers = Answers::default();
+    let seen = Rc::clone(&answers);
+    let on_event: OnEvent = Box::new(move |event, out, said| match event {
+        Event::Command { .. } => {
+            said.text = "gain 5".into();
+            out.push(ask(4, about));
+        }
+        Event::Answer { question, text } => {
+            let text = text.ok().map(Into::into);
+            seen.borrow_mut().push((question.0, text));
+        }
+        _ => {}
+    });
+    (on_event, answers)
+}
+
+#[test]
+fn questions_without_an_answer_say_so_at_once() {
+    for about in [Question::Crash, Question::ClearCrash, Question::Events] {
+        let (on_event, answers) = asks(about);
+        let mut bench = Bench::ready(ORDINARY, on_event);
+        bench.command("ask");
+        bench.executor.settle();
+        assert_eq!(*answers.borrow(), [(4, None)]);
+    }
+}
+
+#[test]
+fn a_sensor_setting_goes_to_the_application() {
+    let (on_event, answers) = asks(Question::SetSensor(slot()));
+    let mut bench = Bench::ready(ORDINARY, on_event);
+    bench.command("ask");
+    bench.executor.settle();
+    assert_eq!(bench.apps.take_seen(), ["sensor gain 5"]);
+    assert!(answers.borrow().is_empty());
+
+    // In safe mode nobody takes it.
+    let (on_event, answers) = asks(Question::SetSensor(slot()));
+    let like = Like {
+        safe: true,
+        ..ORDINARY
+    };
+    let mut bench = Bench::ready(like, on_event);
+    bench.command("ask");
+    bench.executor.settle();
+    assert_eq!(*answers.borrow(), [(4, None)]);
+}
+
+#[test]
+fn factory_reset_erases_answers_and_restarts() {
+    let (on_event, answers) = asks(Question::FactoryReset);
+    let mut bench = Bench::ready(ORDINARY, on_event);
+    bench.command("erase");
+    bench.executor.advance(ms(900));
+    assert_eq!(
+        *answers.borrow(),
+        [(4, Some("File system erase: OK".into()))]
+    );
+    assert!(bench.chip.restarted().is_none(), "the reply comes first");
+    bench.executor.advance(secs(7));
+    assert!(bench.chip.restarted().is_some());
+    assert_eq!(bench.chip.kept_now().planned, Some(RebootReason::Command));
+    let flash = bench.flash.borrow().clone();
+    let started = Begin::on(flash).start();
+    let amigo_mesh::start::Boot::Normal(node) = &started.boot else {
+        panic!("a reset node starts normally");
+    };
+    assert!(node.report().storage.first_start || node.report().storage.reset.is_some());
+}
+
+// ---- Restarting ----
+
+#[test]
+fn restart_waits_for_the_frame_and_the_saves() {
+    let mut bench = Bench::ready(
+        ORDINARY,
+        Box::new(|event, out, _| {
+            if matches!(event, Event::Command { .. }) {
+                out.push(transmit(1));
+                out.push(persist(1, PersistClass::Lazy));
+                out.push(reboot(RebootReason::Settings, Duration::ZERO));
+            }
+        }),
+    );
+    let from = bench.executor.time.now();
+    bench.command("reboot");
+    bench.executor.advance(secs(6));
+    let at = bench.chip.restarted().expect("it restarts");
+    assert!(at >= from + time_on_air(&LORA, 10));
+    assert!(at < from + RESTART_LIMIT);
+    assert_eq!(bench.radio.tx_cut_off(), 0);
+    assert_eq!(bench.script.borrow().saves, [(save_token(1), Ok(()))]);
+    assert_eq!(bench.apps.take_seen(), ["closing"]);
+    assert_eq!(bench.chip.kept_now().planned, Some(RebootReason::Settings));
+}
+
+#[test]
+fn restart_does_not_wait_for_ever() {
+    let mut bench = Bench::ready(
+        ORDINARY,
+        Box::new(|event, out, _| {
+            if matches!(event, Event::Command { .. }) {
+                out.push(transmit(1));
+                out.push(reboot(RebootReason::Command, secs(2)));
+            }
+        }),
+    );
+    bench.radio.allow_cancelled_calls();
+    // Without this the radio task would end the transmission itself.
+    bench.radio.slow_next(CallKind::Transmit, secs(60));
+    let from = bench.executor.time.now();
+    bench.command("reboot");
+    bench.executor.advance(secs(10));
+    let at = bench.chip.restarted().expect("it restarts");
+    assert!(at >= from + secs(2) + RESTART_LIMIT);
+    assert!(at < from + secs(2) + RESTART_LIMIT + ms(50));
+}
+
+#[test]
+fn no_new_frame_once_the_restart_has_begun() {
+    let mut bench = Bench::ready(
+        ORDINARY,
+        Box::new(|event, out, _| match event {
+            Event::Command { line: "reboot", .. } => {
+                out.push(transmit(1));
+                out.push(reboot(RebootReason::Command, Duration::ZERO));
+            }
+            Event::Command { .. } => out.push(transmit(2)),
+            _ => {}
+        }),
+    );
+    bench.command("reboot");
+    bench.executor.advance(ms(20));
+    bench.command("send");
+    bench.executor.advance(secs(1));
+    assert_eq!(bench.sent().len(), 1);
+    assert!(bench.take_calls().contains(&"ChannelBusy".into()));
+}
+
+#[test]
+fn power_off_saves_first() {
+    let mut bench = Bench::ready(
+        ORDINARY,
+        Box::new(|event, out, _| {
+            if matches!(event, Event::Command { .. }) {
+                out.push(persist(1, PersistClass::Lazy));
+                out.push(Action::System(SystemRequest::PowerOff));
+            }
+        }),
+    );
+    bench.command("poweroff");
+    bench.executor.advance(secs(2));
+    assert!(bench.chip.state.borrow().off);
+    assert_eq!(bench.script.borrow().saves, [(save_token(1), Ok(()))]);
+}
+
+// ---- Watchdog ----
+
+#[test]
+fn watchdog_is_fed_while_all_run() {
+    let mut bench = Bench::ready(ORDINARY, nothing());
+    bench.executor.advance(secs(100));
+    assert!(!bench.chip.watchdog_bites());
+
+    // A part of the application that has promised to report, and stops.
+    let beat = bench.beats.add().unwrap();
+    for _ in 0..10 {
+        bench.executor.advance(secs(10));
+        beat.beat();
+    }
+    assert!(!bench.chip.watchdog_bites());
+    bench.executor.advance(TIMEOUT + secs(3));
+    assert!(bench.chip.watchdog_bites());
+}
+
+#[test]
+fn watchdog_bites_if_the_radio_task_hangs() {
+    let mut bench = Bench::ready(ORDINARY, nothing());
+    bench.radio.allow_cancelled_calls();
+    bench.radio.slow_next(CallKind::Check, secs(3600));
+    bench.executor.advance(secs(61) + TIMEOUT + secs(3));
+    assert!(bench.chip.watchdog_bites());
+}
