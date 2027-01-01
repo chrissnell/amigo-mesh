@@ -27,4 +27,16 @@ check amigo-sx126x 'amigo-radio' "$platform"
 check amigo-pages '' "$platform"
 check amigo-outbox 'amigo-pages' '^esp-'
 
+# An application without a board uses the mesh, the outbox and the traits for hardware, and nothing
+# that knows the chip, the executor or the protocol.
+for manifest in examples/*/Cargo.toml; do
+    [[ ! -d ${manifest%/*}/.cargo ]] || continue
+    found=$(cargo tree --locked --manifest-path "$manifest" -e normal,build --target all --all-features --depth 1 --prefix none --format '{p}' |
+        awk 'NR > 1 { print $1 }' | grep -vxE 'amigo-mesh|amigo-outbox|embedded-(hal|hal-async|storage|storage-async|io|io-async)' || true)
+    if [[ -n $found ]]; then
+        echo "error: ${manifest%/*} must not depend on: ${found//$'\n'/ }" >&2
+        failed=1
+    fi
+done
+
 [[ $failed -eq 0 ]] && echo "dependency directions: ok"

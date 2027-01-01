@@ -52,11 +52,13 @@ PANIC_LINTS := -D warnings -F unsafe_code \
 	-D clippy::indexing_slicing -D clippy::string_slice
 CAST_LINTS := -D clippy::cast_possible_truncation -D clippy::cast_sign_loss
 
-# Every directory with firmware is found here, so a new one needs no change to this file.
-APPS := $(patsubst %/Cargo.toml,%,$(wildcard apps/*/Cargo.toml examples/*/Cargo.toml))
+# Every directory with firmware is found here, so a new one needs no change to this file. Firmware
+# has settings for its chip in .cargo/. The other directories in examples/ are applications
+# without a board, in one workspace.
+APPS := $(patsubst %/.cargo/config.toml,%,$(wildcard apps/*/.cargo/config.toml examples/*/.cargo/config.toml))
 # Images that test the bootloader on a board. They are not applications, and are never released.
 BENCH := bootloader/bench
-WORKSPACES := . tools/bare-probe fuzz $(BENCH) $(APPS)
+WORKSPACES := . tools/bare-probe fuzz examples $(BENCH) $(APPS)
 PACKAGES := $(addprefix -p ,$(FIRMWARE_CRATES))
 
 SEEDS ?= 30
@@ -144,10 +146,14 @@ clippy: host-rust
 	$(on-host) cargo clippy --locked $(addprefix -p ,$(CHECKED_CASTS)) --lib --no-deps -- $(PANIC_LINTS) $(CAST_LINTS)
 	$(on-host) cargo clippy --locked --workspace --exclude amigo-mesh --all-targets --all-features -- -D warnings
 	$(on-host) cargo clippy --locked -p amigo-mesh --all-targets -- -D warnings
+	$(on-host) cargo clippy --locked -p amigo-mesh --all-targets --features fake -- -D warnings
 	cd fuzz && $(on-host) cargo clippy --locked --all-targets -- -D warnings
+	cd examples && $(on-host) cargo clippy --locked --workspace --all-targets -- -D warnings
+	cd examples && $(on-host) cargo clippy --locked --workspace --lib --no-deps -- $(PANIC_LINTS)
 
 clippy-firmware: esp-rust
 	$(on-esp) cargo clippy --locked --release -p amigo-mesh --lib --features esp32s3 --target $(ESP_TARGET) -Zbuild-std=core -- -D warnings
+	cd examples && $(on-esp) cargo clippy --locked --release --workspace --lib --target $(ESP_TARGET) -Zbuild-std=core -- -D warnings
 	$(on-esp) tools/apps.sh clippy $(APPS)
 	cd $(BENCH) && $(on-esp) cargo clippy --locked --release -- -D warnings
 
