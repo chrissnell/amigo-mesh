@@ -1,0 +1,755 @@
+//! Who gets which event, and how much one call may ask for.
+
+extern crate std;
+
+use std::boxed::Box;
+use std::cell::{Cell, RefCell};
+use std::vec;
+use std::vec::Vec;
+
+use amigo_proto::{NodeType, SharedSecret, TraceHashSize};
+use amigo_radio::{Duration, Hertz, LoraParams};
+use proptest::prelude::*;
+use rand_chacha::rand_core::SeedableRng;
+
+use super::*;
+use crate::config::{BoardLimits, Profile, StartKind};
+use crate::event::{ChannelEdit, Destination, Edit, Note, ReplyRequest, TelemetryUpdate};
+use crate::settings::{Rules, SettingOf, SettingsChange};
+use crate::types::{
+    AdvertTimers, ChannelKeyLen, ClockMark, EditToken, EpochSecs, InboxKind, InboxSender, Port,
+    QuestionId, SendToken, Slot, TimeSource, Trust, TxExpects, TxOwner, TxRow, TxState,
+};
+
+std::thread_local! {
+    static CALLS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    static GREEDY: Cell<bool> = const { Cell::new(false) };
+    static ALL_DUE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Each `hook!` reports here. A greedy one uses up all actions that it may have.
+pub(crate) fn called(name: &'static str, out: &mut Actions, keep: usize) {
+    CALLS.with_borrow_mut(|calls| calls.push(name));
+    while GREEDY.get() && out.room() > keep {
+        out.push(Action::Note(Note::SignersLost));
+    }
+}
+
+pub(super) fn all_due() -> bool {
+    ALL_DUE.get()
+}
+
+/// The functions that were called since the last time.
+pub(crate) fn take_calls() -> Vec<&'static str> {
+    CALLS.take()
+}
+
+pub(crate) const BUILD_TIME: EpochSecs = EpochSecs(1_800_000_000);
+
+pub(crate) const RADIO: crate::settings::RadioValues = crate::settings::RadioValues {
+    frequency: Some(Hertz(869_525_000)),
+    lora: LoraParams {
+        bandwidth: Hertz(62_500),
+        sf: 8,
+        cr: 5,
+    },
+};
+
+/// A repeater with an endpoint, a frequency, and empty tables.
+pub(crate) fn boot() -> BootState {
+    let config = NodeConfig {
+        profile: Profile::Combined(crate::config::EndpointKind::Chat),
+        relay_allowed: true,
+        sleeps: false,
+        board: BoardLimits {
+            min_frequency: Hertz(0),
+            max_frequency: Hertz(u32::MAX),
+            min_power: Dbm(i16::MIN),
+            max_power: Dbm(i16::MAX),
+            default_power: Dbm::from_whole(22),
+            fem_rx_gain: false,
+            fem_tx_gain: false,
+            adc_multiplier: false,
+        },
+        settings: &[],
+        channels: &[],
+        signers: &[],
+        contacts: &[],
+        version: "",
+        board_name: "",
+        build_date: "",
+        build_time: BUILD_TIME,
+    };
+    let mut settings = Settings::new(Rules::new(&config, true));
+    settings.radio = RADIO;
+    BootState {
+        config,
+        settings,
+        keys: [None, None],
+        keys_created: [EpochSecs(0); 2],
+        clock_mark: ClockMark {
+            time: EpochSecs(BUILD_TIME.0 + 100_000),
+            source: TimeSource::Gps,
+        },
+        time: Some((BUILD_TIME, TimeSource::Gps)),
+        airtime: None,
+        radio: RadioState::Starting,
+        start: StartKind::PowerOn,
+        sleep: None,
+        signers_lost: false,
+        random: true,
+    }
+}
+
+pub(crate) struct Node {
+    pub core: Core<'static>,
+    pub out: Actions,
+    pub now: Instant,
+}
+
+impl Node {
+    /// A node that has told the radio how to work.
+    pub fn new(boot: BootState) -> Self {
+        let mut node = Self::just_started(boot);
+        node.handle(Event::Tick);
+        take_calls();
+        node
+    }
+
+    pub fn just_started(boot: BootState) -> Self {
+        let resources = CoreResources::<4, 4, 8, 4, 4, 2, 4, 4, 4, 8>::new();
+        let now = Instant::from_micros(1_000_000);
+        let rng = ChaCha20Rng::from_seed([7; 32]);
+        Self {
+            core: Core::new(Box::leak(Box::new(resources)), boot, rng, now),
+            out: Actions::new(),
+            now,
+        }
+    }
+
+    pub fn handle(&mut self, event: Event<'_>) -> Vec<Action> {
+        self.core.handle(self.now, event, &mut self.out);
+        self.take_actions()
+    }
+
+    pub fn cfg(&self) -> &Config<'static> {
+        &self.core.cfg
+    }
+
+    /// What a module does in a call.
+    pub fn with<T>(&mut self, f: impl FnOnce(&mut Ctx<'_, '_>) -> T) -> (T, Vec<Action>) {
+        let result = f(&mut self.core.begin(self.now, &mut self.out));
+        (result, self.take_actions())
+    }
+
+    fn take_actions(&mut self) -> Vec<Action> {
+        let actions = self.out.iter().collect();
+        self.out.clear();
+        assert_eq!(self.out.lost(), 0);
+        actions
+    }
+}
+
+const SECRET: SharedSecret = SharedSecret([3; 32]);
+
+fn send(body: Body<'_>) -> Event<'_> {
+    Event::Send(SendRequest {
+        token: SendToken(1),
+        from: IdentitySlot::Endpoint,
+        to: Destination::Neighbours,
+        body,
+        options: crate::event::SendOptions::default(),
+    })
+}
+
+fn saved(owner: PersistOwner) -> Event<'static> {
+    Event::Persisted {
+        token: PersistToken { owner, number: 999 },
+        result: Ok(()),
+    }
+}
+
+/// Every kind of event, with the functions that it must reach, in order.
+fn events() -> Vec<(Event<'static>, Vec<&'static str>)> {
+    let handle = ReplyHandle {
+        row: Slot::new(0, 0),
+        identity: IdentitySlot::Endpoint,
+        limit: 9,
+    };
+    let trace = Body::Trace {
+        route: &[1],
+        hash_size: TraceHashSize::One,
+    };
+    let edit = ChannelEdit::Set {
+        row: None,
+        name: "a",
+        secret: &SECRET,
+        key_len: ChannelKeyLen::Bytes32,
+    };
+    let second = Duration::from_secs(1);
+    let power = vec!["roles::on_power", "send::on_power", "mailbox::on_power"];
+    vec![
+        (
+            Event::Received {
+                link: Link::LORA,
+                bytes: &[1, 2, 3],
+                snr: Db(4),
+                rssi: Dbm::from_whole(-90),
+                airtime: second,
+            },
+            vec!["pipeline::admit"],
+        ),
+        (
+            Event::Damaged {
+                link: Link::LORA,
+                airtime: second,
+            },
+            vec!["pipeline::on_damaged"],
+        ),
+        (Event::TxDone(TxToken(1)), vec!["sched::on_result"]),
+        (Event::TxFailed(TxToken(1)), vec!["sched::on_result"]),
+        (Event::ChannelBusy(TxToken(1)), vec!["sched::on_busy"]),
+        (
+            send(Body::Text(b"a")),
+            vec!["mailbox::offer", "send::on_send"],
+        ),
+        (send(Body::Advert), vec!["advert::on_send"]),
+        (
+            send(Body::Discover { types: 4 }),
+            vec!["neighbour::on_send"],
+        ),
+        (send(trace), vec!["trace::on_send"]),
+        (
+            Event::Cancel(SendToken(1)),
+            vec!["mailbox::on_cancel", "send::on_cancel"],
+        ),
+        (
+            Event::Reply(ReplyRequest {
+                to: handle,
+                bytes: b"a",
+            }),
+            vec!["app::on_reply"],
+        ),
+        (
+            Event::Command {
+                from: LocalOrigin::Usb,
+                line: "ver",
+            },
+            vec!["command::on_line"],
+        ),
+        (
+            Event::CommandMore(LocalOrigin::Usb),
+            vec!["command::on_more"],
+        ),
+        (
+            Event::PortRoom {
+                port: Port(16),
+                room: None,
+                signed_only: false,
+            },
+            vec!["app::on_port_room"],
+        ),
+        (Event::TextListeners(true), vec!["app::on_text_listeners"]),
+        (
+            Event::Telemetry(TelemetryUpdate::Location(None)),
+            vec!["server::on_telemetry"],
+        ),
+        (Event::Board(BoardState::default()), vec![]),
+        (
+            Event::Edit {
+                token: EditToken(1),
+                edit: Edit::Channel(edit),
+            },
+            vec!["change::on_edit"],
+        ),
+        (
+            Event::Answer {
+                question: QuestionId(1),
+                text: Ok("a"),
+            },
+            vec!["command::on_answer"],
+        ),
+        (
+            Event::TimeSet {
+                time: BUILD_TIME,
+                source: TimeSource::Gps,
+            },
+            vec!["time::on_time_set"],
+        ),
+        (saved(PersistOwner::Core), vec!["time::on_persisted"]),
+        (saved(PersistOwner::Change), vec!["change::on_persisted"]),
+        (saved(PersistOwner::Contacts), vec!["advert::on_persisted"]),
+        (saved(PersistOwner::Signer), vec!["signer::on_persisted"]),
+        (saved(PersistOwner::Server), vec!["server::on_persisted"]),
+        (saved(PersistOwner::Command), vec!["command::on_persisted"]),
+        (saved(PersistOwner::Trial), vec!["trial::on_persisted"]),
+        (
+            Event::RadioState(RadioState::Failed),
+            vec!["send::on_radio_state"],
+        ),
+        (Event::Power(PowerState::NoRelay), power.clone()),
+        (
+            Event::Power(PowerState::PrepareSleep { wake_after: second }),
+            [vec!["time::reserve"], power].concat(),
+        ),
+        (Event::ImageConfirmed, vec![]),
+        (Event::Tick, vec![]),
+    ]
+}
+
+#[test]
+fn every_event_reaches_its_module() {
+    for (event, expected) in events() {
+        let mut node = Node::new(boot());
+        node.handle(event);
+        let mut calls = take_calls();
+        // These two follow after every event.
+        assert_eq!(calls.pop(), Some("sched::pump"));
+        assert_eq!(calls.pop(), Some("time::on_timer"));
+        assert_eq!(calls, expected, "{event:?}");
+    }
+}
+
+#[test]
+fn events_without_a_module_are_kept() {
+    let mut node = Node::new(boot());
+    let board = BoardState {
+        battery_millivolts: Some(3900),
+        ..BoardState::default()
+    };
+    node.handle(Event::Board(board));
+    assert_eq!(node.core.health.board, board);
+
+    let mut state = boot();
+    state.settings.rules.image_confirmed = false;
+    let mut node = Node::new(state);
+    node.handle(Event::ImageConfirmed);
+    assert!(node.core.settings().rules.image_confirmed);
+
+    node.handle(Event::Power(PowerState::NoTransmit));
+    assert_eq!(node.core.status().power, PowerState::NoTransmit);
+    node.handle(Event::RadioState(RadioState::Recovering));
+    assert_eq!(node.core.status().radio, RadioState::Recovering);
+}
+
+#[test]
+fn every_module_has_a_timer_and_hears_of_changes() {
+    let mut node = Node::new(boot());
+    ALL_DUE.set(true);
+    node.handle(Event::Tick);
+    ALL_DUE.set(false);
+    let timers = take_calls();
+    let (_, actions) = node.with(|ctx| settings_changed(ctx, Area::Settings));
+    assert_eq!(actions, []);
+    let changes = take_calls();
+    let modules = [
+        "send",
+        "ack",
+        "path",
+        "advert",
+        "neighbour",
+        "trace",
+        "server",
+        "app",
+        "signer",
+        "command",
+        "roles",
+        "mailbox",
+        "trial",
+    ];
+    assert_eq!(MODULES.len(), modules.len());
+    for module in modules {
+        let count = |calls: &[&str], function: &str| {
+            let name = std::format!("{module}::{function}");
+            calls.iter().filter(|call| **call == name).count()
+        };
+        assert_eq!(count(&timers, "on_timer"), 1, "{module}");
+        assert_eq!(count(&changes, "on_settings"), 1, "{module}");
+    }
+}
+
+/// With every function using up its limit, the timers of a few modules fit in one call. The
+/// others must get their turn in the next ones.
+#[test]
+fn busy_modules_do_not_keep_others_from_their_timers() {
+    let mut node = Node::new(boot());
+    GREEDY.set(true);
+    ALL_DUE.set(true);
+    let mut timers = Vec::new();
+    for _ in 0..MODULES.len() {
+        node.handle(Event::Tick);
+        timers.extend(take_calls());
+    }
+    GREEDY.set(false);
+    ALL_DUE.set(false);
+    timers.retain(|name| name.ends_with("::on_timer") && *name != "time::on_timer");
+    timers.sort_unstable();
+    timers.dedup();
+    assert_eq!(timers.len(), MODULES.len());
+}
+
+#[test]
+fn without_noise_nothing_is_sent() {
+    let mut state = boot();
+    state.random = false;
+    let mut node = Node::new(state);
+    for body in [Body::Text(b"a"), Body::Advert] {
+        let refused = Action::Outcome {
+            token: SendToken(1),
+            outcome: Outcome::Failed(FailReason::NoRandom),
+        };
+        assert_eq!(node.handle(send(body)), [refused]);
+    }
+}
+
+#[test]
+fn radio_is_configured_at_the_start() {
+    let mut node = Node::just_started(boot());
+    assert!(node.core.next_deadline() <= Some(node.now));
+    let actions = node.handle(Event::Tick);
+    assert!(matches!(actions[..], [Action::Configure { config, .. }]
+            if Some(config.frequency) == RADIO.frequency));
+    assert!(node.core.next_deadline() > Some(node.now));
+    assert_eq!(node.handle(Event::Tick), []);
+
+    let mut state = boot();
+    state.settings.radio.frequency = None;
+    let mut node = Node::just_started(state);
+    assert_eq!(node.handle(Event::Tick), []);
+    assert!(node.core.next_deadline() > Some(node.now));
+}
+
+#[test]
+fn next_deadline_is_that_of_the_clock_mark() {
+    let mut node = Node::new(boot());
+    let due = node.now + Duration::from_secs(100_000 - 600);
+    assert_eq!(node.core.next_deadline(), Some(due));
+    node.now = due;
+    let actions = node.handle(Event::Tick);
+    let [
+        Action::Persist {
+            token,
+            key: RecordKey::ClockMark,
+            class: PersistClass::Prompt,
+        },
+    ] = actions[..]
+    else {
+        panic!("{actions:?}");
+    };
+    let new = ClockMark {
+        time: EpochSecs(BUILD_TIME.0 + 100_600),
+        source: TimeSource::Gps,
+    };
+    let record = node.core.record(RecordKey::ClockMark);
+    assert!(matches!(record, RecordRef::ClockMark(mark) if mark == new));
+    assert_eq!(node.core.next_deadline(), None);
+
+    let result = Err(PersistError::Flash);
+    node.handle(Event::Persisted { token, result });
+    let retry = due + Duration::from_secs(600);
+    assert_eq!(node.core.next_deadline(), Some(retry));
+    node.now = retry;
+    assert!(matches!(
+        node.handle(Event::Tick)[..],
+        [Action::Persist { .. }]
+    ));
+}
+
+#[test]
+fn sleep_reserves_timestamps_past_its_end() {
+    let mut node = Node::new(boot());
+    let wake_after = Duration::from_secs(500_000);
+    let actions = node.handle(Event::Power(PowerState::PrepareSleep { wake_after }));
+    let class = PersistClass::Critical;
+    assert!(matches!(actions[..], [Action::Persist { class: found, .. }] if found == class));
+    let RecordRef::ClockMark(mark) = node.core.record(RecordKey::ClockMark) else {
+        panic!();
+    };
+    assert_eq!(mark.time, EpochSecs(BUILD_TIME.0 + 500_000 + 1200));
+}
+
+#[test]
+fn snapshot_brings_back_airtime_and_timestamps() {
+    let mut node = Node::new(boot());
+    let (last, _) = node.with(|ctx| ctx.time.unique(ctx.now));
+    let mut sleep = empty_snapshot();
+    let mut airtime = AirtimeSnapshot {
+        bins: [0; AirtimeSnapshot::BINS],
+        position: 0,
+        minute_age: 0,
+    };
+    node.now += Duration::from_secs(30);
+    node.core.snapshot(node.now, &mut sleep, &mut airtime);
+    assert_eq!(sleep.last_timestamp, last);
+    assert_eq!(sleep.budget, Duration::from_secs(1800));
+    assert_eq!(airtime.minute_age, 30_000);
+
+    let mut state = boot();
+    state.start = StartKind::Wake;
+    sleep.budget = Duration::from_secs(60);
+    sleep.budget_age = Duration::ZERO;
+    airtime.bins[0] = 100;
+    (state.sleep, state.airtime) = (Some(sleep.clone()), Some(airtime));
+    let mut node = Node::new(state);
+    let slept = Duration::from_secs(100);
+    for _ in 0..2 {
+        // The second one is not true, and would forget too early what was sent.
+        let slept = Some(slept);
+        node.handle(Event::Power(PowerState::Woke { slept }));
+    }
+    node.core.snapshot(node.now, &mut sleep, &mut airtime);
+    assert_eq!(sleep.budget, Duration::from_secs(60 + 50));
+    assert_eq!((airtime.position, airtime.minute_age), (2, 10_000));
+    assert!(sleep.last_timestamp >= last);
+}
+
+fn empty_snapshot() -> SleepSnapshot {
+    SleepSnapshot {
+        budget: Duration::ZERO,
+        budget_age: Duration::ZERO,
+        seen: [None; SleepSnapshot::SEEN],
+        adverts: [AdvertTimers::default(); 2],
+        trials: [None; 3],
+        last_timestamp: EpochSecs(0),
+    }
+}
+
+// ---- Slots ----
+
+fn outgoing(bytes: &[u8]) -> TxRow {
+    TxRow {
+        state: TxState::Waiting {
+            not_before: Instant::from_micros(0),
+            blocked_since: None,
+        },
+        owner: TxOwner::Relay,
+        link: Link::LORA,
+        priority: 0,
+        order: 0,
+        peer: None,
+        region: crate::types::RegionChoice::None,
+        attempt: 0,
+        attempts_left: 0,
+        auto_route: false,
+        expects: TxExpects::Nothing,
+        deadline: None,
+        acks: [amigo_proto::AckCode([0; 4]); 4],
+        bytes: ShortBytes::new(bytes).unwrap(),
+    }
+}
+
+#[test]
+fn outdated_slot_gives_no_frame() {
+    let mut node = Node::new(boot());
+    let (old, _) = node.with(|ctx| ctx.tx.rows.put(0, outgoing(b"old")).unwrap());
+    assert_eq!(node.core.frame(old), b"old");
+    assert_eq!(node.core.status().queue, 1);
+    let (new, _) = node.with(|ctx| ctx.tx.rows.put(0, outgoing(b"new")).unwrap());
+    assert_eq!(node.core.frame(old), b"");
+    assert_eq!(node.core.frame(new), b"new");
+}
+
+#[test]
+fn reply_can_be_read_until_the_next_call() {
+    let mut node = Node::new(boot());
+    let mut text = Reply::new("");
+    text.push("done");
+    let style = Style {
+        framed: true,
+        more: false,
+    };
+    let (_, actions) =
+        node.with(|ctx| ctx.command_done(CommandId(1), Origin::Application, &text, style));
+    let [Action::CommandReply(slot)] = actions[..] else {
+        panic!("{actions:?}");
+    };
+    let reply = node.core.reply(slot);
+    assert_eq!(
+        (reply.to, reply.text, reply.framed, reply.more),
+        (Origin::Application, "done", true, false)
+    );
+    node.handle(Event::Tick);
+    assert_eq!(node.core.reply(slot), CommandReply::EMPTY);
+}
+
+#[test]
+fn late_replies_go_where_the_command_came_from() {
+    let mut node = Node::new(boot());
+    let mut text = Reply::new("");
+    text.push("done");
+    let identity = IdentitySlot::Relay;
+    let admin = Origin::StockAdmin {
+        client: Slot::new(0, 0),
+        identity,
+    };
+    let signer = crate::types::SignerId(0);
+    let signed = Origin::Signed { signer, identity };
+    for (origin, to) in [
+        (admin, "server::on_command_done"),
+        (signed, "signer::on_command_done"),
+    ] {
+        let (_, actions) =
+            node.with(|ctx| ctx.command_done(CommandId(1), origin, &text, Style::default()));
+        assert_eq!(actions, []);
+        assert_eq!(take_calls(), [to]);
+    }
+    let empty = Reply::new("");
+    let (_, actions) =
+        node.with(|ctx| ctx.command_done(CommandId(1), Origin::Usb, &empty, Style::default()));
+    assert_eq!(actions, []);
+}
+
+#[test]
+fn delivered_message_is_gone_after_the_next_call() {
+    let mut node = Node::new(boot());
+    let message = |state| InboxRow {
+        state,
+        identity: IdentitySlot::Endpoint,
+        link: Some(Link::LORA),
+        trust: Trust::Unproven,
+        from: InboxSender::Unknown,
+        channel: None,
+        kind: InboxKind::Raw,
+        sent_at: None,
+        tag: 0,
+        snr: Db(0),
+        rssi: Dbm(0),
+        hops: 0,
+        flooded: false,
+        admin_session: false,
+        reply: None,
+        name_len: 0,
+        data: ShortBytes::new(b"a").unwrap(),
+    };
+    let token = PersistToken {
+        owner: PersistOwner::Signer,
+        number: 1,
+    };
+    let ((delivered, saving), _) = node.with(|ctx| {
+        let delivered = ctx.inbox.put(0, message(InboxState::Delivered)).unwrap();
+        let saving = ctx.inbox.put(1, message(InboxState::Saving(token)));
+        (delivered, saving.unwrap())
+    });
+    assert!(node.core.inbox.get(delivered).is_some());
+    node.handle(Event::Tick);
+    assert!(node.core.inbox.get(delivered).is_none());
+    assert!(node.core.inbox.get(saving).is_some());
+    assert_eq!(node.core.delivery(delivered), Delivery::EMPTY);
+}
+
+#[test]
+fn records_without_contents_are_empty() {
+    let mut node = Node::new(boot());
+    let fresh = FreshContact {
+        row: ContactRow(2),
+        key: PublicKey([1; 32]),
+        node_type: NodeType::CHAT,
+        name: ShortBytes::new(b"bob").unwrap(),
+        position: None,
+    };
+    node.with(|ctx| *ctx.fresh_contact = Some(fresh));
+    let name = |node: &Node, row| match node.core.record(RecordKey::ContactMeta(ContactRow(row))) {
+        RecordRef::ContactMeta(meta) => meta.map(|meta| meta.name.to_vec()),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(name(&node, 2), Some(b"bob".to_vec()));
+    assert_eq!(name(&node, 1), None);
+    node.handle(Event::Tick);
+    assert_eq!(name(&node, 2), None);
+
+    let contact = node.core.record(RecordKey::Contact(ContactRow(0)));
+    assert!(matches!(contact, RecordRef::Contact(None)));
+    let client = node.core.record(RecordKey::Client(crate::ClientRow(200)));
+    assert!(matches!(client, RecordRef::Client(None)));
+    let identity = node
+        .core
+        .record(RecordKey::Identity(IdentitySlot::Endpoint));
+    assert!(matches!(identity, RecordRef::Identity(None)));
+}
+
+#[test]
+fn peer_is_everything_that_its_key_stands_for() {
+    let (contact, client) = (Slot::new(1, 2), Slot::new(3, 4));
+    let peer = Peer {
+        key: PublicKey([1; 32]),
+        contact: Some(contact),
+        client: Some(client),
+        own: None,
+    };
+    assert!(peer.is(PeerId::Contact(contact)) && peer.is(PeerId::Client(client)));
+    assert!(!peer.is(PeerId::Contact(Slot::new(1, 3))));
+    assert!(!peer.is(PeerId::Own(IdentitySlot::Relay)));
+    assert_eq!(peer.ids().next(), Some(PeerId::Contact(contact)));
+}
+
+// ---- Limits ----
+
+fn all_events() -> Vec<Event<'static>> {
+    let power = |dbm| SettingOf::TxPower(Dbm::from_whole(dbm));
+    let low: &'static [_] = Box::leak(Box::new([power(3)]));
+    let high: &'static [_] = Box::leak(Box::new([power(9)]));
+    let edits = [low, high].map(|change| Event::Edit {
+        token: EditToken(1),
+        edit: Edit::Settings(SettingsChange(change)),
+    });
+    let events = events().into_iter().map(|(event, _)| event);
+    events.chain(edits).collect()
+}
+
+proptest! {
+    /// `Actions::push` stops the test if there is no room. Here every function uses up its
+    /// limit, and all timers are due all the time.
+    #[test]
+    fn no_call_asks_for_too_much(
+        steps in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..60),
+    ) {
+        let events = all_events();
+        let mut node = Node::just_started(boot());
+        GREEDY.set(true);
+        ALL_DUE.set(true);
+        let mut open = Vec::new();
+        for (event, choice) in steps {
+            let event = match open.pop() {
+                Some(token) if choice % 2 == 0 => Event::Persisted {
+                    token,
+                    result: if choice % 4 == 0 { Ok(()) } else { Err(PersistError::Flash) },
+                },
+                other => {
+                    open.extend(other);
+                    *event.get(&events)
+                }
+            };
+            node.now += Duration::from_secs(u64::from(choice) * 100);
+            if choice % 8 == 1 {
+                let (result, _) = node.with(|ctx| {
+                    change::save_regions(ctx, None, Origin::Usb)
+                });
+                if let Ok(id) = result {
+                    open.push(PersistToken { owner: PersistOwner::Change, number: id.0 });
+                }
+            }
+            for action in node.handle(event) {
+                if let Action::Persist { token, .. } = action {
+                    open.push(token);
+                }
+            }
+            node.core.work(node.now, &mut node.out);
+            node.out.clear();
+        }
+        GREEDY.set(false);
+        ALL_DUE.set(false);
+        prop_assert_eq!(node.out.lost(), 0);
+    }
+}
+
+/// The chip has 10 KB for all that is not in the tables. Here, where an address has 8 bytes,
+/// it is a little more than there.
+#[test]
+fn core_is_small() {
+    use core::mem::size_of;
+    std::println!("Core: {} bytes", size_of::<Core<'_>>());
+    std::println!("ModuleStates: {} bytes", size_of::<ModuleStates>());
+    std::println!("Config: {} bytes", size_of::<Config<'_>>());
+    std::println!("Ctx: {} bytes", size_of::<Ctx<'_, '_>>());
+    assert!(size_of::<Core<'_>>() <= 10_240);
+}
