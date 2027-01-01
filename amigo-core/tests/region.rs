@@ -513,6 +513,7 @@ fn restore_refuses_what_cannot_be() {
             allow_floods: true,
         }
     }
+    let too_long = "x".repeat(RegionRow::NAME + 1);
     let mut table = Table::<3>::new();
     table.add("before", TOP);
     for (rows, error) in [
@@ -525,6 +526,10 @@ fn restore_refuses_what_cannot_be() {
         (&[row(1, 0, "a"), row(1, 0, "b")], RegionError::BadName),
         (&[row(1, 0, "a"), row(2, 0, "#a")], RegionError::BadName),
         (&[row(1, 0, "a b")], RegionError::BadName),
+        (
+            &[row(1, 0, "a"), row(2, 0, &too_long)],
+            RegionError::BadName,
+        ),
         (&[row(1, 0, "$a")], RegionError::Private),
         (&[row(0, 0, "a")], RegionError::Wildcard),
         (

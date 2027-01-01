@@ -195,9 +195,12 @@ fn tx_delay_range_inclusive() {
 /// A remainder would pick the lower half of these twice as often.
 #[test]
 fn long_delays_are_picked_evenly() {
-    let [range, _] = small_range(357_913_942.0);
+    let [range, _] = small_range(80_000_000.0);
     let longest = range.longest().as_millis();
-    assert!(longest > u64::from(u32::MAX / 3 * 2));
+    assert!(
+        (3_000_000_000..3_500_000_000).contains(&longest),
+        "{longest}"
+    );
     let mut rng = rng();
     let low = (0..10_000)
         .filter(|_| range.pick(&mut rng).as_millis() <= longest / 2)
