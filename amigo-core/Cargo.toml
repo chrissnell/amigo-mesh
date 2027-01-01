@@ -10,7 +10,7 @@ publish.workspace = true
 
 [features]
 # Lets hosts save and replay events. Never enabled in firmware.
-record = ["dep:serde", "amigo-proto/record", "amigo-radio/record"]
+record = ["dep:serde", "serde/alloc", "amigo-proto/record", "amigo-radio/record"]
 
 [dependencies]
 aes.workspace = true

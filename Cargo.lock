@@ -71,6 +71,7 @@ version = "0.1.0"
 dependencies = [
  "amigo-core",
  "amigo-flash-mock",
+ "amigo-pages",
  "amigo-proto",
  "amigo-radio",
  "crc",
@@ -95,10 +96,21 @@ name = "amigo-outbox"
 version = "0.1.0"
 dependencies = [
  "amigo-flash-mock",
+ "amigo-pages",
  "embassy-futures",
  "embedded-storage-async",
  "heapless",
  "proptest",
+ "sequential-storage",
+]
+
+[[package]]
+name = "amigo-pages"
+version = "0.1.0"
+dependencies = [
+ "amigo-flash-mock",
+ "embassy-futures",
+ "embedded-storage-async",
  "sequential-storage",
 ]
 
@@ -133,6 +145,7 @@ dependencies = [
  "rand_chacha",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -151,6 +164,7 @@ name = "amigo-sx126x"
 version = "0.1.0"
 dependencies = [
  "amigo-radio",
+ "amigo-stock",
  "embedded-hal 1.0.0",
  "embedded-hal-async",
  "proptest",

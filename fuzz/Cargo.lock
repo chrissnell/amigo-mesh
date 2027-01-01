@@ -62,6 +62,7 @@ name = "amigo-mesh"
 version = "0.1.0"
 dependencies = [
  "amigo-core",
+ "amigo-pages",
  "amigo-proto",
  "amigo-radio",
  "crc",
@@ -72,6 +73,14 @@ dependencies = [
  "embedded-storage-async",
  "heapless",
  "rand_chacha",
+ "sequential-storage",
+]
+
+[[package]]
+name = "amigo-pages"
+version = "0.1.0"
+dependencies = [
+ "embedded-storage-async",
  "sequential-storage",
 ]
 

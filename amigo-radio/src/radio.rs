@@ -195,6 +195,25 @@ pub trait Radio {
     /// take more than 28 seconds. `service` reports the end.
     async fn transmit(&mut self, frame: &[u8], access: Access) -> Result<TxStart, Self::Error>;
 
+    /// Whether a packet is being received right now: its preamble or header has been
+    /// detected, and it has not ended.
+    ///
+    /// Ask this before something that would destroy the packet, such as a flash write
+    /// that stops the processor. Reception goes on undisturbed, and a packet that has
+    /// ended stays, with its event, for [`service`](Self::service). It does not count
+    /// as arriving.
+    ///
+    /// A radio that is not receiving, because it is sending, asleep, not configured or
+    /// stopped by an error, answers `false`. It is not woken for this. `false` therefore
+    /// does not mean that the radio is idle.
+    ///
+    /// Noise can look like a preamble, so the answer can be `true` with no packet, for
+    /// as long as one preamble or one longest packet takes. Limit how long you wait.
+    ///
+    /// Like every call but [`wait`](Self::wait), it must run to its end: it reads from
+    /// the chip.
+    async fn arriving(&mut self) -> Result<bool, Self::Error>;
+
     /// Asks the chip whether it works. Changes nothing and does not disturb reception.
     async fn check(&mut self) -> Result<Health, Self::Error>;
 

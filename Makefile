@@ -42,7 +42,7 @@ on-esp = PATH="$(call toolchain-bin,$(ESP_TOOLCHAIN)):$(call esp-gcc-bin,$(call 
 # ---- What there is to check ----
 
 # Crates that run on the chip: no heap, no panicking calls.
-FIRMWARE_CRATES := amigo-proto amigo-core amigo-radio amigo-sx126x amigo-outbox
+FIRMWARE_CRATES := amigo-proto amigo-core amigo-radio amigo-sx126x amigo-pages amigo-outbox
 # Of those, the ones that calculate with sizes and fields from received packets.
 CHECKED_CASTS := amigo-proto amigo-core
 

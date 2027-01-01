@@ -9,6 +9,7 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+amigo-pages.workspace = true
 embedded-storage-async.workspace = true
 heapless.workspace = true
 sequential-storage.workspace = true
