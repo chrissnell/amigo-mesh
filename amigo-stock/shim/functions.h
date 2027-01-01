@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define SN_FN_ABI 1
+#define SN_FN_ABI 2
 int sn_fn_abi(void);
 
 /* Hashes, encryption, keys. */
@@ -77,6 +77,19 @@ int sn_fn_hop_limit_exceeded(uint8_t header, uint8_t path_len, uint16_t code, ui
                              uint8_t max_advert);
 int sn_fn_reply_route(int by_flood, int have_supplied_path, int have_out_path);
 int sn_fn_reply_scope(int request_scope_known, int request_unscoped_flood, int default_scope_known);
+
+/* The clients of a repeater, sensor or room. One table, emptied by sn_fn_clients_reset. */
+typedef struct {
+  uint8_t key[32];
+  uint8_t permissions;
+  uint8_t shared_login;
+  uint32_t last_activity;
+} sn_fn_client;
+void sn_fn_clients_reset(void);
+int sn_fn_client_put(const uint8_t key[32], uint8_t permissions, int shared_login); /* 0 = refused */
+int sn_fn_client_set_activity(const uint8_t key[32], uint32_t time);                /* 0 = unknown */
+int sn_fn_client_set_permissions(const uint8_t* key, size_t key_n, uint8_t permissions); /* 0 = refused */
+int sn_fn_client_get(int index, sn_fn_client* out); /* 0 = past the end */
 
 /* Radio timing. Set the radio first. */
 void sn_fn_set_radio(float bw_khz, uint8_t sf, uint8_t cr);

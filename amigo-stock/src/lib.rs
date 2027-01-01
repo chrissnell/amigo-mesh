@@ -32,7 +32,8 @@ pub mod scenario;
 
 pub use error::Error;
 pub use functions::{
-    CliNumber, Functions, HopLimits, KeyPair, PacketLimits, PacketSpec, ReplyRoute, ReplyScope,
+    CliNumber, Client, Functions, HopLimits, KeyPair, PacketLimits, PacketSpec, ReplyRoute,
+    ReplyScope,
 };
 pub use library::{Program, StockLib, Version};
 pub use node::{Decoded, Files, Queue, RadioFault, RadioSettings, Run, StockNode};
