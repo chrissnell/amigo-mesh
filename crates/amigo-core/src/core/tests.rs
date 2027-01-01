@@ -103,6 +103,35 @@ pub(crate) fn boot() -> BootState {
     }
 }
 
+/// A key that is always the same for the same number. `n` is the third byte of the private key, so
+/// the first byte of the public one is as good as random.
+pub(crate) fn keys(n: u8) -> crate::types::IdentityKeys {
+    let mut private = [0x40; 64];
+    private[2] = n;
+    crate::types::IdentityKeys::from_private(&private).unwrap()
+}
+
+/// The same as [`boot`], with keys for both identities, relaying, and no delays.
+pub(crate) fn relaying() -> BootState {
+    let mut state = boot();
+    state.keys = [Some(keys(1)), Some(keys(2))];
+    state.settings.relay = crate::settings::RelayMode::On;
+    state.settings.tx_delay_factor = 0.0;
+    state.settings.direct_tx_delay_factor = 0.0;
+    state
+}
+
+/// A contact whose secret is known, and his keys.
+pub(crate) fn add_contact(node: &mut Node, n: u8) -> (ContactId, crate::types::IdentityKeys) {
+    let theirs = keys(n);
+    let ours = node.cfg().ids().get(IdentitySlot::Endpoint).unwrap();
+    let secret = ours.exchange(theirs.public()).unwrap();
+    let mut contact = ContactEntry::new(*theirs.public(), NodeType::CHAT, EpochSecs(0));
+    contact.secret = Some(secret);
+    let id = node.core.contacts.insert(contact).unwrap().slot();
+    (id, theirs)
+}
+
 pub(crate) struct Node {
     pub core: Core<'static>,
     pub out: Actions,
@@ -136,6 +165,40 @@ impl Node {
 
     pub fn cfg(&self) -> &Config<'static> {
         &self.core.cfg
+    }
+
+    pub fn pass(&mut self, time: Duration) {
+        self.now += time;
+    }
+
+    /// A frame from the radio, and what follows at once from it.
+    pub fn hear(&mut self, frame: &[u8]) -> Vec<Action> {
+        self.handle(Event::Received {
+            link: Link::LORA,
+            bytes: frame,
+            snr: Db::from_whole(8),
+            rssi: Dbm::from_whole(-80),
+            airtime: Duration::from_millis(100),
+        })
+    }
+
+    /// The frame and token of the only transmission that is asked for.
+    pub fn transmitted(&self, actions: &[Action]) -> Option<(TxToken, Vec<u8>)> {
+        let mut sent = actions.iter().filter_map(|action| match action {
+            Action::Transmit { token, slot, .. } => Some((*token, self.core.frame(*slot).to_vec())),
+            _ => None,
+        });
+        let first = sent.next();
+        assert_eq!(sent.next(), None);
+        first
+    }
+
+    pub fn row(&self, slot: TxSlot) -> Option<&TxRow> {
+        self.core.tx.rows.get(slot)
+    }
+
+    pub fn dropped(&self, reason: crate::types::DropReason) -> u32 {
+        self.core.health.counters.dropped[reason as usize]
     }
 
     /// What a module does in a call.

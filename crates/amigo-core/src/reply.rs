@@ -16,15 +16,29 @@
 //!
 //! Packets of our own go out on [`Link::LORA`], and replies on the link of their request.
 
-use amigo_proto::build::PathExtra;
-use amigo_proto::{PathBuf, PathHashSize, PathRef, PayloadType, PublicKey, SharedSecret};
+use amigo_proto::build::{self, MAX_ANON, MAX_DATAGRAM, MAX_PATH_AND_EXTRA, PathExtra};
+use amigo_proto::{
+    AckCode, Addressed, Anon, BuildError, Group, Packet, PathBuf, PathHashSize, PathRef,
+    PayloadBuf, PayloadType, PlainBuf, PublicKey, Route, SharedSecret, TransportCode, hash_input,
+};
 use amigo_radio::Duration;
 
-use crate::core::{Ctx, Peer, Rx};
+use crate::config::EndpointKind;
+use crate::core::{Ctx, Peer, Rx, RxOrigin};
+use crate::crypto::{packet_hash, seal};
 use crate::event::FailReason;
+use crate::jobs::{self, Job};
+use crate::region::reply_region;
+use crate::sched;
+use crate::tables::Full;
+use crate::timing::{ZERO_HOP_PRIORITY, direct_priority, flood_priority};
 use crate::types::{
-    ChannelId, IdentitySlot, Link, PeerId, PendingReply, RegionChoice, TxExpects, TxOwner, TxSlot,
+    ChannelId, IdentitySlot, Link, PeerId, PendingReply, RegionChoice, SeenState, TxExpects,
+    TxOwner, TxRow, TxSlot, TxState,
 };
+
+/// An acknowledgement with its two extra bytes.
+const ACK: usize = 6;
 
 /// How a packet is sent.
 #[derive(Clone, Copy, Debug)]
@@ -70,62 +84,275 @@ pub fn sender(ctx: &Ctx<'_, '_>, to: PeerId) -> Option<IdentitySlot> {
 
 /// A payload that is not encrypted: an acknowledgement, a discovery, a trace or an advert.
 pub fn plain(
-    _ctx: &mut Ctx<'_, '_>,
-    _kind: PayloadType,
-    _payload: &[u8],
-    _sending: &Sending<'_>,
+    ctx: &mut Ctx<'_, '_>,
+    kind: PayloadType,
+    payload: &[u8],
+    sending: &Sending<'_>,
 ) -> Result<TxSlot, FailReason> {
-    Err(FailReason::QueueFull)
+    let row = draft(ctx, Link::LORA, None, kind, payload, sending)?;
+    queue(ctx, row, sending.sign)
 }
 
 /// Encrypted for one node: a text, a request or an answer.
 pub fn datagram(
-    _ctx: &mut Ctx<'_, '_>,
-    _to: PeerId,
-    _kind: PayloadType,
-    _data: &[u8],
-    _sending: &Sending<'_>,
+    ctx: &mut Ctx<'_, '_>,
+    to: PeerId,
+    kind: PayloadType,
+    data: &[u8],
+    sending: &Sending<'_>,
 ) -> Result<TxSlot, FailReason> {
-    Err(FailReason::QueueFull)
+    to_peer(ctx, Link::LORA, to, kind, data, sending)
 }
 
 /// Tells a node the path by which its packet came, together with an answer or acknowledgement.
 pub fn path_return(
-    _ctx: &mut Ctx<'_, '_>,
-    _to: PeerId,
-    _path: PathRef<'_>,
-    _extra: PathExtra<'_>,
-    _sending: &Sending<'_>,
+    ctx: &mut Ctx<'_, '_>,
+    to: PeerId,
+    path: PathRef<'_>,
+    extra: PathExtra<'_>,
+    sending: &Sending<'_>,
 ) -> Result<TxSlot, FailReason> {
-    Err(FailReason::QueueFull)
+    let data = build::path_return(path, extra).map_err(|_| FailReason::TooLarge)?;
+    datagram(ctx, to, PayloadType::Path, data.as_slice(), sending)
 }
 
 /// With our whole key in front, for a node that may not know us: a login or a question.
 pub fn anonymous(
-    _ctx: &mut Ctx<'_, '_>,
-    _to: PeerId,
-    _data: &[u8],
-    _sending: &Sending<'_>,
+    ctx: &mut Ctx<'_, '_>,
+    to: PeerId,
+    data: &[u8],
+    sending: &Sending<'_>,
 ) -> Result<TxSlot, FailReason> {
-    Err(FailReason::QueueFull)
+    if sending.sign {
+        return Err(FailReason::NotAllowed);
+    }
+    datagram(ctx, to, PayloadType::AnonReq, data, sending)
 }
 
 /// Encrypted for a channel: a text or data.
 pub fn group(
-    _ctx: &mut Ctx<'_, '_>,
-    _channel: ChannelId,
-    _kind: PayloadType,
-    _data: &[u8],
-    _sending: &Sending<'_>,
+    ctx: &mut Ctx<'_, '_>,
+    channel: ChannelId,
+    kind: PayloadType,
+    data: &[u8],
+    sending: &Sending<'_>,
 ) -> Result<TxSlot, FailReason> {
-    Err(FailReason::QueueFull)
+    if sending.sign {
+        return Err(FailReason::NotAllowed);
+    }
+    let row = ctx.cfg.channels().get(channel);
+    let row = row.ok_or(FailReason::UnknownChannel)?;
+    let mut buffer = PlainBuf::new();
+    let sealed = seal(&row.secret, data, &mut buffer).map_err(|_| FailReason::TooLarge)?;
+    let group = Group {
+        channel: row.hash,
+        sealed,
+    };
+    let payload = group.to_payload().map_err(|_| FailReason::TooLarge)?;
+    plain(ctx, kind, payload.as_slice(), sending)
 }
 
 /// Completes a draft whose signature is in place now, or encrypts one again whose contents the
 /// owner has changed for another attempt. If the secret is missing, the packet waits for it.
-pub fn finish(_ctx: &mut Ctx<'_, '_>, _draft: TxSlot) -> Result<(), FailReason> {
-    Err(FailReason::QueueFull)
+///
+/// After an error, the row is as it was.
+pub fn finish(ctx: &mut Ctx<'_, '_>, draft: TxSlot) -> Result<(), FailReason> {
+    let row = ctx.tx.rows.get(draft).ok_or(FailReason::QueueFull)?;
+    let Some(done) = complete(ctx, row)? else {
+        let peer = row.peer.ok_or(FailReason::NoKey)?;
+        return jobs::request(ctx, Job::Secret(peer)).map_err(|Full| FailReason::QueueFull);
+    };
+    remember(ctx, &done);
+    if let Some(row) = ctx.tx.rows.get_mut(draft) {
+        *row = done;
+    }
+    Ok(())
 }
+
+// ---- From the contents to the packet ----
+
+fn to_peer(
+    ctx: &mut Ctx<'_, '_>,
+    link: Link,
+    to: PeerId,
+    kind: PayloadType,
+    data: &[u8],
+    sending: &Sending<'_>,
+) -> Result<TxSlot, FailReason> {
+    if sender(ctx, to).is_none() || jobs::key(ctx, to).is_none() {
+        return Err(FailReason::UnknownContact);
+    }
+    let row = draft(ctx, link, Some(to), kind, data, sending)?;
+    queue(ctx, row, sending.sign)
+}
+
+/// A row in [`TxState::Preparing`], see [`TxRow::bytes`].
+fn draft(
+    ctx: &Ctx<'_, '_>,
+    link: Link,
+    peer: Option<PeerId>,
+    kind: PayloadType,
+    data: &[u8],
+    sending: &Sending<'_>,
+) -> Result<TxRow, FailReason> {
+    let (route, path, priority, region) = match sending.way {
+        Way::Flood { region, hash_size } => {
+            let route = ctx.cfg.regions().flood_route(region, kind, &[]);
+            let route = match route.ok_or(FailReason::UnknownRegion)? {
+                Route::TransportFlood(_) => Route::TransportFlood([TransportCode([0; 2]); 2]),
+                route => route,
+            };
+            (
+                route,
+                PathRef::empty(hash_size),
+                flood_priority(kind),
+                region,
+            )
+        }
+        Way::Direct(path) => (
+            Route::Direct,
+            path,
+            direct_priority(kind),
+            RegionChoice::None,
+        ),
+        Way::ZeroHop => (
+            Route::Direct,
+            PathRef::empty(PathHashSize::One),
+            ZERO_HOP_PRIORITY,
+            RegionChoice::None,
+        ),
+    };
+    let packet = Packet::new(route, kind, path, data).map_err(|error| match error {
+        BuildError::TooLarge => FailReason::TooLarge,
+        _ => FailReason::NotAllowed,
+    })?;
+    Ok(TxRow {
+        state: TxState::Preparing {
+            not_before: ctx.now + sending.delay,
+        },
+        owner: sending.owner,
+        link,
+        priority,
+        order: 0,
+        peer,
+        region,
+        attempt: 0,
+        attempts_left: 0,
+        auto_route: false,
+        expects: sending.expects,
+        deadline: None,
+        acks: [AckCode([0; 4]); 4],
+        bytes: sched::write(&packet).ok_or(FailReason::TooLarge)?,
+    })
+}
+
+/// Queues a draft, completed if nothing is missing.
+fn queue(ctx: &mut Ctx<'_, '_>, draft: TxRow, sign: bool) -> Result<TxSlot, FailReason> {
+    let peer = draft.peer;
+    if !sign && let Some(done) = complete(ctx, &draft)? {
+        let slot = sched::queue(ctx, done.clone())?;
+        remember(ctx, &done);
+        return Ok(slot);
+    }
+    let slot = sched::queue(ctx, draft)?;
+    let job = match peer {
+        Some(peer) if !sign => Job::Secret(peer),
+        _ => Job::Sign(slot),
+    };
+    if let Err(Full) = jobs::request(ctx, job) {
+        ctx.tx.rows.take(slot);
+        return Err(FailReason::QueueFull);
+    }
+    Ok(slot)
+}
+
+/// The packet as it goes on air. `None` if the secret is not known yet.
+fn complete(ctx: &Ctx<'_, '_>, draft: &TxRow) -> Result<Option<TxRow>, FailReason> {
+    let TxState::Preparing { not_before } = draft.state else {
+        return Err(FailReason::NotAllowed);
+    };
+    let packet = Packet::parse(draft.bytes.as_slice()).map_err(|_| FailReason::TooLarge)?;
+    let payload = match draft.peer {
+        Some(peer) => {
+            let Some(secret) = jobs::secret(ctx, peer) else {
+                return Ok(None);
+            };
+            let from = sender(ctx, peer).ok_or(FailReason::UnknownContact)?;
+            let to = jobs::key(ctx, peer).ok_or(FailReason::UnknownContact)?;
+            encrypt(ctx, from, to, secret, &packet)?
+        }
+        None => PayloadBuf::from_slice(packet.payload).map_err(|_| FailReason::TooLarge)?,
+    };
+    let payload = payload.as_slice();
+    let route = if packet.route.is_flood() {
+        let regions = ctx.cfg.regions();
+        let route = regions.flood_route(draft.region, packet.payload_type, payload);
+        route.ok_or(FailReason::UnknownRegion)?
+    } else {
+        packet.route
+    };
+    let packet = Packet {
+        route,
+        payload,
+        ..packet
+    };
+    Ok(Some(TxRow {
+        state: TxState::Waiting {
+            not_before,
+            blocked_since: None,
+        },
+        bytes: sched::write(&packet).ok_or(FailReason::TooLarge)?,
+        ..draft.clone()
+    }))
+}
+
+fn encrypt(
+    ctx: &Ctx<'_, '_>,
+    from: IdentitySlot,
+    to: &PublicKey,
+    secret: &SharedSecret,
+    draft: &Packet<'_>,
+) -> Result<PayloadBuf, FailReason> {
+    let keys = ctx.cfg.ids().get(from).ok_or(FailReason::NoKey)?;
+    let anonymous = draft.payload_type == PayloadType::AnonReq;
+    let most = if anonymous { MAX_ANON } else { MAX_DATAGRAM };
+    if draft.payload.len() > most {
+        return Err(FailReason::TooLarge);
+    }
+    let mut buffer = PlainBuf::new();
+    let sealed = seal(secret, draft.payload, &mut buffer).map_err(|_| FailReason::TooLarge)?;
+    let to = to.node_hash();
+    let payload = if anonymous {
+        let from = *keys.public();
+        Anon { to, from, sealed }.to_payload()
+    } else {
+        let from = keys.public().node_hash();
+        Addressed { to, from, sealed }.to_payload()
+    };
+    payload.map_err(|_| FailReason::TooLarge)
+}
+
+/// So that a copy is not taken for new, nor for a packet of the other node if somebody sends it
+/// back with its addresses exchanged.
+fn remember(ctx: &mut Ctx<'_, '_>, row: &TxRow) {
+    if let Some(PeerId::Own(_)) = row.peer {
+        return;
+    }
+    let Ok(packet) = Packet::parse(row.bytes.as_slice()) else {
+        return;
+    };
+    let hash = packet_hash(&hash_input::packet(&packet));
+    ctx.seen.mark(&hash, SeenState::Own, ctx.now);
+    if let (
+        PayloadType::Path | PayloadType::Req | PayloadType::Response | PayloadType::TxtMsg,
+        Ok(view),
+    ) = (packet.payload_type, Addressed::parse(packet.payload))
+    {
+        ctx.sent.add(&view.sealed);
+    }
+}
+
+// ---- Replies ----
 
 /// What is needed to answer a packet when it is gone. Only the functions here make one, so the
 /// parts always fit together.
@@ -181,8 +408,14 @@ impl ReplyContext {
     }
 
     /// Most bytes that a reply of this kind can have.
-    pub fn max_len(&self, _kind: PayloadType) -> usize {
-        0
+    pub fn max_len(&self, kind: PayloadType) -> usize {
+        match (&self.flooded, kind) {
+            (Some(path), PayloadType::Response) => {
+                MAX_PATH_AND_EXTRA.saturating_sub(path.as_ref().as_bytes().len())
+            }
+            (_, PayloadType::Ack) => ACK,
+            _ => MAX_DATAGRAM,
+        }
     }
 }
 
@@ -201,30 +434,138 @@ impl From<&PendingReply> for ReplyContext {
 
 /// For a packet from somebody who has a row, or from our own other identity. `None` if the packet
 /// was not for one of our identities.
-pub fn context(_ctx: &Ctx<'_, '_>, _rx: &Rx<'_>, _peer: &Peer) -> Option<ReplyContext> {
-    None
+pub fn context(ctx: &Ctx<'_, '_>, rx: &Rx<'_>, peer: &Peer) -> Option<ReplyContext> {
+    let to = ReplyTo::Peer(peer.ids().next()?);
+    new_context(ctx, rx, to, None)
 }
 
 /// For an anonymous request. `along` is the path that it asks the reply to take.
 pub fn context_for_stranger(
-    _ctx: &Ctx<'_, '_>,
-    _rx: &Rx<'_>,
-    _key: &PublicKey,
-    _secret: &SharedSecret,
-    _along: Option<PathRef<'_>>,
+    ctx: &Ctx<'_, '_>,
+    rx: &Rx<'_>,
+    key: &PublicKey,
+    secret: &SharedSecret,
+    along: Option<PathRef<'_>>,
 ) -> Option<ReplyContext> {
-    None
+    let to = ReplyTo::Stranger {
+        asked: rx.to?,
+        key: *key,
+        secret: secret.clone(),
+    };
+    new_context(ctx, rx, to, along)
+}
+
+fn new_context(
+    ctx: &Ctx<'_, '_>,
+    rx: &Rx<'_>,
+    to: ReplyTo,
+    along: Option<PathRef<'_>>,
+) -> Option<ReplyContext> {
+    // A chat node answers as it sends. The others answer as they were asked
+    // (`RoutingPolicy.h:65-71`).
+    let chat =
+        rx.to? == IdentitySlot::Endpoint && ctx.node.profile.endpoint() == Some(EndpointKind::Chat);
+    Some(ReplyContext {
+        to,
+        link: match rx.from {
+            RxOrigin::Air(link) => Some(link),
+            RxOrigin::Internal => None,
+        },
+        flooded: rx.flood.then(|| rx.path.into()),
+        along: along.map(PathBuf::from),
+        region: match chat {
+            true => RegionChoice::Default,
+            false => reply_region(rx.region),
+        },
+        hash_size: match chat {
+            true => ctx.cfg.settings().path_hash_size(),
+            false => rx.path.hash_size(),
+        },
+    })
 }
 
 /// Sends a reply by the way that MeshCore would take (`RoutingPolicy.h:40-45`). `sign` is as in
 /// [`Sending::sign`]. The packet belongs to [`TxOwner::Reply`].
+///
+/// An answer or acknowledgement to a flood goes in a returned path. A text never does
+/// (`simple_repeater/MyMesh.cpp:886-892`).
 pub fn send(
-    _ctx: &mut Ctx<'_, '_>,
-    _context: &ReplyContext,
-    _kind: PayloadType,
-    _data: &[u8],
-    _delay: Duration,
-    _sign: bool,
+    ctx: &mut Ctx<'_, '_>,
+    context: &ReplyContext,
+    kind: PayloadType,
+    data: &[u8],
+    delay: Duration,
+    sign: bool,
 ) -> Result<TxSlot, FailReason> {
-    Err(FailReason::QueueFull)
+    if data.len() > context.max_len(kind) {
+        return Err(FailReason::TooLarge);
+    }
+    let flood = Way::Flood {
+        region: context.region,
+        hash_size: context.hash_size,
+    };
+    let known = known_path(ctx, &context.to);
+    let (link, returned) = match context.link {
+        Some(link) => (link, context.flooded.as_ref()),
+        None => (Link::LORA, None),
+    };
+    let returned = returned.and_then(|path| match kind {
+        PayloadType::Response => Some((path, PathExtra::Response(data))),
+        PayloadType::Ack => Some((path, PathExtra::Ack(data))),
+        _ => None,
+    });
+    let way = if context.link.is_none() {
+        Way::ZeroHop
+    } else if returned.is_some() {
+        flood
+    } else {
+        let path = context.along.as_ref().or(known.as_ref());
+        path.map_or(flood, |path| Way::Direct(path.as_ref()))
+    };
+    let sending = Sending {
+        owner: TxOwner::Reply,
+        way,
+        delay,
+        expects: TxExpects::Nothing,
+        sign,
+    };
+    let with_path;
+    let (kind, data) = match returned {
+        Some((path, extra)) => {
+            with_path =
+                build::path_return(path.as_ref(), extra).map_err(|_| FailReason::TooLarge)?;
+            (PayloadType::Path, with_path.as_slice())
+        }
+        None => (kind, data),
+    };
+    if kind == PayloadType::Ack {
+        let row = draft(ctx, link, None, kind, data, &sending)?;
+        return queue(ctx, row, sign);
+    }
+    match &context.to {
+        ReplyTo::Peer(peer) => to_peer(ctx, link, *peer, kind, data, &sending),
+        ReplyTo::Stranger { .. } if sign => Err(FailReason::NotAllowed),
+        ReplyTo::Stranger { asked, key, secret } => {
+            // Nobody keeps the secret, so it is used at once.
+            let row = draft(ctx, link, None, kind, data, &sending)?;
+            let plain = Packet::parse(row.bytes.as_slice()).map_err(|_| FailReason::TooLarge)?;
+            let payload = encrypt(ctx, *asked, key, secret, &plain)?;
+            let row = draft(ctx, link, None, kind, payload.as_slice(), &sending)?;
+            queue(ctx, row, false)
+        }
+    }
 }
+
+/// The path to a node in its row, also for a stranger who has one.
+fn known_path(ctx: &Ctx<'_, '_>, to: &ReplyTo) -> Option<PathBuf> {
+    let client = |id| ctx.clients.get(id)?.path;
+    match to {
+        ReplyTo::Peer(PeerId::Contact(id)) => ctx.contacts.get(*id)?.path,
+        ReplyTo::Peer(PeerId::Client(id)) => client(*id),
+        ReplyTo::Peer(PeerId::Own(_)) => None,
+        ReplyTo::Stranger { asked, key, .. } => client(ctx.clients.find(*asked, key)?),
+    }
+}
+
+#[cfg(test)]
+mod tests;
