@@ -1,11 +1,13 @@
 //! `AMIGO_STORAGE_SEEDS=n` tries n times as many patterns for each power cut.
 #![allow(dead_code, reason = "each test file uses a part of this")]
 
+pub mod node;
+
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use amigo_flash_mock::{MockError, MockFlash, SECTOR_SIZE};
+use amigo_flash_mock::{MockError, MockFlash, Operation, SECTOR_SIZE};
 use amigo_mesh::storage::store::{Loaded, MapStore, Saved, StoreError};
 use embassy_futures::block_on;
 use embedded_storage_async::nor_flash::{ErrorType, MultiwriteNorFlash, NorFlash, ReadNorFlash};
@@ -107,6 +109,23 @@ impl Random {
 /// the cell are reported as done, but do nothing.
 pub struct Shared<'a>(pub &'a RefCell<MockFlash>, pub &'a Cell<Option<(u32, u32)>>);
 
+thread_local! {
+    /// How many reads work, and how many fail after that.
+    static READS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// Runs something while `fails` reads of [`Shared`] flash fail after `good` ones.
+pub fn fail_some_reads(good: u64, fails: u64, run: impl FnOnce()) {
+    READS.set((good, fails));
+    run();
+    READS.set((0, 0));
+}
+
+/// Runs something while only so many more reads of [`Shared`] flash work.
+pub fn fail_reads_after(count: u64, run: impl FnOnce()) {
+    fail_some_reads(count, u64::MAX, run);
+}
+
 impl ErrorType for Shared<'_> {
     type Error = MockError;
 }
@@ -116,6 +135,14 @@ impl ReadNorFlash for Shared<'_> {
     const READ_SIZE: usize = MockFlash::READ_SIZE;
 
     async fn read(&mut self, offset: u32, bytes: &mut [u8]) -> core::result::Result<(), MockError> {
+        match READS.get() {
+            (0, 0) => {}
+            (0, fails) => {
+                READS.set((0, fails - 1));
+                return Err(MockError::Injected(Operation::Read));
+            }
+            (good, fails) => READS.set((good - 1, fails)),
+        }
         self.0.borrow_mut().read(offset, bytes).await
     }
 

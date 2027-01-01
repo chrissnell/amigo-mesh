@@ -808,7 +808,7 @@ fn signers_without_their_numbers_are_damaged() {
 
 // ---- The runtime's own records ----
 
-const KEYS: [Key; 18] = [
+const KEYS: [Key; 19] = [
     Key::Format,
     Key::Core(RecordKey::Identity(IdentitySlot::Endpoint)),
     Key::Core(RecordKey::Identity(IdentitySlot::Relay)),
@@ -825,6 +825,7 @@ const KEYS: [Key; 18] = [
     Key::Core(RecordKey::ContactMeta(ContactRow(0))),
     Key::Core(RecordKey::ContactMeta(ContactRow(255))),
     Key::Boot,
+    Key::Reset,
     Key::Crash(7),
     Key::Event(7),
 ];
@@ -980,7 +981,8 @@ fn long_texts_of_a_crash_are_cut() {
 fn key_numbers_never_change() {
     let numbers: Vec<_> = KEYS.iter().map(|key| key.number()).collect();
     let expected = [
-        1, 9, 10, 2, 3, 4, 5, 6, 7, 8, 0x100, 0x1FF, 0x1000, 0x1100, 0x11FF, 0x400, 0x207, 0x307,
+        1, 9, 10, 2, 3, 4, 5, 6, 7, 8, 0x100, 0x1FF, 0x1000, 0x1100, 0x11FF, 0x400, 0x401, 0x207,
+        0x307,
     ];
     assert_eq!(numbers, expected);
 }
@@ -994,7 +996,7 @@ fn every_number_names_one_key() {
         assert_eq!(key.number(), *number, "{key:?}");
         true
     });
-    assert_eq!(known.count(), 11 + 5 * 256);
+    assert_eq!(known.count(), 12 + 5 * 256);
     for key in KEYS {
         assert_eq!(Key::from_number(key.number()), Some(key));
     }
@@ -1016,7 +1018,10 @@ fn stores_have_the_keys_of_their_records() {
         assert_eq!(contact_keys(256).contains(&number), contact);
         let meta = matches!(key, Some(Key::Core(RecordKey::ContactMeta(_))));
         assert_eq!(contact_meta_keys(256).contains(&number), meta);
-        let own = matches!(key, Some(Key::Boot | Key::Crash(0..8) | Key::Event(0..8)));
+        let own = matches!(
+            key,
+            Some(Key::Boot | Key::Reset | Key::Crash(0..8) | Key::Event(0..8))
+        );
         assert_eq!(
             DIAGNOSTIC_KEYS.iter().any(|keys| keys.contains(&number)),
             own

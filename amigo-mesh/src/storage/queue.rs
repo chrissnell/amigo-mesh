@@ -153,39 +153,53 @@ impl<K: Copy + Eq, T: Copy, const KEYS: usize, const TOKENS: usize> SaveQueue<K,
         class: PersistClass,
         token: T,
     ) -> Result<(), PersistError> {
-        // The record that is being written may have to come back to the list.
-        let places = KEYS.saturating_sub(usize::from(self.writing.is_some()));
-        let is_new = self.waiting.iter().all(|entry| entry.key != key);
-        if self.open.is_full() || is_new && self.waiting.len() >= places {
+        if self.open.is_full() || !self.has_place(key) {
             self.hurry(now);
             return Err(PersistError::Full);
         }
-
-        let critical = class == PersistClass::Critical;
-        let delay = match class {
-            _ if self.flushing => Duration::ZERO,
-            PersistClass::Critical => Duration::ZERO,
-            PersistClass::Prompt => PROMPT_DELAY,
-            PersistClass::Lazy => LAZY_DELAY,
-        };
-        self.wait(Entry {
-            key,
-            due: now + delay,
-            tries: 0,
-            critical,
-            failed: false,
-            one_copy: false,
-        });
+        self.wait(self.entry(now, key, class));
         let writing = false;
         let _ = self.open.push(Open {
             key,
             token,
             writing,
         });
-        if self.open.is_full() || self.waiting.len() >= places {
+        if self.open.is_full() || self.waiting.len() >= self.places() {
             self.hurry(now);
         }
         Ok(())
+    }
+
+    /// Like [`SaveQueue::request`], but nobody waits for the answer.
+    pub fn request_silently(
+        &mut self,
+        now: Instant,
+        key: K,
+        class: PersistClass,
+    ) -> Result<(), PersistError> {
+        if !self.has_place(key) {
+            self.hurry(now);
+            return Err(PersistError::Full);
+        }
+        self.wait(self.entry(now, key, class));
+        Ok(())
+    }
+
+    /// Makes the records due now that `which` names.
+    pub fn start_soon(&mut self, now: Instant, which: impl Fn(&K) -> bool) {
+        for entry in self.waiting.iter_mut().filter(|entry| which(&entry.key)) {
+            entry.due = entry.due.min(now);
+        }
+    }
+
+    /// Requests without an answer.
+    pub fn open(&self) -> usize {
+        self.open.len()
+    }
+
+    /// Whether the key from [`SaveQueue::start`] has not had its [`SaveQueue::finish`].
+    pub fn is_writing(&self) -> bool {
+        self.writing.is_some()
     }
 
     /// When [`SaveQueue::start`] will give a key. `None` if nothing waits, or if a save is being
@@ -309,6 +323,32 @@ impl<K: Copy + Eq, T: Copy, const KEYS: usize, const TOKENS: usize> SaveQueue<K,
             entries
                 .any(|entry| entry.one_copy)
                 .then_some(StorageFault::OneCopy)
+        }
+    }
+
+    /// The record that is being written may have to come back to the list.
+    fn places(&self) -> usize {
+        KEYS.saturating_sub(usize::from(self.writing.is_some()))
+    }
+
+    fn has_place(&self, key: K) -> bool {
+        self.waiting.len() < self.places() || self.waiting.iter().any(|entry| entry.key == key)
+    }
+
+    fn entry(&self, now: Instant, key: K, class: PersistClass) -> Entry<K> {
+        let delay = match class {
+            _ if self.flushing => Duration::ZERO,
+            PersistClass::Critical => Duration::ZERO,
+            PersistClass::Prompt => PROMPT_DELAY,
+            PersistClass::Lazy => LAZY_DELAY,
+        };
+        Entry {
+            key,
+            due: now + delay,
+            tries: 0,
+            critical: class == PersistClass::Critical,
+            failed: false,
+            one_copy: false,
         }
     }
 

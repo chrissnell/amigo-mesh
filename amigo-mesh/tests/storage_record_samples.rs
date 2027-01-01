@@ -79,6 +79,7 @@ samples! {
     boot_sample = "boot-v1",
     crash_sample = "crash-v1",
     event_sample = "event-v1",
+    reset_sample = "reset-v1",
 }
 
 fn found<T: std::fmt::Debug>(read: Read<T>) -> T {
@@ -476,6 +477,16 @@ fn loads_stored_sample_v1_event() {
     assert_writes(&event_sample(), |b| encode_event(&event, REV, b));
 }
 
+#[test]
+fn loads_stored_sample_v1_reset() {
+    let reset = ResetRecord {
+        keep_identities: true,
+        erased: false,
+    };
+    assert_eq!(found(read_reset(&reset_sample())), reset);
+    assert_writes(&reset_sample(), |b| encode_reset(reset, REV, b));
+}
+
 // ---- All records ----
 
 /// What reading gives, as text, by the name of the sample. The text has all that is not secret.
@@ -511,6 +522,7 @@ fn read(name: &str, bytes: &[u8]) -> String {
         "boot" => format!("{:?}", read_boot(bytes)),
         "crash" => format!("{:?}", read_crash(bytes)),
         "event" => format!("{:?}", read_event(bytes)),
+        "reset" => format!("{:?}", read_reset(bytes)),
         _ => panic!("{name} is not read here"),
     }
 }

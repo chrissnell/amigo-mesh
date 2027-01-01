@@ -13,6 +13,9 @@ use embedded_storage_async::nor_flash::{
     ErrorType, MultiwriteNorFlash, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash,
 };
 
+pub use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
+use zeroize::Zeroize;
+
 use super::driver::{
     FlashDriver, MAX_TRANSFER, MAX_WORDS, WORD_SIZE, copy_to_bytes, copy_to_words,
 };
@@ -168,8 +171,13 @@ impl<M: RawMutex, D: FlashDriver, G: QuietGate> ReadNorFlash for Partition<'_, M
             let mut shared = self.arbiter.shared.lock().await;
             let Shared { driver, buffer } = &mut *shared;
             let (words, _) = buffer.split_at_mut(part.len() / WORD_SIZE);
-            driver.read(address, words).map_err(FlashError::Driver)?;
-            copy_to_bytes(words, part);
+            let result = driver.read(address, words);
+            if result.is_ok() {
+                copy_to_bytes(words, part);
+            }
+            // It may have been a part of a private key.
+            words.zeroize();
+            result.map_err(FlashError::Driver)?;
             address += part.len() as u32;
         }
         Ok(())
@@ -205,7 +213,9 @@ impl<M: RawMutex, D: FlashDriver, G: QuietGate> NorFlash for Partition<'_, M, D,
             self.change(FlashOp::Write, |Shared { driver, buffer }| {
                 let (words, _) = buffer.split_at_mut(part.len() / WORD_SIZE);
                 copy_to_words(part, words);
-                driver.write(address, words)
+                let result = driver.write(address, words);
+                words.zeroize();
+                result
             })
             .await?;
             address += part.len() as u32;
@@ -217,3 +227,43 @@ impl<M: RawMutex, D: FlashDriver, G: QuietGate> NorFlash for Partition<'_, M, D,
 
 /// The chip allows a second write to a word, which can clear more bits.
 impl<M: RawMutex, D: FlashDriver, G: QuietGate> MultiwriteNorFlash for Partition<'_, M, D, G> {}
+
+#[cfg(test)]
+mod tests {
+    use amigo_flash_mock::{Fault, MockFlash, Operation};
+    use embassy_futures::block_on;
+
+    use super::super::driver::Simulated;
+    use super::super::gate::AlwaysPermit;
+    use super::*;
+
+    /// What passes through may be a part of a private key.
+    #[test]
+    fn the_buffer_is_erased_after_each_operation() {
+        let mut flash = MockFlash::new(2 * SECTOR, 1);
+        for operation in [Operation::Read, Operation::Write] {
+            flash.inject(Fault {
+                operation,
+                range: 1024..1028,
+                times: None,
+            });
+        }
+        let arbiter: FlashArbiter<NoopRawMutex, _, _> =
+            FlashArbiter::new(Simulated(&mut flash), AlwaysPermit);
+        let mut part = arbiter.partition(0..SECTOR_SIZE).unwrap();
+        let is_clear = || {
+            let shared = arbiter.shared.try_lock().unwrap();
+            shared.buffer.iter().all(|word| *word == 0)
+        };
+        for offset in [0, 1024] {
+            assert_eq!(
+                block_on(part.write(offset, &[0x55; 300])).is_ok(),
+                offset == 0
+            );
+            assert!(is_clear());
+            let mut bytes = [0; 300];
+            assert_eq!(block_on(part.read(offset, &mut bytes)).is_ok(), offset == 0);
+            assert!(is_clear());
+        }
+    }
+}

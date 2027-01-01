@@ -36,6 +36,16 @@ impl KnownKinds {
         Self(self.0 | Self::bit(key))
     }
 
+    #[must_use]
+    pub const fn without(self, key: Key) -> Self {
+        Self(self.0 & !Self::bit(key))
+    }
+
+    #[must_use]
+    pub const fn and(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
     pub const fn contains(self, key: Key) -> bool {
         self.0 & Self::bit(key) != 0
     }
@@ -61,6 +71,7 @@ impl KnownKinds {
             Key::Boot => 13,
             Key::Crash(_) => 14,
             Key::Event(_) => 15,
+            Key::Reset => 16,
         }
     }
 }
@@ -184,6 +195,44 @@ pub fn read_boot(bytes: &[u8]) -> Read<BootRecord> {
             radio_reboots: fields.get(boot_tag::RADIO_REBOOTS)?.unwrap_or_default(),
             safe_mode: fields.get(boot_tag::SAFE_MODE)?.unwrap_or_default(),
             image_confirmed: fields.get(boot_tag::IMAGE_CONFIRMED)?.unwrap_or_default(),
+        })
+    })
+}
+
+// ---- Factory reset ----
+
+mod reset_tag {
+    pub const KEEP_IDENTITIES: u8 = 1;
+    pub const ERASED: u8 = 2;
+}
+
+pub(super) const RESET_SIZE: usize = HEADER_SIZE + 2 * size(1);
+pub(super) const RESET: Form = Form::new(1, 64, RESET_SIZE);
+
+/// A factory reset that has begun. If the power fails, the next start goes on with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResetRecord {
+    pub keep_identities: bool,
+    /// Everything is erased, and only the records of a new node are missing.
+    pub erased: bool,
+}
+
+pub fn encode_reset(reset: ResetRecord, rev: u32, buffer: &mut [u8]) -> Result<&[u8], EncodeError> {
+    let ResetRecord {
+        keep_identities,
+        erased,
+    } = reset;
+    RESET.encode(buffer, rev, |e| {
+        e.put(reset_tag::KEEP_IDENTITIES, keep_identities)?;
+        e.put(reset_tag::ERASED, erased)
+    })
+}
+
+pub fn read_reset(bytes: &[u8]) -> Read<ResetRecord> {
+    RESET.read(bytes, |fields| {
+        Ok(ResetRecord {
+            keep_identities: fields.need(reset_tag::KEEP_IDENTITIES)?,
+            erased: fields.need(reset_tag::ERASED)?,
         })
     })
 }

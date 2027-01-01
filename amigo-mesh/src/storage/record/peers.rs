@@ -218,6 +218,11 @@ impl StoredClient {
         self.entry.identity
     }
 
+    /// The revision of that identity when this was saved. A new identity must get a higher one.
+    pub const fn identity_rev(&self) -> u32 {
+        self.identity_rev
+    }
+
     /// The row for the core. The shared secret is left out if the identity has changed since.
     pub fn into_entry(self, identity_rev: u32) -> ClientEntry {
         let Self {
@@ -421,9 +426,9 @@ mod meta_tag {
 }
 
 /// An advert also has a byte of flags, so no name from the air is longer.
-const MAX_NAME: usize = MAX_ADVERT_DATA - 1;
+pub const MAX_CONTACT_NAME: usize = MAX_ADVERT_DATA - 1;
 pub(super) const CONTACT_META_SIZE: usize =
-    HEADER_SIZE + size(8) + size(1) + size(MAX_NAME) + 2 * size(4);
+    HEADER_SIZE + size(8) + size(1) + size(MAX_CONTACT_NAME) + 2 * size(4);
 pub(super) const CONTACT_META: Form = Form::new(1, 192, CONTACT_META_SIZE);
 
 /// Saves what an advert said. Without a position, none is saved: fill in the one that is there
@@ -439,7 +444,7 @@ pub fn encode_contact_meta<'b>(
         name,
         position,
     } = meta;
-    if name.len() > MAX_NAME {
+    if name.len() > MAX_CONTACT_NAME {
         return Err(EncodeError::TooLong);
     }
     CONTACT_META.encode(buffer, rev, |e| {
@@ -489,7 +494,7 @@ impl core::fmt::Debug for ContactMetaRecord<'_> {
 pub fn read_contact_meta(bytes: &[u8]) -> Read<ContactMetaRecord<'_>> {
     CONTACT_META.read(bytes, |fields| {
         let name: &[u8] = fields.need(meta_tag::NAME)?;
-        if name.len() > MAX_NAME {
+        if name.len() > MAX_CONTACT_NAME {
             return Err(DecodeError::Corrupt);
         }
         let latitude = fields.get(meta_tag::LATITUDE)?;

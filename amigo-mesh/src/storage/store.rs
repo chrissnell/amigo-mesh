@@ -404,6 +404,25 @@ impl<F: MultiwriteNorFlash, const PAGES: usize, const KEYS: usize> MapStore<F, P
         }
     }
 
+    /// Erases everything, and forgets every key. Not for repairs: a store repairs itself page by
+    /// page. After an error, some pages may be left.
+    pub async fn erase(&mut self) -> Result<(), F> {
+        self.ready = false;
+        self.given_up = 0;
+        for index in 0..self.count()? {
+            let start = address::<F>(index);
+            let end = start + F::ERASE_SIZE as u32;
+            let erased = self.flash.erase(start, end).await;
+            erased.map_err(StoreError::Flash)?;
+        }
+        Ok(())
+    }
+
+    /// To look at the flash before the store is opened.
+    pub(super) fn flash(&mut self) -> &mut F {
+        &mut self.flash
+    }
+
     /// Gives the flash back.
     pub fn close(self) -> F {
         self.flash
