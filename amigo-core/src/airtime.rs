@@ -238,6 +238,7 @@ impl HourLog {
             log: AirtimeSnapshot {
                 bins: [0; AirtimeSnapshot::BINS],
                 position: 0,
+                minute_age: 0,
             },
             age: Duration::ZERO,
             updated: now,
@@ -246,15 +247,10 @@ impl HourLog {
 
     /// Goes on after sleep or a restart. `since` is the time since the snapshot was taken, or
     /// `None` if that is unknown. Then nothing in it is forgotten early.
-    ///
-    /// The snapshot does not say how old its current minute was. Keep
-    /// [`minute_age`](Self::minute_age) with it, and add that to `since`. Otherwise up to a
-    /// minute is lost each time, and a node that sleeps every few seconds forgets nothing and
-    /// falls silent.
     pub fn resume(snapshot: &AirtimeSnapshot, since: Option<Duration>, now: Instant) -> Self {
         let mut log = Self {
             log: *snapshot,
-            age: since.unwrap_or_default(),
+            age: Duration::from_millis(snapshot.minute_age.into()) + since.unwrap_or_default(),
             updated: now,
         };
         log.advance(now);
@@ -263,13 +259,11 @@ impl HourLog {
 
     pub fn snapshot(&mut self, now: Instant) -> AirtimeSnapshot {
         self.advance(now);
-        self.log
-    }
-
-    /// The age of the current minute, less than 60 seconds.
-    pub fn minute_age(&mut self, now: Instant) -> Duration {
-        self.advance(now);
-        self.age
+        AirtimeSnapshot {
+            // Less than a minute, so it fits.
+            minute_age: u16::try_from(self.age.as_millis()).unwrap_or(0),
+            ..self.log
+        }
     }
 
     /// Counts a transmission when it has ended, also if it failed: part of it may have been on

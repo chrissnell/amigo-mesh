@@ -333,10 +333,9 @@ proptest! {
             now += ms(pause);
             let airtime = Duration::from_micros(airtime);
             if let Some(sleep) = sleep {
-                let age = log.minute_age(now);
                 let snapshot = log.snapshot(now);
                 now += ms(sleep);
-                log = HourLog::resume(&snapshot, known.then_some(ms(sleep) + age), now);
+                log = HourLog::resume(&snapshot, known.then_some(ms(sleep)), now);
             }
             match log.check(per_mille, airtime, now) {
                 Permit::Never => {
@@ -404,14 +403,13 @@ fn hour_limit_survives_sleep() {
 }
 
 #[test]
-fn short_sleeps_add_up_with_the_minute_age() {
+fn short_sleeps_add_up() {
     let mut log = HourLog::new(at(0));
     log.record(ms(3_600), at(0));
     // 10 s awake and 30 s asleep, for 60 minutes and 40 s.
     for _ in 0..91 {
-        let age = log.minute_age(at(10_000));
         let snapshot = log.snapshot(at(10_000));
-        log = HourLog::resume(&snapshot, Some(age + ms(30_000)), at(0));
+        log = HourLog::resume(&snapshot, Some(ms(30_000)), at(0));
     }
     assert_eq!(log.check(1, ms(4), at(0)), Permit::At(at(20_000)));
     assert_eq!(log.check(1, ms(4), at(20_000)), Permit::Now);
@@ -433,6 +431,7 @@ fn any_snapshot_can_be_loaded() {
     let broken = AirtimeSnapshot {
         bins: [u16::MAX; AirtimeSnapshot::BINS],
         position: u16::MAX,
+        minute_age: u16::MAX,
     };
     let mut log = HourLog::resume(&broken, Some(ms(MINUTE)), at(0));
     log.record(ms(1), at(0));

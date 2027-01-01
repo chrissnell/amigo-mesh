@@ -232,7 +232,7 @@ impl<'t> RegionsMut<'t> {
         Regions::new(self.rows, self.meta)
     }
 
-    /// Makes one change, as MeshCore's commands do. [`RegionEdit::Replace`] resets the default.
+    /// Makes one change, as MeshCore's commands do.
     pub fn apply(&mut self, edit: RegionEdit<'_>) -> Result<(), RegionError> {
         match edit {
             RegionEdit::Put { name, parent } => {
@@ -243,7 +243,7 @@ impl<'t> RegionsMut<'t> {
             RegionEdit::Remove(id) => self.remove(id),
             RegionEdit::AllowFloods(id, allow) => self.allow_floods(id, allow),
             RegionEdit::Home(id) => self.set_home(id),
-            RegionEdit::Replace(rows) => self.replace(rows, OldDefault::Reset),
+            RegionEdit::Replace(rows, old_default) => self.replace(rows, old_default),
         }
     }
 
