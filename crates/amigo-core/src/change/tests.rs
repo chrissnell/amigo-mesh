@@ -502,9 +502,7 @@ fn trial_revert_retries_when_busy() {
     other.succeeds(&mut node);
     let again = trial(&mut node, revert);
     assert_eq!(node.core.settings().tx_power, Dbm::from_whole(5));
-    again.fails(&mut node);
-    assert!(node.core.settings().power_trial.is_some());
-    let actions = trial(&mut node, revert).succeeds(&mut node);
+    let actions = again.succeeds(&mut node);
     assert_eq!(configured(&actions).unwrap().power, Dbm::from_whole(22));
     assert_eq!(node.core.settings().power_trial, None);
     assert!(node.core.settings().cad);
@@ -518,6 +516,49 @@ fn confirmed_power_stays() {
     trial(&mut node, confirm).succeeds(&mut node);
     assert_eq!(node.core.settings().tx_power, Dbm::from_whole(5));
     assert_eq!(node.with(confirm).0, Err(ChangeError::NoTrial));
+}
+
+/// A node with broken flash must not stay on radio settings that nobody has confirmed.
+#[test]
+fn revert_is_used_even_if_it_cannot_be_saved() {
+    let mut node = restarted(StartKind::Reboot, TrialPhase::Armed);
+    trial(&mut node, begin_radio_trial).succeeds(&mut node);
+    set(&mut node, power(5), ADMIN).succeeds(&mut node);
+    let region = put(&mut node, "a");
+    let named = Some(RegionChoice::Named(region));
+    save(&mut node, named, ADMIN).succeeds(&mut node);
+    assert_eq!(node.cfg().radio(), OTHER_RADIO);
+
+    for kind in [TrialKind::Radio, TrialKind::Power, TrialKind::DefaultRegion] {
+        let change = trial(&mut node, |ctx| revert_trial(ctx, kind));
+        take_calls();
+        let actions = change.ends(&mut node, Err(PersistError::Flash));
+        assert!(actions.contains(&Action::Note(Note::SaveFailed(change.key))));
+        assert_eq!(
+            configured(&actions).is_some(),
+            kind != TrialKind::DefaultRegion
+        );
+        let calls = take_calls();
+        assert!(calls.contains(&"send::on_settings"));
+        assert!(calls.contains(&"trial::on_changed"));
+        let (again, _) = node.with(|ctx| revert_trial(ctx, kind));
+        assert_eq!(again, Err(ChangeError::NoTrial));
+    }
+    assert_eq!(node.cfg().radio(), RADIO);
+    assert!(node.cfg().is_radio_confirmed());
+    assert_eq!(node.core.settings().radio, RADIO);
+    assert_eq!(node.core.settings().tx_power, Dbm::from_whole(22));
+    assert_eq!(node.cfg().regions().meta().default, None);
+    // The next save, whatever for, also ends the trials in the record.
+    assert_eq!(saved_settings(&node).radio_trial, None);
+}
+
+#[test]
+fn confirmation_that_cannot_be_saved_leaves_the_trial_open() {
+    let mut node = Node::new(boot());
+    set(&mut node, power(5), ADMIN).succeeds(&mut node);
+    trial(&mut node, |ctx| confirm_trial(ctx, TrialKind::Power)).fails(&mut node);
+    assert!(node.core.settings().power_trial.is_some());
 }
 
 fn power_trial(node: &Node) -> Option<(Dbm, Dbm)> {

@@ -6,7 +6,8 @@
 //! 1. The change is checked. If it is refused, nothing has happened.
 //! 2. The new value is kept aside and saved. [`Core::record`](crate::core::Core::record) gives
 //!    the new value, and everything else still the old one.
-//! 3. Once it is saved, it takes effect. If the save fails, it is dropped.
+//! 3. Once it is saved, it takes effect. If the save fails, it is dropped. Only the end of a trial
+//!    with [`revert_trial`] takes effect then too.
 //! 4. `command::on_changed`, `trial::on_changed` and `roles::on_changed` get the result with the
 //!    [`ChangeId`] that the function here has returned. Each ignores those that are not its own.
 //!
@@ -316,6 +317,8 @@ struct Open {
     applied: Applied,
     /// A trial begins with it, or begins again.
     begins: Option<TrialKind>,
+    /// It goes back to a confirmed value, so it is used even if it cannot be saved.
+    reverts: bool,
 }
 
 #[derive(Debug)]
@@ -373,6 +376,7 @@ fn open(
         new,
         applied,
         begins,
+        reverts: false,
     });
     id
 }
@@ -641,7 +645,19 @@ pub fn confirm_trial(ctx: &mut Ctx<'_, '_>, kind: TrialKind) -> Result<ChangeId,
 /// without a restart.
 ///
 /// The old value was in use before, so it is not checked again.
+///
+/// It is used even if the save fails, which is reported like any other failure. Otherwise a node
+/// whose flash is broken would stay on radio settings with which nobody reaches it. What is
+/// saved still says that there is a trial, so the next start goes back again.
 pub fn revert_trial(ctx: &mut Ctx<'_, '_>, kind: TrialKind) -> Result<ChangeId, ChangeError> {
+    let id = save_old_value(ctx, kind)?;
+    if let Some(open) = &mut ctx.cfg.open {
+        open.reverts = true;
+    }
+    Ok(id)
+}
+
+fn save_old_value(ctx: &mut Ctx<'_, '_>, kind: TrialKind) -> Result<ChangeId, ChangeError> {
     check_free(ctx)?;
     let mut settings = ctx.cfg.settings.clone();
     let radio = match kind {
@@ -748,13 +764,11 @@ pub(crate) fn on_persisted(
         New::Regions { .. } => RecordKey::Regions,
     };
     let result = result.map_err(ChangeError::Save);
-    let area = match result {
-        Ok(()) => Some(take_effect(ctx, open.new)),
-        Err(_) => {
-            ctx.out.push(Action::Note(Note::SaveFailed(record)));
-            None
-        }
-    };
+    if result.is_err() {
+        ctx.out.push(Action::Note(Note::SaveFailed(record)));
+    }
+    let in_use = result.is_ok() || open.reverts;
+    let area = in_use.then(|| take_effect(ctx, open.new));
     if let Some(token) = open.edit {
         let done = match area {
             Some((_, Some(channel))) => EditDone::Channel(channel),

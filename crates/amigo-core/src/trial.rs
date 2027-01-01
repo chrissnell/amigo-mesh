@@ -91,7 +91,8 @@ pub fn on_begin(ctx: &mut Ctx<'_, '_>, kind: TrialKind) {
     }
 }
 
-/// The end of any change, also one that somebody else has asked for.
+/// The end of any change, also one that somebody else has asked for. After
+/// [`change::revert_trial`], the old value is in use also if the save failed.
 /// At most [`FEW_ACTIONS`](crate::core::FEW_ACTIONS).
 pub fn on_changed(ctx: &mut Ctx<'_, '_>, _id: ChangeId, _result: Result<Applied, ChangeError>) {
     let kinds = [TrialKind::Radio, TrialKind::Power, TrialKind::DefaultRegion];
