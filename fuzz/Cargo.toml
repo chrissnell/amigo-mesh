@@ -19,6 +19,8 @@ amigo-mesh = { path = "../amigo-mesh" }
 amigo-proto = { path = "../amigo-proto" }
 amigo-radio = { path = "../amigo-radio" }
 amigo-stock = { path = "../amigo-stock" }
+# The storage code locks with it. On a computer it needs the version for `std`.
+critical-section = { version = "1.2.0", features = ["std"] }
 libfuzzer-sys = "0.4.13"
 
 [lints.cargo]

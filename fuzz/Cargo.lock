@@ -57,6 +57,7 @@ dependencies = [
  "amigo-proto",
  "amigo-radio",
  "amigo-stock",
+ "critical-section",
  "libfuzzer-sys",
 ]
 
