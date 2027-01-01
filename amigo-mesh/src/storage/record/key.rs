@@ -16,6 +16,8 @@ pub enum Key {
     /// have their own.
     Format,
     Boot,
+    /// A factory reset that has begun. It is gone once the node has started anew.
+    Reset,
     /// The last [`DIAGNOSTIC_ROWS`] crashes. The one with the lowest revision is replaced next.
     Crash(u8),
     /// The same for events.
@@ -29,6 +31,7 @@ const CLIENTS: u16 = 0x0100;
 const CRASHES: u16 = 0x0200;
 const EVENTS: u16 = 0x0300;
 const BOOT: u16 = 0x0400;
+const RESET: u16 = 0x0401;
 const CONTACTS: u16 = 0x1000;
 const CONTACT_METAS: u16 = 0x1100;
 
@@ -38,7 +41,7 @@ pub const LAST_KNOWN_GOOD_KEYS: Range<u16> = 1..6;
 pub const CORE_KEYS: Range<u16> = 1..11;
 /// Records about starts, crashes and events.
 pub const DIAGNOSTIC_KEYS: [Range<u16>; 3] = [
-    BOOT..BOOT + 1,
+    BOOT..RESET + 1,
     rows(CRASHES, DIAGNOSTIC_ROWS as u16),
     rows(EVENTS, DIAGNOSTIC_ROWS as u16),
 ];
@@ -81,6 +84,7 @@ impl Key {
                 RecordKey::ContactMeta(ContactRow(row)) => CONTACT_METAS + row as u16,
             },
             Self::Boot => BOOT,
+            Self::Reset => RESET,
             Self::Crash(row) => CRASHES + row as u16,
             Self::Event(row) => EVENTS + row as u16,
         }
@@ -109,6 +113,7 @@ impl Key {
             9 => Self::Core(RecordKey::Identity(IdentitySlot::Endpoint)),
             10 => Self::Core(RecordKey::Identity(IdentitySlot::Relay)),
             BOOT => Self::Boot,
+            RESET => Self::Reset,
             _ => return None,
         })
     }
@@ -131,6 +136,7 @@ impl Key {
             },
             Self::Format => node::FORMAT.limit,
             Self::Boot => node::BOOT.limit,
+            Self::Reset => node::RESET.limit,
             Self::Crash(_) => node::CRASH.limit,
             Self::Event(_) => node::EVENT.limit,
         }
@@ -159,7 +165,7 @@ impl Key {
     pub const fn own_class(self) -> Option<PersistClass> {
         match self {
             Self::Core(_) => None,
-            Self::Format => Some(PersistClass::Critical),
+            Self::Format | Self::Reset => Some(PersistClass::Critical),
             Self::Boot | Self::Crash(_) | Self::Event(_) => Some(PersistClass::Prompt),
         }
     }

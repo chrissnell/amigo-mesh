@@ -27,6 +27,40 @@ pub enum Read<T> {
     Failed,
 }
 
+impl<T> Read<T> {
+    pub fn map<U>(self, change: impl FnOnce(T) -> U) -> Read<U> {
+        match self {
+            Self::Found { value, rev } => Read::Found {
+                value: change(value),
+                rev,
+            },
+            Self::Empty => Read::Empty,
+            Self::Corrupt => Read::Corrupt,
+            Self::Failed => Read::Failed,
+        }
+    }
+
+    /// Drops the value and keeps what is known about the copy.
+    pub fn state(&self) -> Read<()> {
+        match self {
+            Self::Found { rev, .. } => Read::Found {
+                value: (),
+                rev: *rev,
+            },
+            Self::Empty => Read::Empty,
+            Self::Corrupt => Read::Corrupt,
+            Self::Failed => Read::Failed,
+        }
+    }
+
+    pub const fn rev(&self) -> Option<u32> {
+        match self {
+            Self::Found { rev, .. } => Some(*rev),
+            _ => None,
+        }
+    }
+}
+
 /// What a whole store holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Contents {

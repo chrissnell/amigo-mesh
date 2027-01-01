@@ -41,12 +41,13 @@ pub use network::{
 };
 pub use node::{
     BootRecord, CrashKind, CrashRadio, CrashRecord, EventRecord, FormatRecord, KnownKinds, LAYOUT,
-    MAX_ADDRESSES, encode_boot, encode_clock_mark, encode_crash, encode_event, encode_format,
-    read_boot, read_clock_mark, read_crash, read_event, read_format,
+    MAX_ADDRESSES, ResetRecord, encode_boot, encode_clock_mark, encode_crash, encode_event,
+    encode_format, encode_reset, read_boot, read_clock_mark, read_crash, read_event, read_format,
+    read_reset,
 };
 pub use peers::{
-    ContactMetaRecord, MAX_CLIENTS, ReplayRecord, StoredClient, encode_client, encode_contact,
-    encode_contact_meta, encode_replay, encode_signers, read_client, read_contact,
+    ContactMetaRecord, MAX_CLIENTS, MAX_CONTACT_NAME, ReplayRecord, StoredClient, encode_client,
+    encode_contact, encode_contact_meta, encode_replay, encode_signers, read_client, read_contact,
     read_contact_meta, read_replay, read_signers,
 };
 
@@ -798,6 +799,13 @@ mod tests {
         assert_eq!(encoded, node::CLOCK_MARK_SIZE);
         let encoded = encode_boot(&BootRecord::default(), 1, b).unwrap().len();
         assert_eq!(encoded, node::BOOT_SIZE);
+
+        let reset = ResetRecord {
+            keep_identities: true,
+            erased: true,
+        };
+        let encoded = encode_reset(reset, 1, b).unwrap().len();
+        assert_eq!(encoded, node::RESET_SIZE);
 
         let long = name(200);
         let crash = CrashRecord {

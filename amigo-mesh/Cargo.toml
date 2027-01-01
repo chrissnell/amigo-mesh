@@ -33,6 +33,7 @@ esp-rtos = { workspace = true, optional = true, features = ["embassy", "esp32s3"
 heapless.workspace = true
 rand_chacha.workspace = true
 sequential-storage.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 amigo-flash-mock.workspace = true
