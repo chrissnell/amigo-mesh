@@ -242,6 +242,17 @@ fn verify_refuses_high_s() {
     assert!(verify(keys.public(), &[b"text"], &good));
 }
 
+/// MeshCore multiplies with the low 255 bits only (`Ed25519.cpp:370` in arduinolibs), so it takes
+/// a second form of every signature. It is above the group order, and we refuse it.
+#[test]
+fn verify_refuses_top_bit() {
+    let (stock, keys) = (stock(), new_keys(&mut rng(13)));
+    let mut signature = keys.sign(&[b"text"]);
+    signature.0[63] |= 0x80;
+    assert!(stock.verify(&keys.public().0, b"text", &signature.0));
+    assert!(!verify(keys.public(), &[b"text"], &signature));
+}
+
 #[test]
 fn errors_say_what_is_wrong() {
     assert_eq!(
@@ -285,13 +296,16 @@ proptest! {
         }
     }
 
-    /// Stock accepts nothing that we refuse, apart from the cases tested above.
+    /// Stock refuses them too, except for the top bit, which it ignores.
     #[test]
     fn changed_signatures_are_refused(seed: u64, at in 0_usize..64, bit in 0_u32..8) {
         let (stock, keys) = (stock(), new_keys(&mut rng(seed)));
         let mut signature = keys.sign(&[b"text"]);
         signature.0[at] ^= 1 << bit;
         prop_assert!(!verify(keys.public(), &[b"text"], &signature));
-        prop_assert!(!stock.verify(&keys.public().0, b"text", &signature.0));
+        prop_assert_eq!(
+            stock.verify(&keys.public().0, b"text", &signature.0),
+            (at, bit) == (63, 7)
+        );
     }
 }
