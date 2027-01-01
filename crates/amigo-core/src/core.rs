@@ -25,14 +25,16 @@ use crate::event::{
 };
 use crate::jobs::{self, Jobs};
 use crate::limits::{CoreResources, MAX_ACTIONS};
+use crate::region::Regions;
 use crate::sched::{self, Outgoing, TxResult};
 use crate::settings::Settings;
 use crate::tables::{Channels, Clients, Contacts, Neighbours, Seen, Sent};
 use crate::types::{
     AirtimeSnapshot, ChannelId, ChannelRow, ClientId, ContactEntry, ContactId, ContactRow,
-    Counters, IdentitySlot, InboxRow, InboxState, Link, LocalOrigin, OldPath, Origin, PeerId,
-    PersistOwner, PersistToken, RegionId, ReplyHandle, ReplySlot, ReplyText, RowStore, Rows,
-    RxSlot, SendToken, ShortBytes, ShortStr, SignerList, SleepSnapshot, Status, TxSlot, TxToken,
+    Counters, IdentityKeys, IdentitySlot, InboxRow, InboxState, Link, LocalOrigin, OldPath, Origin,
+    PeerId, PersistOwner, PersistToken, RegionId, ReplyHandle, ReplySlot, ReplyText, RowStore,
+    Rows, RxSlot, SendToken, ShortBytes, ShortStr, SignerList, SleepSnapshot, Status, TxSlot,
+    TxToken,
 };
 use crate::{
     ack, advert, app, mailbox, neighbour, path, pipeline, roles, send, server, signer, trace, trial,
@@ -611,6 +613,37 @@ impl<'r> Core<'r> {
 
     // ---- State for reading ----
 
+    /// The key that others know an identity by. `None` if there is no such identity.
+    pub fn public_key(&self, slot: IdentitySlot) -> Option<&PublicKey> {
+        self.cfg.ids().get(slot).map(IdentityKeys::public)
+    }
+
+    /// The region table in use. A change that is still being saved is not in it.
+    pub const fn regions(&self) -> Regions<'_> {
+        self.cfg.regions()
+    }
+
+    /// Operations with public keys since the start: tens of milliseconds each on the chip. Wraps
+    /// around.
+    pub const fn key_operations(&self) -> u32 {
+        self.jobs.operations()
+    }
+
+    /// For each table with a fixed size, its name, the rows in use, and all of them.
+    pub fn tables(&self) -> [(&'static str, usize, usize); 6] {
+        fn used<T>(name: &'static str, rows: &[Option<T>]) -> (&'static str, usize, usize) {
+            (name, rows.iter().flatten().count(), rows.len())
+        }
+        [
+            used("outgoing", self.tx.rows.values()),
+            used("held", self.jobs.held.values()),
+            used("inbox", self.inbox.values()),
+            used("contacts", self.contacts.values()),
+            used("clients", self.clients.values()),
+            used("channels", self.cfg.channels().values()),
+        ]
+    }
+
     pub fn status(&self) -> Status {
         let settings = self.cfg.settings();
         let radio = self.cfg.radio();
@@ -673,6 +706,12 @@ impl<'r> Core<'r> {
 /// Calls the timer of each module that is due, as long as there is room. Returns the module to
 /// begin with the next time.
 fn run_timers(ctx: &mut Ctx<'_, '_>, first: usize) -> usize {
+    // First, so that a `Tick` always has room for it.
+    if ctx.out.room() >= RECEIVE_ACTIONS + PUMP_ACTIONS
+        && let Some(held) = ctx.jobs.next_due(ctx.now)
+    {
+        hook!(ctx, RECEIVE_ACTIONS, pipeline::resume(held));
+    }
     if ctx.cfg.is_due() && ctx.out.room() >= change::ANNOUNCE_ACTIONS + PUMP_ACTIONS {
         hook!(ctx, change::ANNOUNCE_ACTIONS, change::announce());
     }

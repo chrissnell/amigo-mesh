@@ -4,5 +4,11 @@
 //! with more of both.
 
 mod channel;
+mod p3_1;
+mod p3_2;
+mod p3_3;
+mod p3_4;
+mod p3_5;
+mod p3_7;
 mod stock;
 mod world;
