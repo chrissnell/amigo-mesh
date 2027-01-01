@@ -34,12 +34,14 @@ amigo-radio = { path = "amigo-radio" }
 amigo-stock = { path = "amigo-stock" }
 
 # Cryptography. Defaults are off, because some of them link `alloc`.
+# `fast` adds precomputed tables: about 41 KB of flash, and signing takes 28 ms instead of 48.
 aes = { version = "0.9.4", default-features = false }
 curve25519-dalek = { version = "5.1.1", default-features = false, features = ["zeroize"] }
-ed25519-dalek = { version = "3.0.0", default-features = false, features = ["hazmat", "zeroize"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "hazmat", "zeroize"] }
 hmac = { version = "0.13.0", default-features = false }
 rand_chacha = { version = "0.10.1", default-features = false }
 sha2 = { version = "0.11.3", default-features = false }
+zeroize = { version = "1.9.2", default-features = false }
 
 # Embedded
 crc = "3.4.0"
@@ -51,6 +53,7 @@ embedded-hal = "1.0.0"
 embedded-hal-async = "1.0.0"
 embedded-storage-async = "0.4.2"
 heapless = "0.9.4"
+libm = { version = "0.2.16", default-features = false }
 sequential-storage = { version = "8.0.2", default-features = false }
 
 # ESP32-S3. Unstable parts of `esp-hal` may change in any minor release.
