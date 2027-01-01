@@ -423,7 +423,8 @@ fn replace_resets_or_keeps_the_default() {
 
     assert_eq!(old.read().find_in(eu, &new.rows), Some(new_eu));
     let mut kept = fresh(&old);
-    kept.edit().replace(&new.rows, OldDefault::Keep).unwrap();
+    let keep = RegionEdit::Replace(&new.rows, OldDefault::Keep);
+    kept.edit().apply(keep).unwrap();
     assert_eq!(kept.names(), ["#uk", "eu", "us"]);
     let expected = RegionMeta {
         default: Some(new_eu),
@@ -434,7 +435,8 @@ fn replace_resets_or_keeps_the_default() {
     assert_eq!(kept.meta, expected);
 
     let mut reset = fresh(&old);
-    reset.edit().apply(RegionEdit::Replace(&new.rows)).unwrap();
+    let edit = RegionEdit::Replace(&new.rows, OldDefault::Reset);
+    reset.edit().apply(edit).unwrap();
     assert_eq!(reset.rows, kept.rows);
     let expected = RegionMeta {
         next_id: 10,

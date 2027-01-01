@@ -1294,6 +1294,9 @@ pub struct AirtimeSnapshot {
     pub bins: [u16; Self::BINS],
     /// The bin of the current minute.
     pub position: u16,
+    /// How long the current minute has lasted, in milliseconds. Without it, a node that sleeps
+    /// every few seconds would never get to the next one, and fall silent.
+    pub minute_age: u16,
 }
 
 impl AirtimeSnapshot {
