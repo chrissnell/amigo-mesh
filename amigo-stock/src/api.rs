@@ -143,7 +143,17 @@ pub(crate) struct RawPacketSpec {
     pub plain_n: usize,
 }
 
-interface! { FunctionApi, 1, sn_fn_abi;
+/// `sn_fn_client`
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct RawClient {
+    pub key: [u8; 32],
+    pub permissions: u8,
+    pub shared_login: u8,
+    pub last_activity: u32,
+}
+
+interface! { FunctionApi, 2, sn_fn_abi;
     sha256 = sn_fn_sha256(*const u8, usize, *const u8, usize, *mut u8, usize);
     packet_hash = sn_fn_packet_hash(u8, u8, *const u8, usize, *mut u8);
     seal = sn_fn_seal(*const u8, *const u8, usize, *mut u8) -> c_int;
@@ -176,6 +186,11 @@ interface! { FunctionApi, 1, sn_fn_abi;
     hop_limit_exceeded = sn_fn_hop_limit_exceeded(u8, u8, u16, u8, u8, u8) -> c_int;
     reply_route = sn_fn_reply_route(c_int, c_int, c_int) -> c_int;
     reply_scope = sn_fn_reply_scope(c_int, c_int, c_int) -> c_int;
+    clients_reset = sn_fn_clients_reset();
+    client_put = sn_fn_client_put(*const u8, u8, c_int) -> c_int;
+    client_set_activity = sn_fn_client_set_activity(*const u8, u32) -> c_int;
+    client_set_permissions = sn_fn_client_set_permissions(*const u8, usize, u8) -> c_int;
+    client_get = sn_fn_client_get(c_int, *mut RawClient) -> c_int;
     set_radio = sn_fn_set_radio(f32, u8, u8);
     packet_score = sn_fn_packet_score(f32, c_int) -> f32;
     rx_delay = sn_fn_rx_delay(f32, f32, u32) -> c_int;
