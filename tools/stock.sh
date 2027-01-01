@@ -6,7 +6,7 @@ golden=testdata/golden
 
 has_program() {
     local metadata
-    metadata=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path amigo-stock/Cargo.toml) || exit 1
+    metadata=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path crates/amigo-stock/Cargo.toml) || exit 1
     grep -qE "\"kind\":\[\"bin\"\][^}]*\"name\":\"$1\"" <<<"$metadata"
 }
 
@@ -29,7 +29,7 @@ case $1 in
 build)
     if has_program build-stock; then
         cargo run --locked -p amigo-stock --bin build-stock
-    elif [[ -e amigo-stock/stock.toml ]]; then
+    elif [[ -e crates/amigo-stock/stock.toml ]]; then
         echo "error: amigo-stock has stock.toml, but no program build-stock" >&2
         exit 1
     else

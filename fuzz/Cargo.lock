@@ -57,6 +57,7 @@ dependencies = [
  "amigo-proto",
  "amigo-radio",
  "amigo-stock",
+ "critical-section",
  "libfuzzer-sys",
 ]
 
@@ -77,6 +78,7 @@ dependencies = [
  "heapless",
  "rand_chacha",
  "sequential-storage",
+ "zeroize",
 ]
 
 [[package]]

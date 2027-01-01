@@ -15,11 +15,11 @@ doctest = false
 bench = false
 
 [dependencies]
-amigo-core = { path = "../../amigo-core" }
-amigo-outbox = { path = "../../amigo-outbox" }
-amigo-proto = { path = "../../amigo-proto" }
-amigo-radio = { path = "../../amigo-radio" }
-amigo-sx126x = { path = "../../amigo-sx126x" }
+amigo-core = { path = "../../crates/amigo-core" }
+amigo-outbox = { path = "../../crates/amigo-outbox" }
+amigo-proto = { path = "../../crates/amigo-proto" }
+amigo-radio = { path = "../../crates/amigo-radio" }
+amigo-sx126x = { path = "../../crates/amigo-sx126x" }
 
 [profile.dev]
 panic = "abort"

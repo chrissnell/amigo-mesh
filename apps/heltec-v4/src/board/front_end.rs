@@ -1,7 +1,7 @@
 //! The amplifiers of the Heltec V4, and the power they are given.
 //!
 //! This file uses nothing of the ESP32, so that its tests run on a computer: they are in
-//! `amigo-sx126x/tests/front_end.rs`.
+//! `crates/amigo-sx126x/tests/front_end.rs`.
 
 use core::convert::Infallible;
 

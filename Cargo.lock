@@ -93,6 +93,7 @@ dependencies = [
  "rand_chacha",
  "sequential-storage",
  "trybuild",
+ "zeroize",
 ]
 
 [[package]]
