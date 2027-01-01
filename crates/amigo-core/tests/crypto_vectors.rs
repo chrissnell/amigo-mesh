@@ -34,7 +34,7 @@ impl Row {
 }
 
 fn rows(function: &str) -> impl Iterator<Item = Row> {
-    include_str!("../../testdata/golden/functions.jsonl")
+    include_str!("../../../testdata/golden/functions.jsonl")
         .lines()
         .map(|line| Row(serde_json::from_str(line).unwrap()))
         .filter(move |row| row.0["fn"] == function)

@@ -20,7 +20,7 @@ fn main() -> ExitCode {
         }
     };
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .with_file_name("testdata")
+        .join("../../testdata")
         .join("golden");
     match run(&dir, check) {
         Ok(()) => ExitCode::SUCCESS,

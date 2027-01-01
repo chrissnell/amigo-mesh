@@ -14,8 +14,8 @@ esac
 
 for crate in "$@"; do
     for attribute in '#![no_std]' '#![forbid(unsafe_code)]'; do
-        if ! grep -qxF "$attribute" "$crate/src/lib.rs"; then
-            echo "error: $crate/src/lib.rs must contain $attribute" >&2
+        if ! grep -qxF "$attribute" "crates/$crate/src/lib.rs"; then
+            echo "error: crates/$crate/src/lib.rs must contain $attribute" >&2
             failed=1
         fi
     done

@@ -122,7 +122,8 @@ pub(crate) fn command(seed: u64) -> String {
 
 pub(crate) fn log_directory() -> PathBuf {
     let package = Path::new(env!("CARGO_MANIFEST_DIR"));
-    package.with_file_name("target").join("sim-logs")
+    let repository = package.ancestors().nth(2).unwrap_or(package);
+    repository.join("target/sim-logs")
 }
 
 /// A file for the log of a run. The second run of a test with the same seed gets another name.

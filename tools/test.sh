@@ -5,7 +5,7 @@ set -euo pipefail
 
 filter='all()'
 for name in mixed long; do
-    if [[ -f amigo-sim/tests/$name/main.rs ]]; then
+    if [[ -f crates/amigo-sim/tests/$name/main.rs ]]; then
         filter+=" - (package(amigo-sim) & binary($name))"
     fi
 done

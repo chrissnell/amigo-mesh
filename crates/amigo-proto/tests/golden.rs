@@ -7,7 +7,7 @@ use serde_json::Value;
 
 fn rows(file: &str) -> Vec<Value> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../testdata/golden")
+        .join("../../testdata/golden")
         .join(file);
     let text = fs::read_to_string(path).unwrap();
     text.lines()

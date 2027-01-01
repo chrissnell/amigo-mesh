@@ -22,9 +22,9 @@ v4 = []
 v4-r8 = []
 
 [dependencies]
-amigo-mesh = { path = "../../amigo-mesh", features = ["esp32s3"] }
-amigo-radio = { path = "../../amigo-radio" }
-amigo-sx126x = { path = "../../amigo-sx126x" }
+amigo-mesh = { path = "../../crates/amigo-mesh", features = ["esp32s3"] }
+amigo-radio = { path = "../../crates/amigo-radio" }
+amigo-sx126x = { path = "../../crates/amigo-sx126x" }
 embassy-executor = "=0.10.0"
 embassy-futures = "=0.1.2"
 embassy-sync = "=0.9.0"

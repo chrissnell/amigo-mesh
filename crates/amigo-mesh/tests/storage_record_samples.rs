@@ -51,7 +51,7 @@ fn parse(text: &str) -> Vec<u8> {
 macro_rules! samples {
     ($($name:ident = $file:literal,)+) => {
         $(fn $name() -> Vec<u8> {
-            parse(include_str!(concat!("../../testdata/storage/", $file, ".hex")))
+            parse(include_str!(concat!("../../../testdata/storage/", $file, ".hex")))
         })+
 
         fn all() -> Vec<(&'static str, Vec<u8>)> {
