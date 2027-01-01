@@ -373,6 +373,8 @@ fn secret_never_leaves() {
             "set prv.key 0x",
             "",
             "prv.key ",
+            "region def ",
+            "region def a|",
         ] {
             lines.push(format!("{start}{key}"));
         }

@@ -1,11 +1,18 @@
 //! As much of a node as `get` and `set` need, and a running MeshCore repeater beside it.
 
-use amigo_core::command::{Command, Line, Reply, Shown, parse, settings::key_replaced};
+use amigo_core::command::region::{LoadStep, RegionStep, default_changed, saved};
+use amigo_core::command::{
+    Command, Line, RegionCommand, RegionLoad, Reply, Shown, parse, settings::key_replaced,
+};
 use amigo_core::config::{BoardLimits, Profile};
 use amigo_core::event::ChangeError;
+use amigo_core::region::{Regions, RegionsMut};
 use amigo_core::settings::Rules;
-use amigo_core::{IdentityKeys, IdentitySlot, Origin, Settings, SettingsChange, SignerId, Slot};
-use amigo_radio::{Dbm, Hertz};
+use amigo_core::{
+    IdentityKeys, IdentitySlot, Origin, RegionMeta, RegionRow, Settings, SettingsChange, SignerId,
+    Slot,
+};
+use amigo_radio::{Dbm, Hertz, Instant};
 use amigo_stock::{Files, Program, Run, StockLib, StockNode, Version};
 
 pub const RELAY: IdentitySlot = IdentitySlot::Relay;
@@ -41,8 +48,13 @@ pub const RULES: Rules = Rules {
     image_confirmed: true,
 };
 
+/// Settings, keys and regions, with everything saved at once.
 pub struct Node {
     pub settings: Settings,
+    pub rows: [Option<RegionRow>; 32],
+    pub meta: RegionMeta,
+    pub load: RegionLoad,
+    pub now: Instant,
     pub keys: Option<IdentityKeys>,
     pub slot: IdentitySlot,
 }
@@ -51,6 +63,10 @@ impl Node {
     pub fn new(rules: Rules) -> Self {
         Self {
             settings: Settings::new(rules),
+            rows: [const { None }; 32],
+            meta: RegionMeta::EMPTY,
+            load: RegionLoad::new(),
+            now: Instant::from_micros(5_000_000),
             keys: None,
             slot: RELAY,
         }
@@ -58,6 +74,16 @@ impl Node {
 
     /// The answer with its prefix. `None` if the line is a command that this node cannot do.
     pub fn try_line(&mut self, line: &str, origin: Origin) -> Option<String> {
+        let old = Regions::new(&self.rows, &self.meta);
+        if let Some(step) = self.load.line(line, origin, self.now, &old) {
+            let mut reply = Reply::new("");
+            if let LoadStep::Replace(old_default) = step {
+                let mut table = RegionsMut::new(&mut self.rows, &mut self.meta);
+                let result = table.replace(self.load.rows(), old_default);
+                self.load.finish(result, &mut reply);
+            }
+            return Some(reply.as_str().to_owned());
+        }
         let line = Line::new(line);
         let mut reply = Reply::new(line.prefix);
         match parse(line.command, origin, self.slot) {
@@ -88,9 +114,23 @@ impl Node {
                 let new = IdentityKeys::from_private(&key.0).ok();
                 key_replaced(new.as_ref().map(IdentityKeys::public), &mut reply);
             }
+            Ok(Command::Region(command)) => self.region(command, origin, &mut reply),
             Ok(_) => return None,
         }
         Some(reply.as_str().to_owned())
+    }
+
+    fn region(&mut self, command: RegionCommand<'_>, origin: Origin, reply: &mut Reply) {
+        let mut table = RegionsMut::new(&mut self.rows, &mut self.meta);
+        match command.run(&mut table, origin, reply) {
+            RegionStep::Done => {}
+            RegionStep::Load => self.load.begin(origin, self.now, reply),
+            RegionStep::Save => saved(true, reply),
+            RegionStep::SaveDefault(new) => {
+                table.set_default(new).unwrap();
+                default_changed(&table.as_ref(), new, reply);
+            }
+        }
     }
 
     pub fn line(&mut self, line: &str, origin: Origin) -> String {

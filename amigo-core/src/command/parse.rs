@@ -265,11 +265,7 @@ impl Refusal<'_> {
             Self::UnknownConfig(typed) => ("unknown config: ", typed),
         };
         reply.push(start);
-        reply.push(if origin.is_remote() {
-            before_key(typed)
-        } else {
-            typed
-        });
+        reply.push_typed(typed, origin);
     }
 }
 
@@ -288,19 +284,6 @@ impl fmt::Debug for Refusal<'_> {
                 .finish(),
         }
     }
-}
-
-/// The text up to the first 64 hex digits in a row. With a mistake in `set prv.key`, the answer
-/// would otherwise send the key once more.
-fn before_key(text: &str) -> &str {
-    let mut run = 0;
-    for (at, c) in text.char_indices() {
-        run = if c.is_ascii_hexdigit() { run + 1 } else { 0 };
-        if run == 64 {
-            return text.get(..at - 63).unwrap_or_default();
-        }
-    }
-    text
 }
 
 const UNKNOWN: Refusal<'static> = Refusal::Text("Unknown command");

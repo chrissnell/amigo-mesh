@@ -3,6 +3,7 @@
 use core::fmt;
 
 use crate::limits::MAX_COMMAND_REPLY;
+use crate::types::Origin;
 use crate::types::ReplyText;
 
 /// The text of an answer, with the prefix of the command in front.
@@ -63,6 +64,25 @@ impl Reply {
         self.len += fits;
     }
 
+    /// Writes all of it, or nothing. Returns whether it did.
+    pub(crate) fn push_whole(&mut self, text: fmt::Arguments<'_>) -> bool {
+        let before = self.len;
+        self.push_args(text);
+        if self.cut {
+            self.len = before;
+        }
+        !self.cut
+    }
+
+    /// What somebody typed, in a reply to them. Over the mesh it stops before a key.
+    pub(crate) fn push_typed(&mut self, typed: &str, origin: Origin) {
+        self.push(if origin.is_remote() {
+            before_key(typed)
+        } else {
+            typed
+        });
+    }
+
     /// Two digits for each byte, in capitals.
     pub(crate) fn push_hex(&mut self, bytes: &[u8]) {
         for byte in bytes {
@@ -87,4 +107,17 @@ impl fmt::Debug for Reply {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Reply({} bytes)", self.len)
     }
+}
+
+/// The text up to the first 64 hex digits in a row. With a mistake in a command that has a
+/// key, the answer would otherwise send the key once more.
+fn before_key(text: &str) -> &str {
+    let mut run = 0;
+    for (at, c) in text.char_indices() {
+        run = if c.is_ascii_hexdigit() { run + 1 } else { 0 };
+        if run == 64 {
+            return text.get(..at - 63).unwrap_or_default();
+        }
+    }
+    text
 }

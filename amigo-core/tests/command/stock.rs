@@ -5,9 +5,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use amigo_core::command::{
-    Command, Line, Refusal, RegionCommand, SettingName, parse, region::definitions,
-};
+use amigo_core::command::{Command, Line, SettingName, parse};
+use amigo_core::limits::MAX_COMMAND_REPLY;
 use amigo_core::{IdentityKeys, Origin};
 
 use super::node::{Node, RELAY, RULES, Stock};
@@ -462,24 +461,173 @@ fn stock_knows_the_same_commands() {
     );
 }
 
+/// The same region command to both, and then the whole table.
+fn compare_regions(stock: &mut Stock, ours: &mut Node, line: &str) {
+    compare_reply(stock, ours, line);
+    // While a list is loaded, these would be lines of it.
+    if !ours.load.is_active(ours.now) {
+        for look in [
+            "region",
+            "region list allowed",
+            "region list denied",
+            "region home",
+            "region default",
+        ] {
+            compare_reply(stock, ours, look);
+        }
+    }
+}
+
+fn compare_reply(stock: &mut Stock, ours: &mut Node, line: &str) {
+    let (theirs, mine) = (stock.line(line), ours.usb(line));
+    let warned = mine.strip_suffix(" - nodes further away may be cut off");
+    let mine = warned.unwrap_or(&mine);
+    // MeshCore does not tell how many lines of a load it ignored.
+    let counted = mine
+        .strip_suffix(" ignored")
+        .and_then(|mine| mine.rsplit_once(", "));
+    let mine = counted.map_or(mine, |(loaded, _)| loaded);
+    let is_tree = theirs.contains('\n');
+    let expected = if is_tree {
+        whole_lines(&theirs, mine)
+    } else {
+        theirs
+    };
+    assert_eq!(mine, expected, "{line:?}");
+}
+
+/// Two intended differences: a long tree ends with a whole line, and after the home region was
+/// removed, `*` is marked as home. MeshCore marks none, but `region home` says `*` there too.
+fn whole_lines(theirs: &str, ours: &str) -> String {
+    let mut lines: Vec<_> = theirs.split_inclusive('\n').map(str::to_owned).collect();
+    if !theirs.ends_with('\n') {
+        lines.pop();
+    }
+    if !theirs.contains('^') && ours.starts_with("*^") {
+        lines[0].insert(1, '^');
+    }
+    while lines.concat().len() > MAX_COMMAND_REPLY {
+        lines.pop();
+    }
+    lines.concat()
+}
+
 #[test]
-fn mistakes_in_definitions_are_the_same() {
-    let (mut stock, _) = both();
+fn region_commands_match_stock() {
+    let (mut stock, mut ours) = both();
     for line in [
+        "region put west",
+        "region put hills west",
+        "region put #peak hi",
+        "region put east nowhere",
+        "region put west west",
+        "region put a.b",
+        "region put *",
+        "region put",
+        "region get #pe",
+        "region get west",
+        "region get p",
+        "region get *",
+        "region get zz",
+        "region denyf hills",
+        "region get hills",
+        "region get peak",
+        "region put hills *",
+        "region get hills",
+        "region allowf hill",
+        "region denyf *",
+        "region allowf *",
+        "region allowf",
+        "region denyf zz",
+        "region home hills",
+        "region home zz",
+        "region home *",
+        "region home peak",
+        "region default hi",
+        "region default new",
+        "region default a.b",
+        "region default *",
+        "region default <null>",
+        "region default #tag",
+        "region remove west",
+        "region remove wes",
+        "region remove hills",
+        "region remove peak",
+        "region remove hills",
+        "region remove *",
+        "region remove tag",
+        "region remove",
+        "region def a b c|a d,* e",
+        "region def x|zz y",
         "region def |x",
-        "region def a|",
+        "region def x|",
         "region def ,",
         "region def a  b, c",
+        "region def a.b",
+        "region def",
+        "region list all",
+        "region save",
+        "region save now",
+        "region  put q",
+        "region put q  a",
+        "region put r a more",
+        "regions get r",
+        "region \u{e9}t\u{e9}",
+        "region put \u{e9}t\u{e9}",
+        "region put _[x]~",
+        "region load",
+        " a F",
+        "  q",
+        "  new F",
+        " a",
+        "b F",
+        "   deep",
+        "     lost",
+        " Fjord",
+        " \u{e9} F",
+        "        eight",
+        "region put z",
+        "",
+        "region load",
+        "    ",
+        "region load now",
+        " again",
+        " ",
     ] {
-        let Ok(Command::Region(RegionCommand::Define(regions))) = parse(line, Origin::Usb, RELAY)
-        else {
-            panic!("{line:?}");
+        compare_regions(&mut stock, &mut ours, line);
+    }
+}
+
+#[test]
+fn many_region_edits_match_stock() {
+    // xorshift64
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut random = move |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let names: Vec<_> = (0..40)
+        .map(|n| format!("{}{n}", ["a", "ab", "#b", "longer-name-"][n % 4]))
+        .collect();
+    let (mut stock, mut ours) = both();
+    for _ in 0..3000 {
+        let mut name = || names[random(40) as usize].clone();
+        let (a, b) = (name(), name());
+        let line = match random(9) {
+            0..=2 => format!("region put {a}"),
+            // MeshCore lets a region be below itself, and then loses both.
+            3 if ours.usb(&format!("region get {a}")).starts_with("Err") => {
+                format!("region put {a} {b}")
+            }
+            3 | 4 => format!("region remove {a}"),
+            5 => format!("region denyf {a}"),
+            6 => format!("region allowf {}", &a[..2]),
+            7 => format!("region home {a}"),
+            _ => format!("region default {a}"),
         };
-        let refusal = definitions(regions).find_map(Result::err).unwrap();
-        let Refusal::Text(answer) = refusal else {
-            panic!("{refusal:?}");
-        };
-        assert_eq!(answer, stock.line(line), "{line:?}");
+        compare_regions(&mut stock, &mut ours, &line);
     }
 }
 
