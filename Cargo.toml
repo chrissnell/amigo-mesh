@@ -35,12 +35,12 @@ amigo-stock = { path = "amigo-stock" }
 
 # Cryptography. Defaults are off, because some of them link `alloc`.
 # `fast` adds precomputed tables: about 41 KB of flash, and signing takes 28 ms instead of 48.
-aes = { version = "0.9.4", default-features = false }
+aes = { version = "0.9.4", default-features = false, features = ["zeroize"] }
 curve25519-dalek = { version = "5.1.1", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "hazmat", "zeroize"] }
-hmac = { version = "0.13.0", default-features = false }
+hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
 rand_chacha = { version = "0.10.1", default-features = false }
-sha2 = { version = "0.11.3", default-features = false }
+sha2 = { version = "0.11.3", default-features = false, features = ["zeroize"] }
 zeroize = { version = "1.9.2", default-features = false }
 
 # Embedded
