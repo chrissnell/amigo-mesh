@@ -12,8 +12,49 @@
 //! firmware must not misread. It then refuses the record, and must leave it as it is.
 //!
 //! There is no checksum here, because the storage library has one for each item.
+//!
+//! # Rules for a change of a record
+//!
+//! - A new field gets a new tag, and a default for records without it.
+//! - A table has one group for each row, all with one tag, so that rows can gain fields too.
+//! - A new value for a field that older firmware reads as damage needs a higher version. In the
+//!   settings and the clock mark it does not: there, an unknown value gives the default.
+//! - Each limit is checked when this is compiled, with the longest value of every field.
+//! - Keep the samples in `testdata/storage/`. What was saved once must load for ever.
+
+mod config;
+mod identity;
+mod key;
+mod network;
+mod node;
+mod peers;
+
+pub use config::{LoadedSettings, encode_access, encode_settings, read_access, read_settings};
+pub use identity::{StoredIdentity, encode_identity, read_identity};
+pub use key::{
+    CORE_KEYS, DIAGNOSTIC_KEYS, DIAGNOSTIC_ROWS, Key, LAST_KNOWN_GOOD_KEYS, client_keys,
+    contact_keys, contact_meta_keys,
+};
+pub use network::{
+    ChannelsRecord, MAX_CHANNELS, MAX_REGIONS, RegionsRecord, encode_channels, encode_regions,
+    read_channels, read_regions,
+};
+pub use node::{
+    BootRecord, CrashKind, CrashRadio, CrashRecord, EventRecord, FormatRecord, KnownKinds, LAYOUT,
+    MAX_ADDRESSES, encode_boot, encode_clock_mark, encode_crash, encode_event, encode_format,
+    read_boot, read_clock_mark, read_crash, read_event, read_format,
+};
+pub use peers::{
+    ContactMetaRecord, MAX_CLIENTS, ReplayRecord, StoredClient, encode_client, encode_contact,
+    encode_contact_meta, encode_replay, encode_signers, read_client, read_contact,
+    read_contact_meta, read_replay, read_signers,
+};
 
 use core::fmt;
+
+use amigo_core::CoreResources;
+
+use super::decide::Read;
 
 /// Bytes before the first field.
 pub const HEADER_SIZE: usize = 5;
@@ -56,6 +97,8 @@ pub enum EncodeError {
     TooLong,
     /// Version 0 or [`RESERVED_TAG`].
     Reserved,
+    /// The change is for a row that the table does not have.
+    NoSuchRow,
 }
 
 impl fmt::Display for EncodeError {
@@ -63,6 +106,7 @@ impl fmt::Display for EncodeError {
         f.write_str(match self {
             Self::TooLong => "record is too long",
             Self::Reserved => "version or tag is reserved",
+            Self::NoSuchRow => "the table has no such row",
         })
     }
 }
@@ -78,9 +122,9 @@ pub trait FieldValue<'a>: Sized {
     fn with_bytes<R>(&self, write: impl FnOnce(&[u8]) -> R) -> R;
 }
 
-macro_rules! integer_values {
-    ($($int:ty),*) => {$(
-        impl FieldValue<'_> for $int {
+macro_rules! number_values {
+    ($($number:ty),*) => {$(
+        impl FieldValue<'_> for $number {
             fn from_bytes(bytes: &[u8]) -> Option<Self> {
                 bytes.try_into().ok().map(Self::from_le_bytes)
             }
@@ -92,7 +136,7 @@ macro_rules! integer_values {
     )*};
 }
 
-integer_values!(u8, u16, u32, u64, i8, i16, i32, i64);
+number_values!(u8, u16, u32, u64, i8, i16, i32, i64, f32, f64);
 
 impl FieldValue<'_> for bool {
     fn from_bytes(bytes: &[u8]) -> Option<Self> {
@@ -140,8 +184,16 @@ impl<'a> FieldValue<'a> for &'a str {
 
 /// A list of fields whose tags and lengths have been checked. As a value, it is a group: a row
 /// of a table, for example, that can gain fields later like the record itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `Debug` shows only the length, because there are keys and passwords in records.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Fields<'a>(&'a [u8]);
+
+impl fmt::Debug for Fields<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Fields({} bytes)", self.0.len())
+    }
+}
 
 impl<'a> Fields<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, DecodeError> {
@@ -165,6 +217,11 @@ impl<'a> Fields<'a> {
             None => Ok(first),
             Some(_) => Err(DecodeError::Corrupt),
         }
+    }
+
+    /// Like [`get`](Self::get), for a field that is always written.
+    pub fn need<T: FieldValue<'a>>(&self, tag: u8) -> Result<T, DecodeError> {
+        self.get(tag)?.ok_or(DecodeError::Corrupt)
     }
 
     /// The values of every field with this tag, in the order written.
@@ -301,6 +358,139 @@ impl<'a> Encoder<'a> {
     }
 }
 
+/// Newer records are good, so they must never count as damaged.
+impl<T> From<Result<(T, u32), DecodeError>> for Read<T> {
+    fn from(result: Result<(T, u32), DecodeError>) -> Self {
+        match result {
+            Ok((value, rev)) => Self::Found { value, rev },
+            Err(DecodeError::Newer { .. }) => Self::Failed,
+            Err(DecodeError::Corrupt) => Self::Corrupt,
+        }
+    }
+}
+
+/// What one kind of record has besides its fields.
+struct Form {
+    version: u8,
+    /// Longest encoded record.
+    limit: usize,
+}
+
+impl Form {
+    /// `largest` is the size of a record in which every field is as long as it can be.
+    const fn new(version: u8, limit: usize, largest: usize) -> Self {
+        assert!(
+            limit <= MAX_RECORD_SIZE,
+            "no record may be longer than this"
+        );
+        assert!(largest <= limit, "the record can be longer than its limit");
+        Self { version, limit }
+    }
+
+    fn encode<'b>(
+        &self,
+        buffer: &'b mut [u8],
+        rev: u32,
+        write: impl FnOnce(&mut Encoder<'b>) -> Result<(), EncodeError>,
+    ) -> Result<&'b [u8], EncodeError> {
+        let end = buffer.len().min(self.limit);
+        let buffer = buffer.get_mut(..end).ok_or(EncodeError::TooLong)?;
+        let mut encoder = Encoder::new(buffer, self.version, rev)?;
+        write(&mut encoder)?;
+        Ok(encoder.finish())
+    }
+
+    fn read<'a, T>(
+        &self,
+        bytes: &'a [u8],
+        read: impl FnOnce(Fields<'a>) -> Result<T, DecodeError>,
+    ) -> Read<T> {
+        Record::decode(bytes, self.version)
+            .and_then(|record| Ok((read(record.fields)?, record.rev)))
+            .into()
+    }
+}
+
+/// A choice that is saved as a number. The numbers never change.
+trait Coded: Sized {
+    fn code(self) -> u8;
+    fn from_code(code: u8) -> Option<Self>;
+}
+
+macro_rules! codes {
+    ($($name:ident { $($variant:ident = $code:literal),+ $(,)? })+) => {$(
+        impl $crate::storage::record::Coded for $name {
+            fn code(self) -> u8 {
+                match self {
+                    $(Self::$variant => $code,)+
+                }
+            }
+
+            fn from_code(code: u8) -> Option<Self> {
+                match code {
+                    $($code => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    )+};
+}
+use codes;
+
+/// Stops the build if a table of the core has more rows than its record can hold. Call it where
+/// the tables are handed over.
+///
+/// ```
+/// use amigo_core::CoreResources;
+/// use amigo_mesh::storage::record::assert_tables_fit;
+/// assert_tables_fit(&CoreResources::<200>::new());
+/// assert_tables_fit(&CoreResources::<1, 33, 1, 1, 1, 1, 1, 32, 37, 1>::new());
+/// ```
+///
+/// One channel more:
+/// ```compile_fail
+/// use amigo_core::CoreResources;
+/// use amigo_mesh::storage::record::assert_tables_fit;
+/// assert_tables_fit(&CoreResources::<1, 33, 1, 1, 1, 1, 1, 32, 38, 1>::new());
+/// ```
+///
+/// One region more:
+/// ```compile_fail
+/// use amigo_core::CoreResources;
+/// use amigo_mesh::storage::record::assert_tables_fit;
+/// assert_tables_fit(&CoreResources::<1, 33, 1, 1, 1, 1, 1, 33, 37, 1>::new());
+/// ```
+///
+/// One client more:
+/// ```compile_fail
+/// use amigo_core::CoreResources;
+/// use amigo_mesh::storage::record::assert_tables_fit;
+/// assert_tables_fit(&CoreResources::<1, 34, 1, 1, 1, 1, 1, 32, 37, 1>::new());
+/// ```
+pub const fn assert_tables_fit<
+    const CONTACTS: usize,
+    const CLIENTS: usize,
+    const SEEN: usize,
+    const TX: usize,
+    const RX: usize,
+    const INBOX: usize,
+    const NEIGHBOURS: usize,
+    const REGIONS: usize,
+    const CHANNELS: usize,
+    const SENT: usize,
+>(
+    _: &CoreResources<CONTACTS, CLIENTS, SEEN, TX, RX, INBOX, NEIGHBOURS, REGIONS, CHANNELS, SENT>,
+) {
+    const {
+        assert!(
+            CLIENTS <= MAX_CLIENTS,
+            "too many clients for one record of their timestamps"
+        );
+        assert!(REGIONS <= MAX_REGIONS, "too many regions for one record");
+        assert!(CHANNELS <= MAX_CHANNELS, "too many channels for one record");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -398,6 +588,247 @@ mod tests {
             })
             .collect();
         assert_eq!(read, rows);
+    }
+
+    /// `Newer` as `Corrupt` would let older firmware replace a good identity after a rollback.
+    #[test]
+    fn newer_is_failed_and_damaged_is_corrupt() {
+        const FORM: Form = Form::new(VERSION, 64, 64);
+        let read = |bytes| FORM.read(bytes, |fields| fields.need::<u8>(1));
+        assert_eq!(read(&[VERSION + 1, 0, 0, 0, 0, 1, 1, 0, 7]), Read::Failed);
+        assert_eq!(read(&[VERSION, 0, 0, 0, 0]), Read::Corrupt);
+        assert_eq!(read(&[]), Read::Corrupt);
+        let found = Read::Found { value: 7, rev: 3 };
+        assert_eq!(read(&[VERSION, 3, 0, 0, 0, 1, 1, 0, 7]), found);
+    }
+
+    #[test]
+    fn nothing_longer_than_the_limit_is_written() {
+        const FORM: Form = Form::new(VERSION, 20, 20);
+        let mut buffer = [0; 64];
+        assert!(FORM.encode(&mut buffer, 1, |e| e.put(1, [0; 12])).is_ok());
+        let long = FORM.encode(&mut buffer, 1, |e| e.put(1, [0; 13]));
+        assert_eq!(long, Err(EncodeError::TooLong));
+    }
+
+    /// The sizes that are compared with the limits when this is compiled.
+    #[test]
+    fn largest_records_have_the_calculated_size() {
+        use amigo_core::config::{BoardLimits, Profile};
+        use amigo_core::event::ContactMeta;
+        use amigo_core::settings::*;
+        use amigo_core::*;
+        use amigo_proto::*;
+        use amigo_radio::{Dbm, Duration, Hertz, LoraParams};
+
+        let name = |length| "n".repeat(length);
+        let mut buffer = [0; MAX_RECORD_SIZE];
+        let b = &mut buffer;
+
+        let mut settings = Settings::new(Rules {
+            profile: Profile::Repeater,
+            relay_allowed: true,
+            sleeps: false,
+            board: BoardLimits {
+                min_frequency: Hertz(0),
+                max_frequency: Hertz(u32::MAX),
+                min_power: Dbm(0),
+                max_power: Dbm(0),
+                default_power: Dbm(0),
+                fem_rx_gain: true,
+                fem_tx_gain: true,
+                adc_multiplier: true,
+            },
+            image_confirmed: true,
+        });
+        let radio = RadioValues {
+            frequency: Some(Hertz(1)),
+            lora: LoraParams {
+                bandwidth: Hertz(1),
+                sf: 1,
+                cr: 1,
+            },
+        };
+        let phase = TrialPhase::Running;
+        settings.radio = radio;
+        settings.radio_trial = Some(Trial {
+            old: radio,
+            new: radio,
+            phase,
+        });
+        settings.power_trial = Some(Trial {
+            old: Dbm(1),
+            new: Dbm(2),
+            phase,
+        });
+        settings.safe_mode = SafeModePolicy::Windows {
+            awake: Duration::ZERO,
+            asleep: Duration::ZERO,
+        };
+        for identity in &mut settings.identities {
+            identity.name = ShortStr::new(&name(IdentitySettings::NAME)).unwrap();
+            identity.owner_info = ShortStr::new(&name(IdentitySettings::OWNER_INFO)).unwrap();
+        }
+        let encoded = encode_settings(&settings, 1, b).unwrap().len();
+        assert_eq!(encoded, super::config::SETTINGS_SIZE);
+
+        let password = StoredPassword::new(&name(StoredPassword::MAX));
+        let passwords = Passwords {
+            admin: password.clone(),
+            guest: password.clone(),
+            read_only: password,
+        };
+        let access = AccessSettings {
+            passwords: [passwords.clone(), passwords],
+            stock_admin: true,
+        };
+        let encoded = encode_access(&access, 1, b).unwrap().len();
+        assert_eq!(encoded, super::config::ACCESS_SIZE);
+
+        let id = Some(RegionId(1));
+        let meta = RegionMeta {
+            default: id,
+            trial: Some(Trial {
+                old: id,
+                new: id,
+                phase,
+            }),
+            ..RegionMeta::EMPTY
+        };
+        let region = RegionRow {
+            id: RegionId(1),
+            parent: RegionId(0),
+            key: RegionKey([0; 16]),
+            name: ShortStr::new(&name(RegionRow::NAME)).unwrap(),
+            allow_floods: true,
+        };
+        let mut regions = vec![Some(region); MAX_REGIONS];
+        let encoded = encode_regions(&meta, &regions, 1, b).unwrap().len();
+        assert_eq!(encoded, network::REGIONS_SIZE);
+        regions.push(regions[0].clone());
+        let too_many = encode_regions(&meta, &regions, 1, b);
+        assert_eq!(too_many, Err(EncodeError::TooLong));
+
+        let channel = ChannelRow {
+            secret: SharedSecret([1; 32]),
+            key_len: ChannelKeyLen::Bytes32,
+            hash: ChannelHash([1]),
+            name: ShortStr::new(&name(ChannelRow::NAME)).unwrap(),
+        };
+        let mut channels = vec![Some(channel); MAX_CHANNELS];
+        let encoded = encode_channels(&channels, None, 1, b).unwrap().len();
+        assert_eq!(encoded, network::CHANNELS_SIZE);
+        channels.push(channels[0].clone());
+        let too_many = encode_channels(&channels, None, 1, b);
+        assert_eq!(too_many, Err(EncodeError::TooLong));
+
+        let signer = SignerRow {
+            key: PublicKey([1; 32]),
+            source: SignerSource::Code,
+            removed: true,
+            last_number: 1,
+            last_signature: [1; 4],
+        };
+        let signers = SignerList {
+            rows: [Some(signer); SignerList::ROWS],
+            floor: 1,
+        };
+        let encoded = encode_signers(&signers, 1, b).unwrap().len();
+        assert_eq!(encoded, peers::SIGNERS_SIZE);
+
+        let keys = IdentityKeys::from_private(&[0x50; 64]).unwrap();
+        let identity = event::IdentityRecord {
+            keys: &keys,
+            created: EpochSecs(1),
+        };
+        let encoded = encode_identity(Some(identity), 1, b).unwrap().len();
+        assert_eq!(encoded, super::identity::IDENTITY_SIZE);
+
+        let path = PathBuf::from(PathRef::parse(0x60, &[1; 64]).unwrap());
+        let client = ClientEntry {
+            key: PublicKey([1; 32]),
+            secret: Some(SharedSecret([1; 32])),
+            path: Some(path),
+            identity: IdentitySlot::Relay,
+            permissions: Permissions(3),
+            shared_login: false,
+            pinned: true,
+            failures: 0,
+            failures_since: 0,
+            last_command: EpochSecs(1),
+            last_request: EpochSecs(1),
+            last_active: EpochSecs(1),
+        };
+        let encoded = encode_client(Some(&client), 1, 1, b).unwrap().len();
+        assert_eq!(encoded, peers::CLIENT_SIZE);
+
+        let mut clients = vec![Some(client); MAX_CLIENTS];
+        let encoded = encode_replay(&clients, 1, b).unwrap().len();
+        assert_eq!(encoded, peers::REPLAY_SIZE);
+        clients.push(clients[0].clone());
+        let too_many = encode_replay(&clients, 1, b);
+        assert_eq!(too_many, Err(EncodeError::TooLong));
+
+        let contact = ContactEntry {
+            key: PublicKey([1; 32]),
+            secret: Some(SharedSecret([1; 32])),
+            path: Some(path),
+            node_type: NodeType::CHAT,
+            flags: ContactFlags(1),
+            meta: MetaDigest([1; 3]),
+            last_advert: EpochSecs(1),
+            last_request: EpochSecs(1),
+            last_heard: EpochSecs(1),
+        };
+        let encoded = encode_contact(Some(&contact), 1, b).unwrap().len();
+        assert_eq!(encoded, peers::CONTACT_SIZE);
+
+        let meta = ContactMeta {
+            key: contact.key,
+            node_type: NodeType::CHAT,
+            name: &[1; 31],
+            position: Some(Position::default()),
+        };
+        let encoded = encode_contact_meta(&meta, 1, b).unwrap().len();
+        assert_eq!(encoded, peers::CONTACT_META_SIZE);
+
+        let encoded = encode_format(&FormatRecord::default(), 1, b).unwrap().len();
+        assert_eq!(encoded, node::FORMAT_SIZE);
+        let encoded = encode_clock_mark(ClockMark::default(), 1, b).unwrap().len();
+        assert_eq!(encoded, node::CLOCK_MARK_SIZE);
+        let encoded = encode_boot(&BootRecord::default(), 1, b).unwrap().len();
+        assert_eq!(encoded, node::BOOT_SIZE);
+
+        let long = name(200);
+        let crash = CrashRecord {
+            kind: CrashKind::PANIC,
+            version: &long,
+            build_id: [1; 8],
+            uptime: 1,
+            boots: 1,
+            location: Some((&long, 1)),
+            addresses: [1; MAX_ADDRESSES].into(),
+            task: Some(&long),
+            radio: Some(CrashRadio::Ready),
+            message: Some(&long),
+        };
+        let encoded = encode_crash(&crash, 1, b).unwrap().len();
+        assert_eq!(encoded, node::CRASH_SIZE);
+
+        let event = EventRecord {
+            code: 1,
+            time: EpochSecs(1),
+            detail: 1,
+        };
+        let encoded = encode_event(&event, 1, b).unwrap().len();
+        assert_eq!(encoded, node::EVENT_SIZE);
+    }
+
+    #[test]
+    fn contents_are_not_printed() {
+        let bytes = encode(|e| e.put(1, "secret"));
+        let text = std::format!("{:?}", decode(&bytes));
+        assert!(text.contains("9 bytes") && !text.contains("115"), "{text}");
     }
 
     #[test]
