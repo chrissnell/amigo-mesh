@@ -1,17 +1,21 @@
 use amigo_core::config::CodeContact;
-use amigo_core::event::{Action, Actions, CommandReply, Delivery, DeliveryBody, Location, Reading};
+use amigo_core::event::{
+    Action, Actions, CommandReply, Delivery, DeliveryBody, Location, Reading, Sender,
+};
 use amigo_core::limits::{
-    MAX_ACTIONS, MAX_COMMAND_REPLY, MAX_TABLE_BYTES, SENSOR_NAME, SENSOR_SETTINGS, SENSOR_VALUE,
+    MAX_ACTIONS, MAX_COMMAND_REPLY, MAX_TABLE_BYTES, PENDING_REPLIES, SENSOR_NAME, SENSOR_SETTINGS,
+    SENSOR_VALUE,
 };
 use amigo_core::{
     ChannelRow, ClientEntry, ClientRole, ContactEntry, ContactFlags, CoreResources, Counters,
-    DropReason, InboxRow, LocalOrigin, NeighbourRow, Origin, PendingReply, Permissions, RegionRow,
-    ReplySlot, ReplyText, RowStore, RxRow, SeenRow, SentRow, ShortStr, Slot, StoredPassword,
-    TimeSource, Trust, TxRow, Uptime,
+    DropReason, IdentitySlot, InboxKind, InboxRow, InboxSender, InboxState, Link, LocalOrigin,
+    NeighbourRow, Origin, PeerId, PendingReply, Permissions, Port, RegionChoice, RegionId,
+    RegionRow, ReplySlot, ReplyText, RowStore, RxRow, SeenRow, SentRow, ShortBytes, ShortStr, Slot,
+    StoredPassword, TimeSource, Trust, TxRow, Uptime,
 };
 use amigo_proto::build::MAX_DATAGRAM;
-use amigo_proto::{NodeType, Position, PublicKey};
-use amigo_radio::Instant;
+use amigo_proto::{NodeType, PathHashSize, PathRef, Position, PublicKey};
+use amigo_radio::{Db, Dbm, Instant};
 
 #[test]
 fn stale_slot_returns_nothing() {
@@ -47,6 +51,118 @@ fn stale_slot_returns_nothing() {
     assert_eq!(Delivery::EMPTY.body, DeliveryBody::Text(&[]));
     assert_eq!(Delivery::EMPTY.reply, None);
     assert_eq!(CommandReply::EMPTY.text, "");
+}
+
+/// Reading needs no `&mut`, and finds the same as through [`RowStore::rows`].
+#[test]
+fn store_is_read_without_rows() {
+    let mut store = RowStore::<u8, 2>::new();
+    assert_eq!(store.get(Slot::new(0, 0)), None, "free, never used");
+    let old = store.rows().put(0, 7).unwrap();
+    assert_eq!(store.get(old), Some(&7));
+    assert_eq!(store.rows().take(old), Some(7));
+    assert_eq!(store.get(old), None, "free again");
+    assert_eq!(
+        store.get(Slot::new(0, 1)),
+        None,
+        "free, with its generation"
+    );
+    let new = store.rows().put(0, 8).unwrap();
+    assert_eq!(store.get(old), None, "stale");
+    assert_eq!(store.get(new), Some(&8));
+    assert_eq!(store.get(Slot::new(2, 0)), None, "no such row");
+}
+
+const KEYS: [PublicKey; 2] = [PublicKey([0xE0; 32]), PublicKey([0x4E; 32])];
+
+/// What the core makes of a row. It names every peer, so a new kind does not compile here.
+fn deliver(row: &InboxRow) -> Delivery<'_> {
+    let from = match row.from {
+        InboxSender::Peer(PeerId::Own(slot)) => Sender::Own(slot, KEYS[slot as usize]),
+        InboxSender::Peer(PeerId::Contact(id)) => Sender::Contact(id, PublicKey([1; 32])),
+        InboxSender::Peer(PeerId::Client(id)) => Sender::Client(id, PublicKey([2; 32])),
+        InboxSender::Claimed => Sender::Claimed(row.data.as_slice()),
+        InboxSender::Unknown => Sender::Unknown,
+    };
+    Delivery {
+        identity: row.identity,
+        link: row.link,
+        trust: row.trust,
+        from,
+        body: DeliveryBody::Text(row.data.as_slice()),
+        reply: row.reply,
+        ..Delivery::EMPTY
+    }
+}
+
+/// From the relay to the endpoint of the same node, without a link.
+#[test]
+fn own_identity_is_a_sender() {
+    let mut store = RowStore::<InboxRow, 2>::new();
+    let row = |from, link| InboxRow {
+        state: InboxState::Delivered,
+        identity: IdentitySlot::Endpoint,
+        link,
+        trust: Trust::Contact,
+        from,
+        channel: None,
+        kind: InboxKind::Text,
+        sent_at: None,
+        tag: 0,
+        snr: Db(0),
+        rssi: Dbm(0),
+        hops: 0,
+        flooded: false,
+        admin_session: false,
+        reply: None,
+        name_len: 0,
+        data: ShortBytes::new(b"battery low").unwrap(),
+    };
+    let own = InboxSender::Peer(PeerId::Own(IdentitySlot::Relay));
+    let contact = InboxSender::Peer(PeerId::Contact(Slot::new(0, 0)));
+    let own = store.rows().put(0, row(own, None)).unwrap();
+    let other = store.rows().put(1, row(contact, Some(Link::LORA))).unwrap();
+
+    let delivery = deliver(store.get(own).unwrap());
+    let [endpoint, relay] = KEYS;
+    assert_eq!(delivery.from, Sender::Own(IdentitySlot::Relay, relay));
+    assert_eq!(delivery.link, None);
+    assert!(format!("{delivery:?}").contains("Own(Relay, "));
+
+    let heard = [own, other].map(|slot| deliver(store.get(slot).unwrap()));
+    let from = |sender| heard.iter().filter(|d| d.from == sender).count();
+    assert_eq!(from(Sender::Own(IdentitySlot::Relay, relay)), 1);
+    assert_eq!(from(Sender::Own(IdentitySlot::Endpoint, endpoint)), 0);
+    assert_eq!(
+        from(Sender::Contact(Slot::new(0, 0), PublicKey([1; 32]))),
+        1
+    );
+    let on_air = heard.iter().filter(|d| d.link == Some(Link::LORA)).count();
+    assert_eq!(on_air, 1);
+}
+
+/// Everything about the request that a late answer still needs.
+#[test]
+fn pending_reply_keeps_the_way_back() {
+    let hops = [1, 2, 3, 4];
+    let reply = PendingReply {
+        peer: PeerId::Client(Slot::new(4, 1)),
+        identity: IdentitySlot::Relay,
+        link: Some(Link::LORA),
+        port: Port(300),
+        tag: 9,
+        limit: 157,
+        until: Instant::from_micros(8_000_000),
+        flooded: Some(PathRef::parse(0x42, &hops).unwrap().into()),
+        region: RegionChoice::Named(RegionId(3)),
+        hash_size: PathHashSize::Two,
+        want_reply: true,
+    };
+    let mut store = RowStore::<PendingReply, PENDING_REPLIES>::new();
+    let slot = store.rows().put(3, reply.clone()).unwrap();
+    assert_eq!(store.get(slot), Some(&reply));
+    store.rows().take(slot).unwrap();
+    assert_eq!(store.get(slot), None, "answered once");
 }
 
 /// The limit that the documentation of [`Slot`] states.
