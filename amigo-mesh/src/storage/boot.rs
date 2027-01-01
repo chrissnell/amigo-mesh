@@ -1127,9 +1127,12 @@ where
                 }
                 _ => true,
             };
-            if has_record {
-                core = core.with(Key::Core(key));
-            }
+            // One that is not there would count as lost again at each start.
+            core = if has_record {
+                core.with(Key::Core(key))
+            } else {
+                core.without(Key::Core(key))
+            };
             if copies[2].rev().is_some() {
                 last_known_good = last_known_good.with(Key::Core(key));
             }

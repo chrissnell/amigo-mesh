@@ -37,6 +37,11 @@ impl KnownKinds {
     }
 
     #[must_use]
+    pub const fn without(self, key: Key) -> Self {
+        Self(self.0 & !Self::bit(key))
+    }
+
+    #[must_use]
     pub const fn and(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }

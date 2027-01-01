@@ -360,6 +360,29 @@ fn erased_core_a_is_not_first_start() {
     }
 }
 
+/// A format that names an identity by mistake is corrected. Otherwise each start would report it
+/// as lost.
+#[test]
+fn a_wrong_format_is_corrected() {
+    let mut flash = lived_in();
+    let bytes = read_raw(&mut flash, CORE_B, Key::Format).unwrap();
+    let Read::Found { value, rev } = read_format(&bytes) else {
+        panic!("no format");
+    };
+    let known = value.known.with(Key::Core(RELAY));
+    let mut buffer = [0; 64];
+    let bytes = encode_format(&FormatRecord { known }, rev, &mut buffer).unwrap();
+    with_store(&mut flash, CORE_B, |store| {
+        let key = Key::Format.number();
+        let _ = embassy_futures::block_on(store.save(key, bytes, &mut [0; 3100])).unwrap();
+    });
+    for _ in 0..2 {
+        restart(&mut flash, |node| {
+            assert_eq!(node.report, Report::default());
+        });
+    }
+}
+
 /// An older value must never win again, whenever it reappears.
 #[test]
 fn saves_get_a_higher_revision_than_any_copy() {
