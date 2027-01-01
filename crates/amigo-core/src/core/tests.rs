@@ -471,7 +471,7 @@ fn sleep_reserves_timestamps_past_its_end() {
 #[test]
 fn snapshot_brings_back_airtime_and_timestamps() {
     let mut node = Node::new(boot());
-    let (last, _) = node.with(|ctx| ctx.time.unique(ctx.now));
+    let (last, _) = node.with(|ctx| ctx.time.unique(ctx.now).unwrap());
     let mut sleep = empty_snapshot();
     let mut airtime = AirtimeSnapshot {
         bins: [0; AirtimeSnapshot::BINS],
@@ -680,6 +680,56 @@ fn peer_is_everything_that_its_key_stands_for() {
     assert!(!peer.is(PeerId::Contact(Slot::new(1, 3))));
     assert!(!peer.is(PeerId::Own(IdentitySlot::Relay)));
     assert_eq!(peer.ids().next(), Some(PeerId::Contact(contact)));
+}
+
+// ---- The clock at the start ----
+
+fn without_clock() -> BootState {
+    let mut state = boot();
+    state.time = None;
+    state
+}
+
+#[test]
+fn without_a_clock_no_timestamp_is_used_before_the_mark_is_saved() {
+    let mut node = Node::just_started(without_clock());
+    let old_mark = node.core.time.mark().time;
+    let unique = |node: &mut Node| node.with(|ctx| ctx.time.unique(ctx.now)).0;
+    let none = Err(FailReason::TimeUnknown);
+    assert_eq!(unique(&mut node), none);
+    let save = |actions: &[Action]| {
+        let found = actions.iter().find_map(|action| match *action {
+            Action::Persist { token, class, .. } => Some((token, class)),
+            _ => None,
+        });
+        let (token, class) = found.unwrap();
+        assert_eq!(class, PersistClass::Critical);
+        token
+    };
+    let token = save(&node.handle(Event::Tick));
+    assert_eq!(unique(&mut node), none);
+    let result = Err(PersistError::Flash);
+    node.handle(Event::Persisted { token, result });
+    assert_eq!(unique(&mut node), none);
+
+    // A clock that is set does not help: the next start could still begin at the old mark.
+    let time = EpochSecs(old_mark.0 + 5000);
+    let source = TimeSource::Gps;
+    node.handle(Event::TimeSet { time, source });
+    assert_eq!(unique(&mut node), none);
+
+    node.now += Duration::from_secs(600);
+    let token = save(&node.handle(Event::Tick));
+    let result = Ok(());
+    node.handle(Event::Persisted { token, result });
+    let first = unique(&mut node).unwrap();
+    assert!(first > old_mark && first < node.core.time.mark().time);
+}
+
+#[test]
+fn with_a_clock_timestamps_are_there_at_once() {
+    let mut node = Node::just_started(boot());
+    assert!(node.with(|ctx| ctx.time.unique(ctx.now)).0.is_ok());
 }
 
 // ---- Limits ----

@@ -7,7 +7,7 @@
 use amigo_radio::{Duration, Instant};
 
 use super::Ctx;
-use crate::event::{Action, Area, Note, PersistClass, PersistError, RecordKey};
+use crate::event::{Action, Area, FailReason, Note, PersistClass, PersistError, RecordKey};
 use crate::types::{ClockMark, EpochSecs, PersistOwner, PersistToken, TimeSource};
 
 /// With less time than this up to the mark, it is moved.
@@ -40,6 +40,8 @@ pub struct TimeState {
     mark: ClockMark,
     saving: Option<(PersistToken, ClockMark)>,
     retry: Option<Instant>,
+    /// No mark was saved yet since a start without a clock.
+    unsaved: bool,
     build: EpochSecs,
 }
 
@@ -63,6 +65,7 @@ impl TimeState {
             mark,
             saving: None,
             retry: None,
+            unsaved: clock.is_none(),
             build,
         }
     }
@@ -86,10 +89,16 @@ impl TimeState {
 
     /// A new timestamp for a packet, higher than all before. To be taken only for a packet that
     /// is sent, because each one can be a second ahead of the time (`MeshCore.h:119`).
-    pub fn unique(&mut self, now: Instant) -> EpochSecs {
+    ///
+    /// After a start without a clock, there is none until the first mark is saved. The time
+    /// began at the old mark, so a loss of power before that would make timestamps repeat.
+    pub fn unique(&mut self, now: Instant) -> Result<EpochSecs, FailReason> {
+        if self.unsaved {
+            return Err(FailReason::TimeUnknown);
+        }
         let next = EpochSecs(self.last.0.saturating_add(1));
         self.last = self.calendar(now).max(next);
-        self.last
+        Ok(self.last)
     }
 
     /// The newest timestamp that was given out.
@@ -176,8 +185,9 @@ pub(super) fn reserve(ctx: &mut Ctx<'_, '_>, for_time: Duration) {
     ctx.time.saving = Some((token, mark));
 }
 
-/// Sending goes on if the save fails: a node that falls silent is worse than one whose
-/// timestamps repeat after a loss of power. One action at most.
+/// If a later save fails, sending goes on: a node that falls silent is worse than one whose
+/// timestamps repeat after a loss of power. But see [`TimeState::unique`] for the first save.
+/// One action at most.
 pub(super) fn on_persisted(
     ctx: &mut Ctx<'_, '_>,
     token: PersistToken,
@@ -190,6 +200,7 @@ pub(super) fn on_persisted(
     if result.is_ok() {
         ctx.time.mark = mark;
         ctx.time.retry = None;
+        ctx.time.unsaved = false;
     } else {
         ctx.time.retry = Some(ctx.now + RETRY);
         ctx.out
@@ -222,6 +233,13 @@ mod tests {
         TimeState::new(clock, mark, None, BUILD, at(0))
     }
 
+    /// A start without a clock, after its first mark is saved.
+    fn restarted(mark: u32) -> TimeState {
+        let mut time = clock(None, mark);
+        time.unsaved = false;
+        time
+    }
+
     #[test]
     fn without_a_clock_time_starts_at_the_mark() {
         let time = clock(None, BUILD.0 + 5000);
@@ -232,14 +250,14 @@ mod tests {
 
     #[test]
     fn timestamps_rise_when_the_time_goes_back() {
-        let mut time = clock(None, BUILD.0 + 5000);
-        let first = time.unique(at(1));
-        let second = time.unique(at(1));
+        let mut time = restarted(BUILD.0 + 5000);
+        let first = time.unique(at(1)).unwrap();
+        let second = time.unique(at(1)).unwrap();
         assert!(second > first);
         time.set(EpochSecs(BUILD.0 + 10), TimeSource::Gps, at(2))
             .unwrap();
         assert_eq!(time.calendar(at(2)), EpochSecs(BUILD.0 + 10));
-        assert_eq!(time.unique(at(2)), EpochSecs(second.0 + 1));
+        assert_eq!(time.unique(at(2)), Ok(EpochSecs(second.0 + 1)));
         assert!(time.steady(at(3)) > second);
     }
 
@@ -266,18 +284,18 @@ mod tests {
         assert!(clock(known, BUILD.0 + 500).next_deadline() <= Some(at(0)));
         // Many timestamps in a short time can also use it up.
         let mut time = clock(known, BUILD.0 + 602);
-        time.unique(at(0));
+        time.unique(at(0)).unwrap();
         assert_eq!(time.next_deadline(), Some(at(2)));
-        time.unique(at(0));
+        time.unique(at(0)).unwrap();
         assert_eq!(time.next_deadline(), Some(at(0)));
     }
 
     #[test]
     fn lowered_mark_allows_earlier_timestamps() {
-        let mut time = clock(None, BUILD.0 + 1_000_000);
-        time.unique(at(0));
+        let mut time = restarted(BUILD.0 + 1_000_000);
+        time.unique(at(0)).unwrap();
         time.lower_mark(at(5));
-        assert_eq!(time.unique(at(5)), EpochSecs(BUILD.0 + 1));
+        assert_eq!(time.unique(at(5)), Ok(EpochSecs(BUILD.0 + 1)));
         assert!(time.next_deadline() <= Some(at(5)));
     }
 }
