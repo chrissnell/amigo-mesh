@@ -104,9 +104,10 @@ impl<'r> Clients<'r> {
 
     /// The row for a login with a valid password. `shared` means that of guests or readers.
     ///
-    /// A new row has `permissions`, and all its times are 0. A known client stays as it is: the
-    /// caller first checks the time of the login, and a shared password must not change a row
-    /// with rights of its own (`simple_repeater/MyMesh.cpp:128-140`).
+    /// A new row has `permissions` at once, and all its times are 0. So do not ask for an unknown
+    /// sender if the time of its login is 0, which is refused as old. A known client stays as it
+    /// is: the caller first checks the time of the login, and a shared password must not change a
+    /// row with rights of its own (`simple_repeater/MyMesh.cpp:128-140`).
     ///
     /// If the table is full, guests and shared logins go first, then others without admin rights,
     /// each time the one that was active longest ago. A shared login never removes one with rights

@@ -361,8 +361,10 @@ fn client_eviction_matches_stock() {
                     } else {
                         Permissions(random.below(2) as u8)
                     };
-                    let accepted = stock.client_put(&key.0, permissions.0, !admin);
-                    let placed = clients.login(RELAY, &key, permissions, !admin);
+                    // Also without a shared password, which leaves a row without rights.
+                    let shared = !admin && random.below(4) > 0;
+                    let accepted = stock.client_put(&key.0, permissions.0, shared);
+                    let placed = clients.login(RELAY, &key, permissions, shared);
                     assert_eq!(placed.is_ok(), accepted, "{at}");
                     if let Ok(placed) = &placed {
                         active(&mut clients, placed.slot(), now);
