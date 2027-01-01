@@ -597,7 +597,7 @@ fn op() -> impl Strategy<Value = Op> {
 fn random_edits_match_stock() {
     let stock = std::cell::RefCell::new(stock());
     let most = std::cell::Cell::new(0);
-    proptest!(|(ops in proptest::collection::vec(op(), 0..120))| {
+    proptest!(|(ops in proptest::collection::vec(op(), 0..300))| {
         let stock = &mut *stock.borrow_mut();
         stock.region_reset();
         let mut table = Table::<SIZE>::new();
