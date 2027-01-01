@@ -39,9 +39,10 @@ fn stock_pair(stock: &Functions, rng: &ChaCha20Rng) -> amigo_stock::KeyPair {
 
 /// Also shows that the public key in use is the one of the private key.
 #[test]
-fn created_keys_and_signatures_match_stock() {
+fn created_keys_signatures_and_secrets_match_stock() {
     let (stock, mut rng) = (stock(), rng(1));
-    for n in 0..100_usize {
+    let other = new_keys(&mut rng);
+    for n in 0..=255_u8 {
         let pair = stock_pair(&stock, &rng);
         let Some(keys) = IdentityKeys::try_create(&mut rng, None) else {
             assert!(matches!(pair.public[0], 0x00 | 0xFF));
@@ -51,7 +52,13 @@ fn created_keys_and_signatures_match_stock() {
         assert_eq!(keys.public().0, pair.public);
         assert!(stock.key_valid(keys.reveal_private()));
 
-        let message = vec![n as u8; n];
+        let secret = keys.exchange(other.public()).unwrap();
+        assert_eq!(
+            secret.0,
+            stock.shared_secret(&pair.private, &other.public().0)
+        );
+
+        let message = vec![n; usize::from(n)];
         let signature = keys.sign(&[&message]);
         assert_eq!(signature.0, stock.sign(&pair.private, &message));
         assert!(stock.verify(&pair.public, &message, &signature.0));
