@@ -1,0 +1,9 @@
+error[E0502]: cannot borrow `*core` as mutable because it is also borrowed as immutable
+  --> tests/compile_fail/frame_kept_by_caller.rs:9:5
+   |
+ 8 |     let frame = core.frame(slot);
+   |                 ---- immutable borrow occurs here
+ 9 |     core.handle(now, Event::Tick, out);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ mutable borrow occurs here
+10 |     println!("{frame:?}");
+   |                ----- immutable borrow later used here
