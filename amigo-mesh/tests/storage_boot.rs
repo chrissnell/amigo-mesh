@@ -1070,6 +1070,35 @@ fn clock_never_repeats() {
     }
 }
 
+/// A save may be lost if the copies differ, or if there is only one.
+#[test]
+fn an_uncertain_clock_starts_one_block_later() {
+    let flash = lived_in();
+    let mark = EpochSecs(BUILD_TIME.0 + 3000);
+    let clock = ClockMark {
+        time: mark,
+        source: TimeSource::Operator,
+    };
+    let mut buffer = [0; 64];
+    let newer = encode_clock_mark(clock, 100, &mut buffer).unwrap();
+    for other in [None, Some(&GARBAGE[..])] {
+        for (area, twin) in [(CORE_A, CORE_B), (CORE_B, CORE_A)] {
+            let mut flash = flash.clone();
+            write_raw(&mut flash, area, RecordKey::ClockMark, newer);
+            if let Some(bytes) = other {
+                write_raw(&mut flash, twin, RecordKey::ClockMark, bytes);
+            }
+            // Once, and not again at the next start.
+            for _ in 0..2 {
+                restart(&mut flash, |node| {
+                    let time = node.boot.clock_mark.time;
+                    assert_eq!(time, EpochSecs(mark.0 + BLOCK));
+                });
+            }
+        }
+    }
+}
+
 #[test]
 fn a_clock_that_was_set_back_stays_back() {
     let mut flash = lived_in();
