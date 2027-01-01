@@ -732,3 +732,6 @@ fn is_valid_advert(ctx: &mut Ctx<'_, '_>, row: &RxRow) -> bool {
     let message = hash_input::advert_message(&advert.key, advert.timestamp, advert.app_data());
     message.is_ok_and(|message| is_signed(&advert.key, &[message.as_slice()], &advert.signature))
 }
+
+#[cfg(test)]
+mod tests;

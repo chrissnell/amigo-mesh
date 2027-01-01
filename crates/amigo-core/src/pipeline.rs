@@ -11,12 +11,14 @@
 //!    [`server`](crate::server) leaves is neither confirmed nor delivered, as in MeshCore.
 //! 4. It is relayed, if it still has to be.
 //!
-//! An advert goes to [`advert::on_advert`](crate::advert::on_advert) instead of 2 and 3.
+//! An advert goes to [`advert::on_advert`](crate::advert::on_advert) instead of 1 to 3. Only that
+//! knows whether it is newer than the last one, so it calls
+//! [`mailbox::on_heard`](crate::mailbox::on_heard) itself.
 
 use amigo_proto::{
-    Ack, Addressed, Advert, Anon, Control, Group, GroupData, GroupText, Multipart, Packet,
-    PacketHash, PathHashSize, PathReturn, PayloadType, PlainBuf, PublicKey, SharedSecret, Text,
-    Trace, TransportCode, build::PathExtra, hash_input,
+    Ack, AckCode, Addressed, Advert, Anon, Control, Group, GroupData, GroupText, Multipart,
+    NodeHash, Packet, PacketHash, PathHashSize, PathReturn, PayloadType, PlainBuf, PublicKey,
+    SharedSecret, Text, Trace, TransportCode, build::PathExtra, hash_input,
 };
 use amigo_radio::airtime::time_on_air;
 use amigo_radio::{Db, Dbm, Duration};
@@ -34,13 +36,14 @@ use crate::jobs::{self, Check, HeldId};
 use crate::path::PathReply;
 use crate::reply::{self, Sending, Way};
 use crate::sched::count_drop;
-use crate::settings::UsbLog;
+use crate::settings::{RelayMode, UsbLog};
 use crate::tables::{PeerMatch, peers};
 use crate::timing::{rx_delay, score};
 use crate::types::{
-    ChannelId, DropReason, IdentitySlot, Link, PeerId, RxRow, RxWait, SeenState, TxExpects, TxOwner,
+    ChannelId, DropReason, IdentityKeys, IdentitySlot, Link, PeerId, RxRow, RxWait, SeenState,
+    TxExpects, TxOwner,
 };
-use crate::{ack, advert, app, mailbox, neighbour, path, relay, send, server, trace};
+use crate::{ack, advert, app, mailbox, neighbour, path, relay, roles, send, server, trace};
 
 /// Before the path that we took is told to the other node (`Mesh.cpp:177`).
 const RECIPROCAL_DELAY: Duration = Duration::from_millis(500);
@@ -288,9 +291,7 @@ fn direct_trace(ctx: &mut Ctx<'_, '_>, rx: &Rx<'_>, packet: &Packet<'_>) -> Resu
 /// can be a later hop of it too.
 fn direct(ctx: &mut Ctx<'_, '_>, rx: &mut Rx<'_>, packet: &Packet<'_>, turn: Turn<'_>) -> Result {
     let ours = match Ack::parse(packet.payload) {
-        Ok(ack) if packet.payload_type == PayloadType::Ack => {
-            hook!(ctx, FEW_ACTIONS, ack::on_ack(rx, ack.code)) == Handled::Yes
-        }
+        Ok(ack) if packet.payload_type == PayloadType::Ack => on_ack(ctx, rx, ack.code),
         _ => false,
     };
     if ours {
@@ -344,7 +345,7 @@ fn last_hop_to_endpoint(
         }
         _ => return Ok(None),
     };
-    let to = to.ok().and_then(|hash| ctx.cfg.ids().find(hash));
+    let to = to.ok().and_then(|hash| find(ctx, hash));
     if to != Some(IdentitySlot::Endpoint) {
         return Ok(None);
     }
@@ -365,8 +366,23 @@ fn relay_once(ctx: &mut Ctx<'_, '_>, rx: &Rx<'_>, packet: &Packet<'_>) -> Result
 }
 
 fn is_relay(ctx: &Ctx<'_, '_>, hash: &[u8]) -> bool {
-    let keys = ctx.cfg.ids().get(IdentitySlot::Relay);
+    let keys = identity(ctx, IdentitySlot::Relay);
     keys.is_some_and(|keys| keys.public().starts_with(hash))
+}
+
+/// The keys of an identity that takes part. A disabled relay identity does not, as if there were
+/// none.
+fn identity<'c>(ctx: &'c Ctx<'_, '_>, slot: IdentitySlot) -> Option<&'c IdentityKeys> {
+    let mode = || roles::relay_mode(&ctx.m.roles, ctx.cfg.settings());
+    if slot == IdentitySlot::Relay && mode() == RelayMode::Disabled {
+        return None;
+    }
+    ctx.cfg.ids().get(slot)
+}
+
+fn find(ctx: &Ctx<'_, '_>, hash: NodeHash) -> Option<IdentitySlot> {
+    let slot = ctx.cfg.ids().find(hash)?;
+    identity(ctx, slot).map(|_| slot)
 }
 
 // ---- Copies ----
@@ -441,11 +457,11 @@ fn here(ctx: &mut Ctx<'_, '_>, rx: &mut Rx<'_>, packet: &Packet<'_>, turn: Turn<
         PayloadType::Ack => acknowledgement(ctx, rx, packet),
         PayloadType::Path | PayloadType::Req | PayloadType::Response | PayloadType::TxtMsg => {
             let view = Addressed::parse(packet.payload).map_err(|_| DropReason::Malformed)?;
-            to_one(ctx, rx, packet, turn, ctx.cfg.ids().find(view.to))
+            to_one(ctx, rx, packet, turn, find(ctx, view.to))
         }
         PayloadType::AnonReq => {
             let view = Anon::parse(packet.payload).map_err(|_| DropReason::Malformed)?;
-            to_one(ctx, rx, packet, turn, ctx.cfg.ids().find(view.to))
+            to_one(ctx, rx, packet, turn, find(ctx, view.to))
         }
         PayloadType::GrpTxt | PayloadType::GrpData => group(ctx, rx, packet),
         PayloadType::Advert => advert(ctx, rx, packet, turn),
@@ -467,10 +483,19 @@ fn acknowledgement(ctx: &mut Ctx<'_, '_>, rx: &Rx<'_>, packet: &Packet<'_>) -> R
         return Ok(fate);
     }
     mark(ctx, rx, SeenState::Handled);
-    match hook!(ctx, FEW_ACTIONS, ack::on_ack(rx, ack.code)) {
-        Handled::Yes => Ok(Fate::Heard),
-        Handled::No => route(ctx, rx, packet),
+    if on_ack(ctx, rx, ack.code) {
+        Ok(Fate::Heard)
+    } else {
+        route(ctx, rx, packet)
     }
+}
+
+/// Whether the acknowledgement was for us.
+fn on_ack(ctx: &mut Ctx<'_, '_>, rx: &Rx<'_>, code: AckCode) -> bool {
+    let handled = hook!(ctx, FEW_ACTIONS, ack::on_ack(rx, code));
+    #[cfg(test)]
+    let handled = tests::expected(code).unwrap_or(handled);
+    handled == Handled::Yes
 }
 
 /// Only acknowledgements come in several parts, and never by a flood, so these are not relayed
@@ -488,9 +513,10 @@ fn multipart(ctx: &mut Ctx<'_, '_>, rx: &Rx<'_>, packet: &Packet<'_>) -> Result 
     let hash = packet_hash(&hash);
     check_new(ctx, rx, &hash)?;
     ctx.seen.mark(&hash, SeenState::Handled, ctx.now);
-    match hook!(ctx, FEW_ACTIONS, ack::on_ack(rx, ack.code)) {
-        Handled::Yes => Ok(Fate::Heard),
-        Handled::No => Err(DropReason::NotForUs),
+    if on_ack(ctx, rx, ack.code) {
+        Ok(Fate::Heard)
+    } else {
+        Err(DropReason::NotForUs)
     }
 }
 
@@ -589,7 +615,6 @@ fn advert(ctx: &mut Ctx<'_, '_>, rx: &Rx<'_>, packet: &Packet<'_>, turn: Turn<'_
         }
     }
     mark(ctx, rx, SeenState::Handled);
-    hook!(ctx, 0, mailbox::on_heard(&advert.key));
     hook!(ctx, HOOK_ACTIONS, advert::on_advert(rx, &advert));
     // It was good for something, even if it goes no further.
     Ok(route(ctx, rx, packet).unwrap_or(Fate::Heard))
@@ -662,15 +687,13 @@ fn find_sender(
     after: Option<PeerId>,
     plain: &mut PlainBuf,
 ) -> Found {
-    let ids = ctx.cfg.ids();
     let other = other(to);
-    let own = ids
-        .get(other)
+    let own = identity(ctx, other)
         .filter(|keys| keys.public().node_hash() == view.from)
         .map(|keys| PeerMatch {
             id: PeerId::Own(other),
             key: keys.public(),
-            secret: ids.pair_secret(),
+            secret: ctx.cfg.ids().pair_secret(),
         });
     let mut asked = after.is_some();
     let mut missing = None;
@@ -702,7 +725,7 @@ const fn other(slot: IdentitySlot) -> IdentitySlot {
 /// Everything that the owner of this key is to one of our identities.
 fn peer(ctx: &Ctx<'_, '_>, to: IdentitySlot, key: PublicKey) -> Peer {
     let other = other(to);
-    let own = ctx.cfg.ids().get(other);
+    let own = identity(ctx, other);
     Peer {
         key,
         contact: (to == IdentitySlot::Endpoint)
@@ -861,7 +884,7 @@ pub(crate) fn reopen<T>(
     let packet = Packet::parse(arrival.frame).ok()?;
     let view = Addressed::parse(packet.payload).ok()?;
     let mut rx = arrival.facts(ctx, &packet);
-    let to = ctx.cfg.ids().find(view.to)?;
+    let to = find(ctx, view.to)?;
     rx.to = Some(to);
     let mut plain = PlainBuf::new();
     let Found::Sender(key) = find_sender(ctx, to, &view, None, &mut plain) else {
@@ -877,4 +900,4 @@ pub(crate) fn reopen<T>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

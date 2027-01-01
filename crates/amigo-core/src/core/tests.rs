@@ -1078,6 +1078,163 @@ proptest! {
     }
 }
 
+/// What can happen to a node that relays and sends.
+#[derive(Clone, Debug)]
+enum Step {
+    Hear {
+        direct: bool,
+        kind: u8,
+        own: bool,
+        payload: Vec<u8>,
+    },
+    Queue {
+        own: bool,
+        priority: u8,
+    },
+    /// The answer of the radio: sent, failed or busy. Or none, and then it comes too late.
+    Result(u8),
+    Wait(u32),
+    Work,
+    Power(u8),
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    let payload = prop::collection::vec(any::<u8>(), 0..60);
+    prop_oneof![
+        4 => (any::<bool>(), 0..16_u8, any::<bool>(), payload)
+            .prop_map(|(direct, kind, own, payload)| Step::Hear { direct, kind, own, payload }),
+        2 => (any::<bool>(), 0..6_u8).prop_map(|(own, priority)| Step::Queue { own, priority }),
+        6 => (0..8_u8).prop_map(Step::Result),
+        3 => (0..30_000_u32).prop_map(Step::Wait),
+        1 => Just(Step::Work),
+        1 => (0..8_u8).prop_map(Step::Power),
+    ]
+}
+
+proptest! {
+    /// Whatever happens, the radio has one frame at a time, each has one result that counts, and
+    /// the node never waits for something that does not come.
+    #[test]
+    fn any_events_give_one_result_for_each_transmission(
+        steps in prop::collection::vec(step(), 1..120),
+        limit in prop::option::of(0..3_u16),
+    ) {
+        let mut state = relaying();
+        if let Some(limit) = limit {
+            state.settings.legal_limit = crate::settings::LegalLimit::PerMille(limit);
+        }
+        let mut node = Node::new(state);
+        let us = node.core.public_key(IdentitySlot::Relay).unwrap().0[0];
+        let mut on_air: Option<TxToken> = None;
+        let (mut asked, mut ended, mut busy, mut late) = (0_u32, 0_u32, 0_u32, 0_u32);
+        for step in steps {
+            let mut old = None;
+            let lost = node.core.status().counters.lost_results;
+            let actions = match step {
+                Step::Hear { direct, kind, own, payload } => {
+                    let header = kind << 2 | if direct { 2 } else { 1 };
+                    let hop = if own { us } else { !us };
+                    let frame = [&[header, 1, hop][..], &payload].concat();
+                    node.hear(&frame)
+                }
+                Step::Queue { own, priority } => {
+                    let row = TxRow {
+                        owner: if own { TxOwner::Reply } else { TxOwner::Relay },
+                        priority,
+                        ..outgoing(&[0x0E, 0, 1, 2, 3, 4])
+                    };
+                    let _ = node.with(|ctx| sched::queue(ctx, row));
+                    node.handle(Event::Tick)
+                }
+                Step::Result(answer) => {
+                    let (token, event): (_, fn(TxToken) -> Event<'static>) = match answer {
+                        0..4 => (on_air.take(), Event::TxDone),
+                        4 => (on_air.take(), Event::TxFailed),
+                        5 => {
+                            busy += u32::from(on_air.is_some());
+                            (on_air.take(), Event::ChannelBusy)
+                        }
+                        _ => {
+                            late += 1;
+                            (Some(TxToken(u32::MAX)), Event::TxDone)
+                        }
+                    };
+                    let Some(token) = token else { continue };
+                    if answer < 5 {
+                        ended += 1;
+                    }
+                    old = (answer < 6).then_some(token);
+                    node.handle(event(token))
+                }
+                Step::Wait(millis) => {
+                    node.pass(Duration::from_millis(millis.into()));
+                    node.handle(Event::Tick)
+                }
+                Step::Work => {
+                    let before = node.core.key_operations();
+                    node.core.work(node.now, &mut node.out);
+                    prop_assert!(node.core.key_operations() - before <= 1);
+                    node.take_actions()
+                }
+                Step::Power(0) => node.handle(Event::Power(PowerState::NoTransmit)),
+                Step::Power(_) => node.handle(Event::Power(PowerState::Normal)),
+            };
+            // A frame whose result was lost does not count as on air any more.
+            if node.core.status().counters.lost_results > lost {
+                prop_assert!(on_air.take().is_some());
+                ended += 1;
+            }
+            if let Some((token, frame)) = node.transmitted(&actions) {
+                prop_assert_eq!(on_air, None);
+                prop_assert!(!frame.is_empty());
+                on_air = Some(token);
+                asked += 1;
+            }
+            // The same result again changes nothing.
+            if let Some(token) = old {
+                late += 1;
+                let actions = node.handle(Event::TxDone(token));
+                if let Some((token, _)) = node.transmitted(&actions) {
+                    prop_assert_eq!(on_air, None);
+                    on_air = Some(token);
+                    asked += 1;
+                }
+            }
+            let counters = node.core.status().counters;
+            prop_assert_eq!(asked, ended + busy + u32::from(on_air.is_some()));
+            prop_assert_eq!(counters.late_tokens, late);
+            for (table, used, all) in node.core.tables() {
+                prop_assert!(used <= all, "{}", table);
+            }
+        }
+
+        // Left alone, it sends or ends everything.
+        node.handle(Event::Power(PowerState::Normal));
+        let end = node.now + Duration::from_secs(2 * 3600);
+        for _ in 0..2000 {
+            if let Some(token) = on_air.take() {
+                let actions = node.handle(Event::TxDone(token));
+                on_air = node.transmitted(&actions).map(|(token, _)| token);
+                continue;
+            }
+            if node.core.work(node.now, &mut node.out) {
+                let actions = node.take_actions();
+                on_air = node.transmitted(&actions).map(|(token, _)| token);
+                continue;
+            }
+            match node.core.next_deadline() {
+                Some(due) if due <= end => node.now = node.now.max(due),
+                _ => break,
+            }
+            let actions = node.handle(Event::Tick);
+            on_air = node.transmitted(&actions).map(|(token, _)| token);
+        }
+        prop_assert_eq!(node.core.status().queue, 0);
+        let held = node.core.tables()[1];
+        prop_assert_eq!(held.1, 0);
+    }
+}
+
 /// The chip has 10 KB for all that is not in the tables. Here, where an address has 8 bytes,
 /// it is a little more than there.
 #[test]
