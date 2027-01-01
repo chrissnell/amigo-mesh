@@ -75,7 +75,7 @@ enum Admin {
 }
 
 impl Filter {
-    /// Texts, to this node and in all its channels.
+    /// Texts, to this node, in its channels and from rooms.
     ///
     /// The node confirms a text that is sent to it only if an application receives such texts.
     pub const fn text() -> Self {
@@ -114,7 +114,7 @@ impl Filter {
 }
 
 impl<M> Filter<M> {
-    /// Only what this contact sends to us.
+    /// Only what this contact sends to us. If it is a room, this is what its members write.
     pub fn contact(mut self, key: PublicKey) -> Self {
         self.rule.contact = Some(key);
         self
@@ -212,8 +212,8 @@ impl Rule {
             Some(Addressed::ToChannel) => message.channel.is_some(),
         };
         let from = match message.from {
-            From::Node(key) => Some(key),
-            _ => None,
+            From::Node(key) | From::Room(key, _) => Some(key),
+            From::Claimed | From::Unknown => None,
         };
         addressed
             && self.kind == message.kind
@@ -262,6 +262,7 @@ pub(crate) struct Received {
 #[derive(Clone, Copy)]
 enum From {
     Node(PublicKey),
+    Room(PublicKey, [u8; 4]),
     Claimed,
     Unknown,
 }
@@ -272,6 +273,13 @@ enum From {
 pub enum Sender<'a> {
     /// The node with this key.
     Node(PublicKey),
+    /// Somebody who wrote this in a room, which is a node that passes texts on to its members.
+    Room {
+        /// The key of the room. A text to it is for all its members.
+        room: PublicKey,
+        /// The start of the key of who wrote it. Only the room can know if that is true.
+        author: [u8; 4],
+    },
     /// Somebody in a channel, who calls himself this. **Anybody in the channel can write any
     /// name.**
     Claimed(&'a str),
@@ -283,6 +291,11 @@ impl fmt::Debug for Sender<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Node(key) => f.debug_tuple("Node").field(key).finish(),
+            Self::Room { room, author } => f
+                .debug_struct("Room")
+                .field("room", room)
+                .field("author", author)
+                .finish(),
             Self::Claimed(name) => write!(f, "Claimed({} bytes)", name.len()),
             Self::Unknown => f.write_str("Unknown"),
         }
@@ -340,6 +353,7 @@ impl Message {
     pub fn sender(&self) -> Sender<'_> {
         match self.received.from {
             From::Node(key) => Sender::Node(key),
+            From::Room(room, author) => Sender::Room { room, author },
             From::Claimed => Sender::Claimed(readable(self.parts().0)),
             From::Unknown => Sender::Unknown,
         }
@@ -416,7 +430,7 @@ impl Received {
     )]
     pub(crate) fn from_core(delivery: &Delivery<'_>) -> Option<Self> {
         let (kind, bytes) = match delivery.body {
-            DeliveryBody::Text(text) => (Kind::Text, text),
+            DeliveryBody::Text(text) | DeliveryBody::RoomText { text, .. } => (Kind::Text, text),
             DeliveryBody::Port { port, bytes }
             | DeliveryBody::ChannelData {
                 port: Some(port),
@@ -432,7 +446,11 @@ impl Received {
         };
         let (from, name): (_, &[u8]) = match delivery.from {
             CoreSender::Contact(_, key) | CoreSender::Client(_, key) | CoreSender::Own(_, key) => {
-                (From::Node(key), &[])
+                let from = match delivery.body {
+                    DeliveryBody::RoomText { author, .. } => From::Room(key, author),
+                    _ => From::Node(key),
+                };
+                (from, &[])
             }
             CoreSender::Claimed(name) => (From::Claimed, name),
             CoreSender::Unknown => (From::Unknown, &[]),

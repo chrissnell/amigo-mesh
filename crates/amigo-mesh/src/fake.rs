@@ -154,6 +154,8 @@ pub struct Incoming {
     signed: bool,
     admin_session: bool,
     reply_limit: Option<u8>,
+    /// The start of the key of who wrote it, if the sender is a room.
+    author: Option<[u8; 4]>,
     bytes: Vec<u8>,
 }
 
@@ -175,12 +177,22 @@ impl Incoming {
             signed: false,
             admin_session: false,
             reply_limit: None,
+            author: None,
             bytes: bytes.to_owned(),
         }
     }
 
     pub fn text(from: PublicKey, text: &str) -> Self {
         Self::new(From::Node(from), text.as_bytes())
+    }
+
+    /// A text that `author` wrote in a room.
+    pub fn room_text(room: PublicKey, author: PublicKey, text: &str) -> Self {
+        let [a, b, c, d, ..] = author.0;
+        Self {
+            author: Some([a, b, c, d]),
+            ..Self::text(room, text)
+        }
     }
 
     /// A text in a channel, from somebody who calls himself `name`.
@@ -259,7 +271,13 @@ impl Incoming {
             ),
         };
         let body = match (addressing, self.port, self.data_type) {
-            (_, None, None) => DeliveryBody::Text(bytes),
+            (_, None, None) => match self.author {
+                Some(author) => DeliveryBody::RoomText {
+                    author,
+                    text: bytes,
+                },
+                None => DeliveryBody::Text(bytes),
+            },
             (Addressing::Direct, Some(port), _) => DeliveryBody::Port { port, bytes },
             (_, port, data_type) => DeliveryBody::ChannelData {
                 data_type: data_type.unwrap_or_default(),

@@ -285,6 +285,22 @@ fn text_is_confirmed_only_if_somebody_reads_it() {
 }
 
 #[test]
+fn text_from_a_room_names_the_room_and_its_author() {
+    let mut fake = fake();
+    let room = PublicKey([0xD4; 32]);
+    let mut texts = fake.mesh().subscribe(Filter::text()).unwrap();
+    let mut of_room = fake.mesh().subscribe(Filter::text().contact(room)).unwrap();
+    let text = Incoming::room_text(room, ANN, "hello all");
+    assert_eq!(fake.receive(text), SenderSees::Delivered);
+    for queue in [&mut texts, &mut of_room] {
+        let message = queue.try_next().unwrap();
+        let author = [0xA1; 4];
+        assert_eq!(message.sender(), Sender::Room { room, author });
+        assert_eq!((message.text(), message.channel()), ("hello all", None));
+    }
+}
+
+#[test]
 fn bytes_that_are_no_text_do_no_harm() {
     let mut fake = fake();
     let mut all = fake.mesh().subscribe(Filter::port(PORT)).unwrap();
