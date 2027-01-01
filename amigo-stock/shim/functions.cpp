@@ -4,6 +4,7 @@
 #include <SPIFFS.h>
 #include <helpers/AdvertDataHelpers.h>
 #include <helpers/BaseChatMesh.h>
+#include <helpers/ClientACL.h>
 #include <helpers/RegionMap.h>
 #include <helpers/RoutingPolicy.h>
 #include <helpers/SimpleMeshTables.h>
@@ -132,6 +133,26 @@ struct Regions {
 };
 std::unique_ptr<Regions> regions(new Regions);
 int id_of(const RegionEntry* r) { return r ? r->id : -1; }
+
+std::unique_ptr<ClientACL> clients(new ClientACL);
+// v1.18.0 does not know shared logins. There the second of each pair is used, because the first does not compile.
+template <class Table>
+auto put_client(Table& t, const mesh::Identity& id, uint8_t permissions, bool shared, int)
+    -> decltype(t.putClient(id, permissions, shared)) {
+  return t.putClient(id, permissions, shared);
+}
+template <class Table>
+ClientInfo* put_client(Table& t, const mesh::Identity& id, uint8_t permissions, bool, long) {
+  return t.putClient(id, permissions);
+}
+template <class Client>
+auto shared_login(const Client& c, int) -> decltype(c.shared_login) {
+  return c.shared_login;
+}
+template <class Client>
+bool shared_login(const Client&, long) {
+  return false;
+}
 
 // A repeater, for the functions that depend on its settings.
 struct Script : mesh::RNG {
@@ -387,6 +408,28 @@ API int sn_fn_reply_route(int by_flood, int have_supplied_path, int have_out_pat
 }
 API int sn_fn_reply_scope(int request_scope_known, int request_unscoped_flood, int default_scope_known) {
   return mesh::chooseReplyScope(request_scope_known, request_unscoped_flood, default_scope_known);
+}
+
+API void sn_fn_clients_reset() { clients.reset(new ClientACL); }
+API int sn_fn_client_put(const uint8_t key[32], uint8_t permissions, int shared_login) {
+  return put_client(*clients, mesh::Identity(key), permissions, shared_login, 0) != nullptr;
+}
+API int sn_fn_client_set_activity(const uint8_t key[32], uint32_t time) {
+  ClientInfo* client = clients->getClient(key, PUB_KEY_SIZE);
+  if (client) client->last_activity = time;
+  return client != nullptr;
+}
+API int sn_fn_client_set_permissions(const uint8_t* key, size_t key_n, uint8_t permissions) {
+  return clients->applyPermissions(mesh::LocalIdentity(), key, (int)key_n, permissions);
+}
+API int sn_fn_client_get(int index, sn_fn_client* out) {
+  if (index < 0 || index >= clients->getNumClients()) return 0;
+  const ClientInfo* client = clients->getClientByIdx(index);
+  memcpy(out->key, client->id.pub_key, PUB_KEY_SIZE);
+  out->permissions = client->permissions;
+  out->shared_login = shared_login(*client, 0);
+  out->last_activity = client->last_activity;
+  return 1;
 }
 
 API void sn_fn_set_radio(float bw_khz, uint8_t sf, uint8_t cr) {

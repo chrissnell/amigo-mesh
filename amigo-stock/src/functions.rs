@@ -2,7 +2,7 @@
 
 use std::ffi::{CString, c_char, c_int};
 
-use crate::api::{FunctionApi, RawPacketSpec};
+use crate::api::{FunctionApi, RawClient, RawPacketSpec};
 use crate::library::{Lease, find};
 use crate::{Error, Version, build};
 
@@ -11,8 +11,8 @@ const MAX_PAYLOAD: usize = 184;
 
 /// A loaded copy of the function library.
 ///
-/// Most functions depend only on their arguments. The region table, the radio settings, the noise floor and
-/// the receive activity are state of this copy.
+/// Most functions depend only on their arguments. The region table, the clients, the radio settings, the
+/// noise floor and the receive activity are state of this copy.
 ///
 /// Inputs longer than any packet can hold panic, because they are mistakes in the test.
 pub struct Functions {
@@ -24,6 +24,17 @@ pub struct Functions {
 pub struct KeyPair {
     pub public: [u8; 32],
     pub private: [u8; 64],
+}
+
+/// A row of `ClientACL`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Client {
+    pub key: [u8; 32],
+    pub permissions: u8,
+    /// Logged in with the guest or read-only password. Always false in v1.18.0, which does not
+    /// keep these apart.
+    pub shared_login: bool,
+    pub last_activity: u32,
 }
 
 /// Limits of a repeater on the hops of floods.
@@ -526,6 +537,50 @@ impl Functions {
             1 => ReplyScope::Default,
             _ => ReplyScope::None,
         }
+    }
+
+    // Clients.
+
+    pub fn clients_reset(&mut self) {
+        // SAFETY: see above.
+        unsafe { (self.api.clients_reset)() }
+    }
+
+    /// `ClientACL::putClient`. A known client stays as it is, and a new one has activity 0. False if the
+    /// table is full.
+    pub fn client_put(&mut self, key: &[u8; 32], permissions: u8, shared_login: bool) -> bool {
+        // SAFETY: see above.
+        unsafe { (self.api.client_put)(key.as_ptr(), permissions, shared_login.into()) != 0 }
+    }
+
+    /// What a login or a request does with the time. False if the client is unknown.
+    pub fn client_set_activity(&mut self, key: &[u8; 32], time: u32) -> bool {
+        // SAFETY: see above.
+        unsafe { (self.api.client_set_activity)(key.as_ptr(), time) != 0 }
+    }
+
+    /// `ClientACL::applyPermissions`, the command `setperm`. The start of the key is enough to remove a
+    /// client.
+    pub fn client_set_permissions(&mut self, key: &[u8], permissions: u8) -> bool {
+        assert!(key.len() <= 32);
+        // SAFETY: see above.
+        unsafe { (self.api.client_set_permissions)(key.as_ptr(), key.len(), permissions) != 0 }
+    }
+
+    /// All clients, in stock's order.
+    pub fn clients(&self) -> Vec<Client> {
+        let row = |index| {
+            let mut raw = RawClient::default();
+            // SAFETY: see above.
+            let found = unsafe { (self.api.client_get)(index, &mut raw) } != 0;
+            found.then_some(Client {
+                key: raw.key,
+                permissions: raw.permissions,
+                shared_login: raw.shared_login != 0,
+                last_activity: raw.last_activity,
+            })
+        };
+        (0..).map_while(row).collect()
     }
 
     // Radio timing.
