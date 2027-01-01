@@ -81,7 +81,8 @@ struct LinkState {
     /// Nothing is sent before this has **passed** (`Dispatcher.cpp:288`).
     next_tx: Option<Instant>,
     busy_since: Option<Instant>,
-    /// When the legal limit allows the first of the packets that it holds back.
+    /// When the legal limit allows the first of the packets that it holds back. `None` if it was
+    /// not asked for all of them since something has changed.
     allowed_at: Option<Instant>,
     /// Why nothing at all may be sent.
     closed: Option<FailReason>,
@@ -180,14 +181,16 @@ impl<'r> Outgoing<'r> {
         if link.closed.is_some() {
             return Some(not_before);
         }
-        if let Some(since) = blocked_since {
-            let end = blocked_until(since);
-            return Some(link.allowed_at.map_or(end, |at| at.min(end)));
-        }
-        Some(
-            link.next_tx
-                .map_or(not_before, |at| not_before.max(at + TICK)),
-        )
+        // Also for a packet that the legal limit holds back. Otherwise it would not be asked again
+        // after a transmission, or after a wait for the budget.
+        let at = link
+            .next_tx
+            .map_or(not_before, |at| not_before.max(at + TICK));
+        let Some(since) = blocked_since else {
+            return Some(at);
+        };
+        let at = link.allowed_at.map_or(at, |allowed| at.max(allowed));
+        Some(at.min(blocked_until(since)).max(not_before))
     }
 
     fn link(&self, link: Link) -> Option<&LinkState> {
@@ -384,16 +387,9 @@ fn pump_link(ctx: &mut Ctx<'_, '_>, link: Link) {
     }
 }
 
-/// Asks the legal limit. If it says no, a packet to relay is dropped, because others will have
-/// relayed it by then. One of our own waits.
-fn is_allowed(ctx: &mut Ctx<'_, '_>, slot: TxSlot) -> bool {
-    let (now, radio) = (ctx.now, ctx.cfg.radio());
-    let Some(row) = ctx.tx.rows.get_mut(slot) else {
-        return false;
-    };
-    if row.link != Link::LORA {
-        return true;
-    }
+/// Asks the legal limit about a packet of this many bytes.
+fn permit(ctx: &mut Ctx<'_, '_>, link: Link, len: usize) -> Permit {
+    let radio = ctx.cfg.radio();
     let limit = radio.frequency.and_then(|frequency| {
         legal_limit(
             ctx.cfg.settings().legal_limit,
@@ -401,28 +397,42 @@ fn is_allowed(ctx: &mut Ctx<'_, '_>, slot: TxSlot) -> bool {
             radio.lora.bandwidth,
         )
     });
-    let Some(limit) = limit else {
-        return true;
+    match limit {
+        Some(limit) if link == Link::LORA => {
+            let airtime = time_on_air(&radio.lora, len);
+            ctx.tx.log.check(limit, airtime, ctx.now)
+        }
+        _ => Permit::Now,
+    }
+}
+
+/// If the legal limit says no, a packet to relay is dropped, because others will have relayed it
+/// by then. One of our own waits.
+fn is_allowed(ctx: &mut Ctx<'_, '_>, slot: TxSlot) -> bool {
+    let now = ctx.now;
+    let Some(row) = ctx.tx.rows.get(slot) else {
+        return false;
     };
-    let airtime = time_on_air(&radio.lora, row.bytes.as_slice().len());
-    let allowed_at = match ctx.tx.log.check(limit, airtime, now) {
+    let (link, owner) = (row.link, row.owner);
+    let allowed_at = match permit(ctx, link, row.bytes.as_slice().len()) {
         Permit::Now => return true,
-        Permit::At(at) => Some(at),
-        Permit::Never => None,
+        Permit::At(at) => at,
+        // It is not asked about this packet again.
+        Permit::Never => now + Duration::from_secs(BLOCKED.into()),
     };
-    if row.owner == TxOwner::Relay {
+    if owner == TxOwner::Relay {
         ctx.tx.rows.take(slot);
         count_drop(ctx, DropReason::Airtime);
         return false;
     }
-    if let TxState::Waiting { blocked_since, .. } = &mut row.state {
+    if let Some(row) = ctx.tx.rows.get_mut(slot)
+        && let TxState::Waiting { blocked_since, .. } = &mut row.state
+    {
         blocked_since.get_or_insert(Uptime::at(now));
     }
-    if let Some(state) = ctx.tx.link_mut(Link::LORA) {
-        state.allowed_at = match (state.allowed_at, allowed_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+    if let Some(state) = ctx.tx.link_mut(link) {
+        let first = state.allowed_at.map_or(allowed_at, |at| at.min(allowed_at));
+        state.allowed_at = Some(first);
     }
     false
 }
@@ -513,6 +523,7 @@ pub fn on_timer(ctx: &mut Ctx<'_, '_>) {
         }
     });
     match ended {
+        Some((slot, Some(FailReason::AirtimeLimit))) => end_blocked(ctx, slot),
         Some((slot, Some(why))) => finish(ctx, slot, TxResult::Dropped(why)),
         Some((slot, None)) => {
             let result = match jobs::deliver_to_own(ctx, slot) {
@@ -522,6 +533,22 @@ pub fn on_timer(ctx: &mut Ctx<'_, '_>) {
             finish(ctx, slot, result);
         }
         None => {}
+    }
+}
+
+/// Ends a packet that the legal limit has held back for too long. If the limit would allow it by
+/// now, something else holds it back, such as the budget. Then it goes on waiting.
+fn end_blocked(ctx: &mut Ctx<'_, '_>, slot: TxSlot) {
+    let Some(row) = ctx.tx.rows.get(slot) else {
+        return;
+    };
+    let (link, len) = (row.link, row.bytes.as_slice().len());
+    if permit(ctx, link, len) != Permit::Now {
+        finish(ctx, slot, TxResult::Dropped(FailReason::AirtimeLimit));
+    } else if let Some(row) = ctx.tx.rows.get_mut(slot)
+        && let TxState::Waiting { blocked_since, .. } = &mut row.state
+    {
+        *blocked_since = None;
     }
 }
 
