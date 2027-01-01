@@ -50,6 +50,7 @@ fn stale_slot_returns_nothing() {
     // What the core gives for such a slot.
     assert_eq!(Delivery::EMPTY.body, DeliveryBody::Text(&[]));
     assert_eq!(Delivery::EMPTY.reply, None);
+    assert_eq!(Delivery::EMPTY.link, None);
     assert_eq!(CommandReply::EMPTY.text, "");
 }
 

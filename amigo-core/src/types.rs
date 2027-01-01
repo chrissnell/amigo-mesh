@@ -852,6 +852,7 @@ drop_reasons! {
 pub struct TxRow {
     pub state: TxState,
     pub owner: TxOwner,
+    /// Has no meaning if `peer` is [`PeerId::Own`]: such a packet never goes on air.
     pub link: Link,
     /// Lower goes first.
     pub priority: u8,
@@ -1070,7 +1071,8 @@ pub enum InboxState {
 /// free one, it refuses the request as busy, before it uses the number of a signed command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingReply {
-    /// Who asked. If its row is gone, so is the way to answer.
+    /// Who asked. If the row of a contact or client is gone, so is the way to answer.
+    /// [`PeerId::Own`] is always there.
     pub peer: PeerId,
     /// The identity that was asked.
     pub identity: IdentitySlot,
@@ -1091,8 +1093,8 @@ pub struct PendingReply {
     ///
     /// A repeater or sensor stores the region of a flooded request, if it knows the region and
     /// allows floods in it, and [`RegionChoice::None`] for a flood without a region, if it allows
-    /// those. In all other cases, and always for a chat identity, it is
-    /// [`RegionChoice::Default`].
+    /// those. A first region code of 0 also counts as no region (`RegionMap.cpp:191`). In all
+    /// other cases, and always for a chat identity, it is [`RegionChoice::Default`].
     pub region: RegionChoice,
     /// Of the paths in a flooded reply. A repeater or sensor stores the size that the request
     /// used, also if that was not flooded. A chat identity stores that of its own settings, see
@@ -1106,7 +1108,8 @@ pub struct PendingReply {
 /// Who sent a message in the inbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InboxSender {
-    /// The row has the key. If it is gone, so is the way to answer.
+    /// The row of a contact or client has the key. If it is gone, so is the way to answer.
+    /// [`PeerId::Own`] has no row and is always there.
     Peer(PeerId),
     /// The data starts with a name that anybody could have written.
     Claimed,
