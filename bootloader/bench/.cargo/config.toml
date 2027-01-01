@@ -1,0 +1,12 @@
+[build]
+target = "xtensa-esp32s3-none-elf"
+rustflags = [
+    "-C", "link-arg=-nostartfiles",
+    "-C", "link-arg=-Wl,-Tlinkall.x",
+    # The vector table and code in RAM make a writable, executable segment.
+    "-C", "link-arg=-Wl,--no-warn-rwx-segments",
+]
+
+[unstable]
+# No `alloc`: anything that needs a heap does not compile.
+build-std = ["core"]

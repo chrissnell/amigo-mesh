@@ -1,0 +1,31 @@
+CONFIG_IDF_TARGET="esp32s3"
+
+# An image that restarts before it has been marked valid is never started again.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# The RTC watchdog keeps running into the application, until esp-hal's start-up stops it. So it
+# also covers an image that hangs before that.
+CONFIG_BOOTLOADER_WDT_ENABLE=y
+CONFIG_BOOTLOADER_WDT_TIME_MS=9000
+
+# Every start checks the image, however the chip was reset.
+# CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP is not set
+# CONFIG_BOOTLOADER_SKIP_VALIDATE_ON_POWER_ON is not set
+# CONFIG_BOOTLOADER_SKIP_VALIDATE_ALWAYS is not set
+
+# These write eFuses, which cannot be undone. They must stay off.
+# CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK is not set
+# CONFIG_SECURE_BOOT is not set
+# CONFIG_SECURE_FLASH_ENC_ENABLED is not set
+# CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT is not set
+
+# espflash must be given the same settings, or it changes the header of this binary. The ROM
+# takes the speed from that header.
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_OFFSET=0x8000
+
+# The same source must give the same bytes.
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+# CONFIG_BOOTLOADER_COMPILE_TIME_DATE is not set
