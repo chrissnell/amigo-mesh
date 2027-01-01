@@ -1,14 +1,14 @@
 //! Messages to and from applications.
 
-use amigo_proto::{GroupData, GroupText, Text};
+use amigo_proto::{GroupData, GroupText, PayloadType, PlainBuf, Text};
 use amigo_radio::Instant;
 
 use crate::change::Config;
 use crate::config::BootState;
 use crate::core::{Ctx, Peer, Rx};
-use crate::event::{Area, Delivery, ReplyRequest};
+use crate::event::{Area, Delivery, FailReason, Outcome, ReplyRequest, SendRequest};
 use crate::tables::{Clients, Contacts};
-use crate::types::{ChannelId, InboxRow, Port, ReplyHandle};
+use crate::types::{ChannelId, InboxRow, Port, ReplyHandle, TxSlot};
 
 /// Whether a text is delivered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +23,28 @@ pub enum TextResult {
 pub enum GroupMessage<'a> {
     Text(GroupText<'a>),
     Data(GroupData<'a>),
+}
+
+/// The contents of a message of ours, before encryption.
+#[derive(Clone, Debug)]
+pub struct Encoded {
+    pub kind: PayloadType,
+    /// For a request, the tag that the answer repeats comes first, 4 bytes long.
+    pub data: PlainBuf,
+    /// For [`Sending::sign`](crate::reply::Sending::sign).
+    pub sign: bool,
+}
+
+/// What an answer to a request of ours means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// The request has ended like this. If it is `Replied`, its row is in the inbox already.
+    End(Outcome),
+    /// It counts only if its signature is good, and that is being checked. The request goes on
+    /// waiting, and [`send::end`](crate::send::end) ends it if the signature is good.
+    Checking,
+    /// It cannot be read, so the request goes on waiting.
+    Invalid,
 }
 
 /// What this module keeps.
@@ -48,9 +70,35 @@ pub fn on_timer(_ctx: &mut Ctx<'_, '_>) {}
 /// actions: what is to be done goes in the state, for [`on_timer`].
 pub fn on_settings(_ctx: &mut Ctx<'_, '_>, _area: Area) {}
 
+/// Makes the contents of a [`Body::Port`](crate::event::Body::Port),
+/// [`Body::Signed`](crate::event::Body::Signed) or
+/// [`Body::ChannelData`](crate::event::Body::ChannelData), and checks their length. Called by
+/// [`send::on_send`](crate::send::on_send) when the message is really sent, because this takes
+/// its timestamp and number. No actions.
+pub fn encode(_ctx: &mut Ctx<'_, '_>, _request: &SendRequest<'_>) -> Result<Encoded, FailReason> {
+    Err(FailReason::NotAllowed)
+}
+
+/// Writes the number of another attempt into a request that [`encode`] has made, so that relays
+/// do not take it for a copy. The tag and a signature stay as they are.
+pub fn next_attempt(_data: &mut [u8], _attempt: u8) {}
+
+/// Reads the answer to a request that [`encode`] has made. Called by
+/// [`send::on_response`](crate::send::on_response), with the packet of the request. At most one
+/// action.
+pub fn read_answer(
+    _ctx: &mut Ctx<'_, '_>,
+    _rx: &Rx<'_>,
+    _peer: &Peer,
+    _request: TxSlot,
+    _data: &[u8],
+) -> Answer {
+    Answer::Invalid
+}
+
 /// A request that [`server`](crate::server) did not take, to the endpoint or from a client of
 /// either
-/// identity. Signed commands come this way too. `data` still has its padding.
+/// identity. Signed commands come this way too. `data` still has its padding. At most [`MANY_ACTIONS`](crate::core::MANY_ACTIONS).
 pub fn on_request(_ctx: &mut Ctx<'_, '_>, _rx: &Rx<'_>, _peer: &Peer, _data: &[u8]) {}
 
 /// The first copy of a text to the endpoint that [`server`](crate::server) did not take.

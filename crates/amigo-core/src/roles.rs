@@ -3,21 +3,13 @@
 use amigo_radio::Instant;
 
 use crate::command::parse::TypedKey;
+use crate::command::{CommandError, CommandId};
 use crate::config::BootState;
 use crate::core::Ctx;
 use crate::crypto::KeyError;
 use crate::event::{Area, ChangeError, PowerState};
 use crate::settings::{Applied, RelayMode, Settings};
 use crate::types::{ChangeId, IdentityKeys, IdentitySlot};
-
-/// Why an identity has no new key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyFailure {
-    Key(KeyError),
-    Change(ChangeError),
-    /// The queue for slow work is full.
-    Busy,
-}
 
 /// What this module keeps.
 #[derive(Debug)]
@@ -51,14 +43,26 @@ pub fn relay_mode(_state: &State, settings: &Settings) -> RelayMode {
 /// At most [`FEW_ACTIONS`](crate::core::FEW_ACTIONS).
 pub fn on_power(_ctx: &mut Ctx<'_, '_>, _state: PowerState) {}
 
-/// Gives an identity the key that somebody typed over USB. The result comes later, to
-/// [`command::on_key`](crate::command::on_key).
+/// Gives an identity the key that somebody typed over USB. `Ok` if it is being carried out: then
+/// [`command::on_done`](crate::command::on_done) follows.
 pub fn import_key(
     _ctx: &mut Ctx<'_, '_>,
+    _id: CommandId,
     _slot: IdentitySlot,
     _key: TypedKey,
-) -> Result<(), KeyFailure> {
-    Err(KeyFailure::Busy)
+) -> Result<(), CommandError> {
+    Err(CommandError::Unsupported)
+}
+
+/// Turns the relay identity on or off, `relay enable`. The first time, it needs a new key. `Ok`
+/// if it is being carried out: then [`command::on_done`](crate::command::on_done) follows. No
+/// more than one action.
+pub fn enable_relay(
+    _ctx: &mut Ctx<'_, '_>,
+    _id: CommandId,
+    _enabled: bool,
+) -> Result<(), CommandError> {
+    Err(CommandError::Unsupported)
 }
 
 /// The result of [`Job::NewKey`](crate::jobs::Job::NewKey) or

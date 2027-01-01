@@ -57,7 +57,9 @@ pub fn precheck(_ctx: &Ctx<'_, '_>, _rx: &Rx<'_>, _advert: &Advert<'_>) -> Prech
 /// learned.
 pub fn on_advert(_ctx: &mut Ctx<'_, '_>, _rx: &Rx<'_>, _advert: &Advert<'_>) {}
 
-/// An application sends our advert. The token gets one outcome.
+/// An application sends our advert. This gives the token an outcome at once, or a packet of
+/// [`TxOwner::Send`](crate::TxOwner::Send) that expects nothing. [`send`](crate::send) ends it
+/// when it is sent.
 pub fn on_send(_ctx: &mut Ctx<'_, '_>, _request: &SendRequest<'_>) {}
 
 /// Sends the advert of an identity, for a command. One that waits already for the same scope is
@@ -71,7 +73,8 @@ pub fn request(
     Err(FailReason::QueueFull)
 }
 
-/// What to sign for an advert of ours. `None` if it is not wanted any more.
+/// What to sign for an advert of ours, whoever owns it. `None` if it is not wanted any more. See
+/// [`Job::Sign`](crate::jobs::Job::Sign).
 pub fn to_sign(_ctx: &Ctx<'_, '_>, _slot: TxSlot) -> Option<ToSign> {
     None
 }

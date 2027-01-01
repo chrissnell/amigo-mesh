@@ -6,7 +6,8 @@
 //!
 //! **Actions are limited.** One call has room for [`MAX_ACTIONS`] of them. So each function that
 //! is called from here may push only as many as its description says: [`HOOK_ACTIONS`] if it says
-//! nothing, [`FEW_ACTIONS`], or none. Whoever has more to do keeps it in its state, and returns a
+//! nothing, [`MANY_ACTIONS`], [`FEW_ACTIONS`], or none. What it calls in other modules counts too,
+//! except for [`reply`](crate::reply), which pushes none. Whoever has more to do keeps it in its state, and returns a
 //! time that has passed from `next_deadline`. Then its `on_timer` is called soon, and does one
 //! item each time.
 
@@ -26,7 +27,7 @@ use crate::jobs::{self, Jobs};
 use crate::limits::{CoreResources, MAX_ACTIONS};
 use crate::sched::{self, Outgoing, TxResult};
 use crate::settings::Settings;
-use crate::tables::{Clients, Contacts, Neighbours, Seen, Sent};
+use crate::tables::{Channels, Clients, Contacts, Neighbours, Seen, Sent};
 use crate::types::{
     AirtimeSnapshot, ChannelId, ChannelRow, ClientId, ContactEntry, ContactId, ContactRow,
     Counters, IdentitySlot, InboxRow, InboxState, Link, LocalOrigin, OldPath, Origin, PeerId,
@@ -37,8 +38,10 @@ use crate::{
     ack, advert, app, mailbox, neighbour, path, pipeline, roles, send, server, signer, trace, trial,
 };
 
+mod fill;
 pub mod time;
 
+pub use fill::LeftOut;
 pub use time::{TimeRefused, TimeState};
 
 // ---- How many actions ----
@@ -47,6 +50,8 @@ pub use time::{TimeRefused, TimeState};
 pub const HOOK_ACTIONS: usize = 4;
 /// The same for functions that are called beside others for one event.
 pub const FEW_ACTIONS: usize = 2;
+/// The same for functions that hand a command or message on to another module.
+pub const MANY_ACTIONS: usize = 8;
 /// Kept free for what follows after every event: the next transmission.
 pub const PUMP_ACTIONS: usize = 2;
 /// The most actions for one received packet, with all that the modules add.
@@ -54,11 +59,17 @@ pub const RECEIVE_ACTIONS: usize = MAX_ACTIONS - PUMP_ACTIONS;
 
 // The longest rows of functions for one event. The pipeline adds two notes for the log.
 const _: () = {
-    // A text: `mailbox::on_heard`, then `ack::on_text`, `app::on_text` and `ack::confirm`.
-    assert!(3 * FEW_ACTIONS + HOOK_ACTIONS + 2 <= RECEIVE_ACTIONS);
-    // A path with something else: `mailbox::on_heard`, `path::on_path`, then
-    // `ack::on_ack` or `send::on_response`.
+    // A text or request that `server` takes, or a request for `app`.
+    assert!(MANY_ACTIONS + 2 <= RECEIVE_ACTIONS);
+    // A text: `ack::on_text`, `app::on_text` and `ack::confirm`.
     assert!(2 * FEW_ACTIONS + HOOK_ACTIONS + 2 <= RECEIVE_ACTIONS);
+    // A path with something else: `path::on_path`, then `ack::on_ack` or `send::on_response`.
+    assert!(FEW_ACTIONS + HOOK_ACTIONS + 2 <= RECEIVE_ACTIONS);
+    // `server::on_text` and `signer::on_persisted`: `command::on_line`, `trial::on_confirm`, and
+    // what they need themselves.
+    assert!(HOOK_ACTIONS + 2 * FEW_ACTIONS <= MANY_ACTIONS);
+    // A secret: `send::on_secret` for some packets, `on_secret` of `server` and `signer`.
+    assert!((jobs::SECRETS_TOLD + 2) * FEW_ACTIONS <= RECEIVE_ACTIONS);
     // The end of a change, with what the modules add.
     assert!(change::CHANGE_ACTIONS + PUMP_ACTIONS <= MAX_ACTIONS);
     // The power: `roles`, `send` and `mailbox`, and the clock mark.
@@ -151,9 +162,12 @@ impl Ctx<'_, '_> {
         self.out.push(Action::Changed(area));
     }
 
-    /// How a send ended.
+    /// How a send ended. The only way to say so, because a message that was held can be held again
+    /// after a failure. One action.
     pub fn outcome(&mut self, token: SendToken, outcome: Outcome) {
-        self.out.push(Action::Outcome { token, outcome });
+        if hook!(self, 0, mailbox::on_outcome(token, outcome)) == Handled::No {
+            self.out.push(Action::Outcome { token, outcome });
+        }
     }
 
     /// The reply to a command that was [`Answered::Later`]. It goes back to where the command
@@ -367,6 +381,7 @@ pub struct Core<'r> {
     replies: Replies,
     numbers: u32,
     modules: ModuleStates,
+    left_out: LeftOut,
     /// The module whose timer is looked at first in the next call, so that a busy one cannot use
     /// up the room of the others.
     first: usize,
@@ -374,7 +389,9 @@ pub struct Core<'r> {
 
 impl<'r> Core<'r> {
     /// Put what storage has into the tables before, with
-    /// [`restore`](CoreResources::restore).
+    /// [`restore`](CoreResources::restore). The contacts, channels and signers of
+    /// [`NodeConfig`] are added here, after those, so that none is there twice and a signer keeps
+    /// its last number. See [`left_out`](Self::left_out) for those without room.
     ///
     /// `rng` must be seeded with real noise, unless [`BootState::random`] says otherwise.
     pub fn new<
@@ -406,6 +423,13 @@ impl<'r> Core<'r> {
         now: Instant,
     ) -> Self {
         let tables = resources.tables();
+        let mut contacts = Contacts::new(tables.contacts);
+        let mut left_out = LeftOut {
+            contacts: fill::contacts(&mut contacts, boot.config.contacts),
+            signers: fill::signers(tables.signers, boot.config.signers),
+            channels: 0,
+        };
+        let channels = boot.config.channels;
         let sleep = boot.sleep.as_ref();
         let time = TimeState::new(
             boot.time,
@@ -418,7 +442,7 @@ impl<'r> Core<'r> {
             now,
             time,
             rng,
-            contacts: Contacts::new(tables.contacts),
+            contacts,
             clients: Clients::new(tables.clients),
             neighbours: Neighbours::new(tables.neighbours),
             old_paths: tables.old_paths,
@@ -442,7 +466,12 @@ impl<'r> Core<'r> {
             modules: ModuleStates::new(&boot, now),
             first: 0,
             node: boot.config,
-            cfg: Config::new(boot, tables.regions, tables.region_meta, tables.channels),
+            cfg: Config::new(boot, tables.regions, tables.region_meta, {
+                let mut rows = Channels::new(tables.channels);
+                left_out.channels = fill::channels(&mut rows, channels);
+                rows
+            }),
+            left_out,
         }
     }
 
@@ -601,6 +630,12 @@ impl<'r> Core<'r> {
         }
     }
 
+    /// How much of [`NodeConfig`] found no room in the tables. Anything but 0 is a mistake in the
+    /// application, and belongs in the log.
+    pub const fn left_out(&self) -> LeftOut {
+        self.left_out
+    }
+
     /// Those in use. A change that is still being saved is not in them.
     pub const fn settings(&self) -> &Settings {
         self.cfg.settings()
@@ -643,6 +678,12 @@ fn run_timers(ctx: &mut Ctx<'_, '_>, first: usize) -> usize {
     }
     if ctx.out.room() > PUMP_ACTIONS {
         hook!(ctx, 1, time::on_timer());
+    }
+    let dropped = ctx.tx.next_deadline().is_some_and(|due| due <= ctx.now);
+    #[cfg(test)]
+    let dropped = dropped || tests::all_due();
+    if dropped && ctx.out.room() > HOOK_ACTIONS + PUMP_ACTIONS {
+        hook!(ctx, HOOK_ACTIONS + 1, sched::on_timer());
     }
     for step in 0..MODULES.len() {
         let at = (first + step) % MODULES.len();
@@ -768,7 +809,7 @@ fn on_persisted(ctx: &mut Ctx<'_, '_>, token: PersistToken, result: Result<(), P
         PersistOwner::Contacts => {
             hook!(ctx, HOOK_ACTIONS, advert::on_persisted(token, result));
         }
-        PersistOwner::Signer => hook!(ctx, HOOK_ACTIONS, signer::on_persisted(token, result)),
+        PersistOwner::Signer => hook!(ctx, MANY_ACTIONS, signer::on_persisted(token, result)),
         PersistOwner::Server => hook!(ctx, HOOK_ACTIONS, server::on_persisted(token, result)),
         PersistOwner::Command => {
             hook!(ctx, HOOK_ACTIONS, command::on_persisted(token, result));

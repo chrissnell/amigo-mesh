@@ -3,11 +3,12 @@
 use amigo_proto::{PathReturn, PublicKey, SharedSecret, Text};
 use amigo_radio::Instant;
 
-use crate::command::{CommandId, Reply};
+use crate::command::{CommandError, CommandId, Reply};
 use crate::config::BootState;
 use crate::core::{Ctx, Handled, Peer, Rx};
 use crate::event::{Area, Location, PersistError, TelemetryUpdate};
-use crate::types::PersistToken;
+use crate::jobs::NoSecret;
+use crate::types::{ClientId, IdentitySlot, Permissions, PersistToken};
 
 /// What this module keeps.
 #[derive(Debug)]
@@ -49,15 +50,33 @@ pub fn on_anonymous(
 pub fn on_path(_ctx: &mut Ctx<'_, '_>, _rx: &Rx<'_>, _peer: &Peer, _path: &PathReturn<'_>) {}
 
 /// Every request to one of our identities, first of all. A contact can be no client and still ask
-/// for telemetry. `No` if it is for [`app`](crate::app), and then without actions.
+/// for telemetry. `No` if it is for [`app`](crate::app), and then without actions. At most [`MANY_ACTIONS`](crate::core::MANY_ACTIONS).
 pub fn on_request(_ctx: &mut Ctx<'_, '_>, _rx: &Rx<'_>, _peer: &Peer, _data: &[u8]) -> Handled {
     Handled::No
 }
 
-/// The same for a text. That of an admin goes to [`command::on_line`](crate::command::on_line).
+/// The same for a text. That of an admin goes to [`command::on_line`](crate::command::on_line),
+/// and after that to [`trial::on_confirm`](crate::trial::on_confirm), in this order. At most [`MANY_ACTIONS`](crate::core::MANY_ACTIONS).
 pub fn on_text(_ctx: &mut Ctx<'_, '_>, _rx: &Rx<'_>, _peer: &Peer, _text: &Text<'_>) -> Handled {
     Handled::No
 }
+
+/// Gives or takes rights for a command, `setperm`. `key` is the start of a key. `Ok` if it is
+/// being carried out: then [`command::on_done`](crate::command::on_done) follows. No more than
+/// one action.
+pub fn set_permissions(
+    _ctx: &mut Ctx<'_, '_>,
+    _id: CommandId,
+    _identity: IdentitySlot,
+    _key: &[u8],
+    _permissions: Permissions,
+) -> Result<(), CommandError> {
+    Err(CommandError::Unsupported)
+}
+
+/// The secret shared with this client is known, or there is none. For every client that a
+/// [`Job::Secret`](crate::jobs::Job::Secret) was for, whoever asked. At most [`FEW_ACTIONS`](crate::core::FEW_ACTIONS).
+pub fn on_secret(_ctx: &mut Ctx<'_, '_>, _client: ClientId, _result: Result<(), NoSecret>) {}
 
 /// The late reply to a command of an admin, see
 /// [`Answered::Later`](crate::command::Answered::Later). Empty if there is none.

@@ -12,17 +12,14 @@ pub mod region;
 pub mod reply;
 pub mod settings;
 
-use amigo_proto::PublicKey;
 use amigo_radio::Instant;
 
 use crate::config::BootState;
 use crate::core::Ctx;
+use crate::crypto::KeyError;
 use crate::event::{Area, ChangeError, PersistError};
-use crate::roles::KeyFailure;
 use crate::settings::Applied;
-use crate::types::{
-    ChangeId, EpochSecs, IdentitySlot, LocalOrigin, Origin, PersistToken, QuestionId,
-};
+use crate::types::{ChangeId, EpochSecs, LocalOrigin, Origin, PersistToken, QuestionId};
 
 pub use parse::{Command, Line, Refusal, parse};
 pub use region::{RegionCommand, RegionLoad};
@@ -32,6 +29,26 @@ pub use settings::{Set, SettingName, Shown};
 /// Names a command whose reply comes later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandId(pub u32);
+
+/// Why another module did not carry out a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandError {
+    /// Another command of this kind waits, or the queue for slow work is full.
+    Busy,
+    /// The list or table is full.
+    Full,
+    NotFound,
+    /// The start of a key fits more than one.
+    Ambiguous,
+    /// The application's code has set it, or the node cannot do this at all.
+    NotAllowed,
+    /// A signer has to be removed before its row can be cleared.
+    NotRemoved,
+    Key(KeyError),
+    Save(PersistError),
+    Change(ChangeError),
+    Unsupported,
+}
 
 /// How a reply is shown at the node itself. Over the mesh it does not matter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,8 +126,10 @@ pub fn on_persisted(
 /// At most [`FEW_ACTIONS`](crate::core::FEW_ACTIONS).
 pub fn on_changed(_ctx: &mut Ctx<'_, '_>, _id: ChangeId, _result: Result<Applied, ChangeError>) {}
 
-/// The end of [`roles::import_key`](crate::roles::import_key), with the public key that is in use
-/// now.
+/// The end of a command that another module carries out, once for each `Ok` of
+/// [`signer::edit`](crate::signer::edit),
+/// [`server::set_permissions`](crate::server::set_permissions),
+/// [`roles::import_key`](crate::roles::import_key) and
+/// [`roles::enable_relay`](crate::roles::enable_relay). Never before that function has returned.
 /// At most [`FEW_ACTIONS`](crate::core::FEW_ACTIONS).
-pub fn on_key(_ctx: &mut Ctx<'_, '_>, _slot: IdentitySlot, _result: Result<PublicKey, KeyFailure>) {
-}
+pub fn on_done(_ctx: &mut Ctx<'_, '_>, _id: CommandId, _result: Result<(), CommandError>) {}

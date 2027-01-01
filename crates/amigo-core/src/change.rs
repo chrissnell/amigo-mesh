@@ -100,7 +100,7 @@ impl<'r> Config<'r> {
         boot: BootState,
         region_rows: &'r mut [Option<RegionRow>],
         region_meta: &'r mut RegionMeta,
-        channels: &'r mut [Option<ChannelRow>],
+        channels: Channels<'r>,
     ) -> Self {
         let mut keys = boot.keys;
         let [endpoint, relay] = &mut keys;
@@ -119,7 +119,7 @@ impl<'r> Config<'r> {
             },
             region_rows,
             region_meta,
-            channels: Channels::new(channels),
+            channels,
             random: boot.random,
             open: None,
             announced: None,
@@ -430,17 +430,7 @@ pub fn channel(ctx: &mut Ctx<'_, '_>, edit: ChannelEdit<'_>) -> Result<ChangeId,
             if usize::from(id.0) >= channels.values().len() {
                 return Err(ChangeError::UnknownChannel);
             }
-            let mut secret = secret.clone();
-            if key_len == ChannelKeyLen::Bytes16 {
-                secret.0.iter_mut().skip(16).for_each(|byte| *byte = 0);
-            }
-            let channel = ChannelRow {
-                hash: channel_hash(&secret),
-                secret,
-                key_len,
-                name,
-            };
-            (id, Some(channel))
+            (id, Some(channel_row(name, secret, key_len)))
         }
         ChannelEdit::Remove(id) => {
             channels.get(id).ok_or(ChangeError::UnknownChannel)?;
@@ -449,6 +439,23 @@ pub fn channel(ctx: &mut Ctx<'_, '_>, edit: ChannelEdit<'_>) -> Result<ChangeId,
     };
     let new = New::Channel { id, channel };
     Ok(open(ctx, RecordKey::Channels, new, Applied::Now, None))
+}
+
+pub(crate) fn channel_row(
+    name: ShortStr<32>,
+    secret: &SharedSecret,
+    key_len: ChannelKeyLen,
+) -> ChannelRow {
+    let mut secret = secret.clone();
+    if key_len == ChannelKeyLen::Bytes16 {
+        secret.0.iter_mut().skip(16).for_each(|byte| *byte = 0);
+    }
+    ChannelRow {
+        hash: channel_hash(&secret),
+        secret,
+        key_len,
+        name,
+    }
 }
 
 /// Gives an identity a key pair, or another one. The caller checks first that the node can have

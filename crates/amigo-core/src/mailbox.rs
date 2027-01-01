@@ -5,7 +5,7 @@ use amigo_radio::Instant;
 
 use crate::config::BootState;
 use crate::core::{Ctx, Handled};
-use crate::event::{Area, PowerState, SendRequest};
+use crate::event::{Area, Outcome, PowerState, SendRequest};
 use crate::types::SendToken;
 
 /// What this module keeps.
@@ -37,15 +37,27 @@ pub fn offer(_ctx: &mut Ctx<'_, '_>, _request: &SendRequest<'_>) -> Handled {
     Handled::No
 }
 
-/// `Yes` if the message was held, and has its outcome now.
+/// `Yes` if the message was held, and has its outcome now. `No` for one that was let go: then
+/// [`send::on_cancel`](crate::send::on_cancel) ends it.
 /// At most [`FEW_ACTIONS`](crate::core::FEW_ACTIONS).
 pub fn on_cancel(_ctx: &mut Ctx<'_, '_>, _token: SendToken) -> Handled {
     Handled::No
 }
 
+/// How any send ended, before the application is told. `Yes` if the message is held again, for
+/// another try, and then the application is not told.
+///
+/// Called by [`Ctx::outcome`], so also while this module calls
+/// [`send::on_send`](crate::send::on_send). A message that is let go must therefore be marked
+/// before, and its contents copied out of the state. `Duplicate` is about another message with
+/// the same token. No actions.
+pub fn on_outcome(_ctx: &mut Ctx<'_, '_>, _token: SendToken, _outcome: Outcome) -> Handled {
+    Handled::No
+}
+
 /// This node is awake: it has sent a new advert with a valid signature, or a packet that its key
-/// opened.
-/// At most [`FEW_ACTIONS`](crate::core::FEW_ACTIONS).
+/// opened. Only marks what is held for it. [`on_timer`] lets it go, one message in each call. No
+/// actions.
 pub fn on_heard(_ctx: &mut Ctx<'_, '_>, _key: &PublicKey) {}
 
 /// Before sleep, held messages end with `ShuttingDown`. Those that do not fit in this call follow

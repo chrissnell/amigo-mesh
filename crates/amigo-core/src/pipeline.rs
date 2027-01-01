@@ -6,7 +6,9 @@
 //! 2. It is learned from: [`path::on_path`](crate::path::on_path) for a path to a contact and
 //!    [`server::on_path`](crate::server::on_path) for one to a client.
 //! 3. It is delivered. [`server`](crate::server) is always asked first. What it does not take
-//!    goes on to [`app`](crate::app), if it was sent to the endpoint or comes from a client.
+//!    goes on to [`app`](crate::app): a request to the endpoint, or from a client of either
+//!    identity, and a text only to the endpoint. A text to the relay identity that
+//!    [`server`](crate::server) leaves is neither confirmed nor delivered, as in MeshCore.
 //! 4. It is relayed, if it still has to be.
 //!
 //! An advert goes to [`advert::on_advert`](crate::advert::on_advert) instead of 2 and 3.

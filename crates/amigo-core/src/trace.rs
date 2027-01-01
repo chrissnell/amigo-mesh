@@ -34,5 +34,8 @@ pub fn on_settings(_ctx: &mut Ctx<'_, '_>, _area: Area) {}
 /// [`Rx::frame`], see [`Packet::trace_snrs`](amigo_proto::Packet::trace_snrs).
 pub fn on_end(_ctx: &mut Ctx<'_, '_>, _rx: &Rx<'_>, _trace: &Trace<'_>) {}
 
-/// An application sends a trace. The token gets one outcome.
+/// An application sends a trace. This gives the token an outcome at once, or a packet of
+/// [`TxOwner::Send`](crate::TxOwner::Send) that expects an answer. Keep its slot: when the trace
+/// comes back, [`send::end`](crate::send::end) takes it. [`send`](crate::send) ends all others,
+/// and then the slot is outdated.
 pub fn on_send(_ctx: &mut Ctx<'_, '_>, _request: &SendRequest<'_>) {}

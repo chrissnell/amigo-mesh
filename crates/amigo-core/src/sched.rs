@@ -21,6 +21,10 @@ pub enum TxResult {
 }
 
 /// The table of outgoing packets, and the time on air.
+///
+/// There is one budget and one hour log, and they belong to [`Link::LORA`](crate::Link::LORA)
+/// only, like the configuration of the radio. What goes out on another link uses no time on air
+/// and must not be counted here. Each link has its own transmission that is under way.
 #[derive(Debug)]
 pub struct Outgoing<'r> {
     /// Packets are added by the functions in [`reply`](crate::reply). The owner of a row may
@@ -83,7 +87,8 @@ impl<'r> Outgoing<'r> {
     }
 
     /// When a packet is due or a result is late. [`TxState::AwaitingAck`] and [`TxRow::deadline`]
-    /// are not in it: they belong to [`send::next_deadline`](crate::send::next_deadline).
+    /// are not in it: they belong to [`send::next_deadline`](crate::send::next_deadline). A time
+    /// that has passed if [`on_timer`] has an end to report.
     pub fn next_deadline(&self) -> Option<Instant> {
         None
     }
@@ -91,7 +96,18 @@ impl<'r> Outgoing<'r> {
 
 /// Gives the radio its next packet, if there is one and it may be sent. Runs after every event
 /// and every piece of work. At most [`PUMP_ACTIONS`](crate::core::PUMP_ACTIONS).
+///
+/// It calls no other module. What it drops, it leaves for [`on_timer`].
 pub fn pump(_ctx: &mut Ctx<'_, '_>) {}
+
+/// Reports one packet that will never be sent, or whose result is missing for too long, as
+/// [`on_result`] does. At most [`HOOK_ACTIONS`](crate::core::HOOK_ACTIONS) + 1.
+///
+/// If a full table makes [`reply`](crate::reply) throw out a packet of
+/// [`TxOwner::Send`](crate::TxOwner::Send), its row is used again at once. So its token is kept
+/// here, and ends with [`FailReason::QueueFull`] by [`Ctx::outcome`]. There is room for 8 tokens.
+/// Without room, the new packet is refused instead.
+pub fn on_timer(_ctx: &mut Ctx<'_, '_>) {}
 
 /// The end of a transmission. By the owner of the row, it goes to
 /// [`send::on_tx_result`](crate::send::on_tx_result),

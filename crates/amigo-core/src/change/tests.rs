@@ -520,6 +520,57 @@ fn confirmed_power_stays() {
     assert_eq!(node.with(confirm).0, Err(ChangeError::NoTrial));
 }
 
+fn power_trial(node: &Node) -> Option<(Dbm, Dbm)> {
+    let trial = node.core.settings().power_trial;
+    trial.map(|trial| (trial.old, trial.new))
+}
+
+/// The command that confirms a trial is carried out too, and only one change can be open.
+#[test]
+fn command_that_confirms_a_trial_is_also_carried_out() {
+    let mut node = Node::new(boot());
+    set(&mut node, power(10), ADMIN).succeeds(&mut node);
+    let cad = SettingsChange(&[SettingOf::Cad(true)]);
+    let change = trial(&mut node, |ctx| {
+        let id = settings(ctx, cad, ADMIN);
+        crate::trial::confirm(ctx, TrialKind::Power);
+        id
+    });
+    // The confirmation follows as soon as the command is saved.
+    let actions = change.succeeds(&mut node);
+    assert!(node.core.settings().cad);
+    assert!(node.core.settings().power_trial.is_some());
+    let token = actions.iter().find_map(|action| match *action {
+        Action::Persist { token, .. } => Some(token),
+        _ => None,
+    });
+    let (token, result) = (token.unwrap(), Ok(()));
+    node.handle(Event::Persisted { token, result });
+    assert_eq!(node.core.settings().power_trial, None);
+    assert_eq!(node.core.settings().tx_power, Dbm::from_whole(10));
+}
+
+#[test]
+fn waiting_confirmation_does_not_keep_a_newer_value() {
+    let mut node = Node::new(boot());
+    set(&mut node, power(10), ADMIN).succeeds(&mut node);
+    let lower = [power(2)];
+    let change = trial(&mut node, |ctx| {
+        let id = settings(ctx, SettingsChange(&lower), ADMIN);
+        crate::trial::confirm(ctx, TrialKind::Power);
+        id
+    });
+    let actions = change.succeeds(&mut node);
+    let saves = |action: &Action| matches!(action, Action::Persist { .. });
+    assert!(!actions.iter().any(saves));
+    let tested_by_nobody = Some((Dbm::from_whole(22), Dbm::from_whole(2)));
+    assert_eq!(power_trial(&node), tested_by_nobody);
+    // Nor when another change ends later.
+    let actions = set(&mut node, SettingOf::Cad(true), Origin::Usb).succeeds(&mut node);
+    assert!(!actions.iter().any(saves));
+    assert_eq!(power_trial(&node), tested_by_nobody);
+}
+
 fn radio(values: RadioValues) -> SettingOf<&'static str> {
     SettingOf::Radio(values.frequency.unwrap(), values.lora)
 }

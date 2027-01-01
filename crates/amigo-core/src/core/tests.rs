@@ -15,10 +15,12 @@ use rand_chacha::rand_core::SeedableRng;
 use super::*;
 use crate::config::{BoardLimits, Profile, StartKind};
 use crate::event::{ChannelEdit, Destination, Edit, Note, ReplyRequest, TelemetryUpdate};
+use crate::reply::sender;
 use crate::settings::{Rules, SettingOf, SettingsChange};
 use crate::types::{
     AdvertTimers, ChannelKeyLen, ClockMark, EditToken, EpochSecs, InboxKind, InboxSender, Port,
-    QuestionId, SendToken, Slot, TimeSource, Trust, TxExpects, TxOwner, TxRow, TxState,
+    QuestionId, SendToken, SignerRow, SignerSource, Slot, TimeSource, Trust, TxExpects, TxOwner,
+    TxRow, TxState,
 };
 
 std::thread_local! {
@@ -302,11 +304,16 @@ fn every_event_reaches_its_module() {
     for (event, expected) in events() {
         let mut node = Node::new(boot());
         node.handle(event);
-        let mut calls = take_calls();
+        let calls = take_calls();
         // These two follow after every event.
-        assert_eq!(calls.pop(), Some("sched::pump"));
-        assert_eq!(calls.pop(), Some("time::on_timer"));
-        assert_eq!(calls, expected, "{event:?}");
+        let expected = expected
+            .into_iter()
+            .chain(["time::on_timer", "sched::pump"]);
+        // Modules can call others, so there may be more in between.
+        let mut calls = calls.iter();
+        for name in expected {
+            assert!(calls.any(|call| *call == name), "{event:?}: {name}");
+        }
     }
 }
 
@@ -382,7 +389,9 @@ fn busy_modules_do_not_keep_others_from_their_timers() {
     }
     GREEDY.set(false);
     ALL_DUE.set(false);
-    timers.retain(|name| name.ends_with("::on_timer") && *name != "time::on_timer");
+    timers.retain(|name| {
+        name.ends_with("::on_timer") && !["time::on_timer", "sched::on_timer"].contains(name)
+    });
     timers.sort_unstable();
     timers.dedup();
     assert_eq!(timers.len(), MODULES.len());
@@ -682,6 +691,26 @@ fn peer_is_everything_that_its_key_stands_for() {
     assert_eq!(peer.ids().next(), Some(PeerId::Contact(contact)));
 }
 
+#[test]
+fn packet_goes_out_from_the_identity_of_its_receiver() {
+    let mut node = Node::new(boot());
+    let (relay, endpoint) = (IdentitySlot::Relay, IdentitySlot::Endpoint);
+    node.with(|ctx| {
+        let key = PublicKey([8; 32]);
+        let new = ContactEntry::new(key, NodeType::CHAT, EpochSecs(0));
+        let contact = ctx.contacts.insert(new).unwrap().slot();
+        assert_eq!(sender(ctx, PeerId::Contact(contact)), Some(endpoint));
+        for slot in IdentitySlot::ALL {
+            let client = ctx.clients.pin(slot, &key).unwrap().slot();
+            assert_eq!(sender(ctx, PeerId::Client(client)), Some(slot));
+        }
+        assert_eq!(sender(ctx, PeerId::Own(endpoint)), Some(relay));
+        assert_eq!(sender(ctx, PeerId::Own(relay)), Some(endpoint));
+        ctx.contacts.remove(contact);
+        assert_eq!(sender(ctx, PeerId::Contact(contact)), None);
+    });
+}
+
 // ---- The clock at the start ----
 
 fn without_clock() -> BootState {
@@ -732,7 +761,173 @@ fn with_a_clock_timestamps_are_there_at_once() {
     assert!(node.with(|ctx| ctx.time.unique(ctx.now)).0.is_ok());
 }
 
+// ---- What the application has in its code ----
+
+fn signer(key: u8, source: SignerSource) -> Option<SignerRow> {
+    Some(SignerRow {
+        key: PublicKey([key; 32]),
+        source,
+        removed: false,
+        last_number: 50,
+        last_signature: [1; 4],
+    })
+}
+
+#[test]
+fn contacts_channels_and_signers_of_the_code_are_added_to_the_stored_ones() {
+    use crate::config::{CodeChannel, CodeContact};
+    use crate::types::ContactFlags;
+
+    let code = |byte| {
+        let (key, flags) = (PublicKey([byte; 32]), ContactFlags::TELEMETRY_BASE);
+        CodeContact::new("a", key, NodeType::CHAT, flags)
+    };
+    let channel = |name, byte| CodeChannel {
+        name,
+        secret: SharedSecret([byte; 32]),
+        key_len: ChannelKeyLen::Bytes16,
+    };
+    let mut state = boot();
+    state.config.contacts = Box::leak(Box::new([1, 2, 3, 4, 5].map(code)));
+    state.config.channels = Box::leak(Box::new([
+        channel("a", 1),
+        channel("new name", 9),
+        channel("", 3),
+    ]));
+    state.config.signers = Box::leak(Box::new([10, 11, 12].map(|key| PublicKey([key; 32]))));
+
+    let mut resources = CoreResources::<4, 4, 8, 4, 4, 2, 4, 4, 4, 8>::new();
+    {
+        let tables = resources.tables();
+        let mut contacts = Contacts::new(tables.contacts);
+        let mut known = ContactEntry::new(PublicKey([4; 32]), NodeType::CHAT, EpochSecs(7));
+        known.last_advert = EpochSecs(6);
+        contacts.insert(known).unwrap();
+        let other = ContactEntry::new(PublicKey([99; 32]), NodeType::CHAT, EpochSecs(8));
+        contacts.insert(other).unwrap();
+        let name = ShortStr::new("old name").unwrap();
+        let secret = SharedSecret([9; 32]);
+        let row = change::channel_row(name, &secret, ChannelKeyLen::Bytes16);
+        Channels::new(tables.channels).set(ChannelId(2), Some(row));
+        tables.signers.floor = 30;
+        tables.signers.rows[0] = signer(20, SignerSource::Code);
+        tables.signers.rows[3] = signer(11, SignerSource::Operator);
+        tables.signers.rows[4] = signer(21, SignerSource::Operator);
+    }
+    let rng = ChaCha20Rng::from_seed([7; 32]);
+    let now = Instant::from_micros(0);
+    let mut core = Core::new(Box::leak(Box::new(resources)), state, rng, now);
+
+    let left_out = LeftOut {
+        contacts: 1,
+        channels: 1,
+        signers: 0,
+    };
+    assert_eq!(core.left_out(), left_out);
+    let keys: Vec<u8> = (0..4)
+        .filter_map(|row| Some(core.contact(ContactRow(row))?.1.key.0[0]))
+        .collect();
+    // The one that is not in the code had to go, and not the known one, which is older.
+    assert_eq!(keys, [4, 3, 1, 2]);
+    let known = core.contact(ContactRow(0)).unwrap().1;
+    assert_eq!(known.last_advert, EpochSecs(6));
+    assert!(known.is_protected());
+    assert!(known.flags.contains(ContactFlags::TELEMETRY_BASE));
+
+    let name = |core: &Core<'_>, row| {
+        core.channel(ChannelId(row))
+            .map(|row| row.name.as_str().len())
+    };
+    assert_eq!(name(&core, 0), Some(1));
+    assert_eq!(name(&core, 1), None);
+    assert_eq!(name(&core, 2), Some("old name".len()));
+
+    let mut out = Actions::new();
+    let ctx = core.begin(now, &mut out);
+    let rows = ctx.signers.rows;
+    let code = |byte, last_number| SignerRow {
+        last_number,
+        last_signature: [0; 4],
+        ..signer(byte, SignerSource::Code).unwrap()
+    };
+    assert_eq!(rows[1], Some(code(10, 30)));
+    assert_eq!(rows[2], Some(code(12, 30)));
+    assert_eq!(rows[3], signer(11, SignerSource::Code));
+    assert_eq!(rows[4], signer(21, SignerSource::Operator));
+    let gone = rows[0].unwrap();
+    assert!(gone.removed && gone.last_number == 50);
+}
+
+// ---- Ends of sends ----
+
+/// A trace, search or advert ends like every other send, so `send` must hear of all that ends one.
+#[test]
+fn all_that_ends_a_send_reaches_its_module() {
+    let mut node = Node::new(boot());
+    let wake_after = Duration::ZERO;
+    for (event, expected) in [
+        (Event::Cancel(SendToken(1)), "send::on_cancel"),
+        (
+            Event::Power(PowerState::PrepareSleep { wake_after }),
+            "send::on_power",
+        ),
+        (
+            Event::RadioState(RadioState::Failed),
+            "send::on_radio_state",
+        ),
+        (Event::TxDone(TxToken(1)), "sched::on_result"),
+    ] {
+        take_calls();
+        node.handle(event);
+        assert!(take_calls().contains(&expected), "{event:?}");
+    }
+    ALL_DUE.set(true);
+    node.handle(Event::Tick);
+    ALL_DUE.set(false);
+    assert!(take_calls().contains(&"sched::on_timer"));
+}
+
+#[test]
+fn mailbox_hears_of_an_outcome_before_the_application() {
+    let mut node = Node::new(boot());
+    let (token, outcome) = (SendToken(1), Outcome::Failed(FailReason::NoAck));
+    let (_, actions) = node.with(|ctx| ctx.outcome(token, outcome));
+    assert_eq!(take_calls(), ["mailbox::on_outcome"]);
+    assert_eq!(actions, [Action::Outcome { token, outcome }]);
+}
+
 // ---- Limits ----
+
+/// What these do by their descriptions, with every function that they call using up its limit.
+#[test]
+fn functions_that_call_others_keep_to_their_limit() {
+    use self::caller as server;
+
+    let mut node = Node::new(boot());
+    GREEDY.set(true);
+    let (_, actions) = node.with(|ctx| hook!(ctx, MANY_ACTIONS, server::on_text()));
+    GREEDY.set(false);
+    assert!(actions.len() >= HOOK_ACTIONS + FEW_ACTIONS);
+}
+
+mod caller {
+    use super::*;
+
+    pub fn on_text(ctx: &mut Ctx<'_, '_>) {
+        let origin = Origin::StockAdmin {
+            client: Slot::new(0, 0),
+            identity: IdentitySlot::Relay,
+        };
+        let mut reply = Reply::new("");
+        let _ = hook!(
+            ctx,
+            HOOK_ACTIONS,
+            command::on_line(origin, None, "ver", &mut reply)
+        );
+        let what = trial::Confirm::Command { number: None };
+        hook!(ctx, FEW_ACTIONS, trial::on_confirm(what, origin));
+    }
+}
 
 fn all_events() -> Vec<Event<'static>> {
     let power = |dbm| SettingOf::TxPower(Dbm::from_whole(dbm));
