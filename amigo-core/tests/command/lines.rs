@@ -224,6 +224,72 @@ fn some_commands_are_not_for_the_mesh() {
     );
 }
 
+/// The official app sends these to a repeater.
+#[test]
+fn commands_of_the_app_are_known() {
+    let set = format!("set prv.key {KEY}{KEY}");
+    for line in [
+        "ver",
+        "neighbors",
+        "region default",
+        "region list allowed",
+        "region list denied",
+        "get radio",
+        "get repeat",
+        "get name",
+        "get lat",
+        "get lon",
+        "get owner.info",
+        "get advert.interval",
+        "get flood.advert.interval",
+        "get path.hash.mode",
+        "get role",
+        "get public.key",
+        "set radio 910.525,62.5,7,5",
+        "set repeat on",
+        "set name a",
+        "set lat 1",
+        "set lon 1",
+        "set owner.info a",
+        "set advert.interval 60",
+        "set flood.advert.interval 3",
+        "set path.hash.mode 1",
+        "set guest.password a",
+        "password a",
+        "time 1767225600",
+        "setperm 00 1",
+        "neighbor.remove 00",
+        "region put a",
+        "region remove a",
+        "region allowf a",
+        "region denyf a",
+        "region default a",
+        "region save",
+        "region home",
+        "region load",
+        "discover.neighbors",
+        "reboot",
+        "advert",
+        "clock sync",
+        "clear stats",
+        "get af",
+        "get tx",
+        "get freq",
+        "get rxdelay",
+        "get txdelay",
+        "get direct.txdelay",
+    ] {
+        assert!(read(line, ADMIN).is_ok(), "{line}");
+    }
+    for (line, answer) in [
+        (set.as_str(), "Error, USB only"),
+        ("start ota", "Error"),
+        ("log start", "Error: unsupported"),
+    ] {
+        assert_eq!(read(line, ADMIN), Err(Refusal::Text(answer)), "{line}");
+    }
+}
+
 /// MeshCore's commands match by their start, so an old name could hide a new one.
 #[test]
 fn no_command_hides_another() {

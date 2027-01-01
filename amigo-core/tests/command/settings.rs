@@ -33,6 +33,74 @@ fn with_keys(rules: Rules) -> (Node, String) {
     (node, private.iter().map(|b| format!("{b:02X}")).collect())
 }
 
+/// What the website that sets up a node asks for and saves. It wants `> ` before a value and `OK`
+/// before the result of a change, and appends `.0` to numbers.
+#[test]
+fn config_page_session() {
+    let mut node = Node::new(BOARD);
+    for name in [
+        "radio",
+        "repeat",
+        "name",
+        "lat",
+        "lon",
+        "owner.info",
+        "advert.interval",
+        "role",
+        "flood.advert.interval",
+        "path.hash.mode",
+        "af",
+        "tx",
+        "rxdelay",
+        "txdelay",
+        "direct.txdelay",
+        "guest.password",
+    ] {
+        let answer = node.usb(&format!("get {name}"));
+        assert!(answer.starts_with("> "), "{name}: {answer}");
+        if name == "radio" {
+            assert_eq!(answer.split(',').count(), 4);
+        }
+    }
+    for line in [
+        "set radio 910.525.0,62.5.0,7.0,5.0",
+        "set repeat on",
+        "set name Hill",
+        "set lat 47.606.0",
+        "set lon -122.332.0",
+        "set owner.info Ask Ann|or Bob",
+        "set advert.interval 120.0",
+        "set flood.advert.interval 12.0",
+        "set path.hash.mode 1.0",
+        "set guest.password guest",
+        "region put west",
+        "region denyf west",
+        "region allowf west",
+        "region save",
+    ] {
+        assert!(node.usb(line).starts_with("OK"), "{line}");
+    }
+    let password = node.usb("password secret");
+    assert_eq!(password, "password now: secret");
+    for (line, answer) in [
+        ("get radio", "> 910.5250244,62.5,7,5"),
+        ("get name", "> Hill"),
+        ("get lat", "> 47.6059989"),
+        ("get owner.info", "> Ask Ann|or Bob"),
+        ("get advert.interval", "> 120"),
+        ("get flood.advert.interval", "> 12"),
+        ("get path.hash.mode", "> 1"),
+        ("region default west", " default scope is now west"),
+        ("region default", " default scope is west"),
+        ("region default <null>", " default scope is now <null>"),
+        ("region default", " default scope is <null>"),
+        ("region list allowed", "*,west"),
+        ("region list denied", "-none-"),
+    ] {
+        node.expect(line, USB, answer);
+    }
+}
+
 /// The website that sets up a node appends `.0` to every number.
 #[test]
 fn values_with_an_extra_zero_are_saved() {
@@ -97,6 +165,9 @@ fn limits_of_the_board_are_named() {
         ("get tx", "> -8"),
         ("set freq 433", "Error, must be 863 to 928.5 MHz"),
         ("set radio 433,62.5,7,5", "Error, invalid radio params"),
+        ("set dutycycle 0.9", "ERROR: dutycycle must be 1-100"),
+        ("set dutycycle 1", "OK - 1.0%"),
+        ("set dutycycle 100.1", "ERROR: dutycycle must be 1-100"),
         ("get radio", "> 0.0,62.5,8,5"),
         ("get radio.fem.rxgain", "> on"),
         ("set radio.fem.rxgain off", "OK - LoRa FEM RX gain off"),
@@ -420,6 +491,7 @@ fn a_bad_key_is_refused() {
     let (mut node, key) = with_keys(RULES);
     for bad in [
         &key[2..],
+        &key[..126],
         &format!("{key}00"),
         &key.replacen("58", "5g", 1),
         &key.replacen("58", "59", 1),

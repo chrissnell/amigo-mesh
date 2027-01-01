@@ -371,6 +371,14 @@ fn trial_keeps_old_region() {
         assert!(node.meta.trial.is_some());
         node.expect("region default", origin, " default scope is new");
 
+        // Another default was set over USB since.
+        node.usb("region put third");
+        node.meta.default = Some(node.rows.iter().flatten().last().unwrap().id);
+        for name in ["old", "new", "third"] {
+            let line = format!("region remove {name}");
+            node.expect(&line, origin, "Err - default region, use USB");
+        }
+
         // A trial of having none.
         node.meta.default = None;
         node.meta.trial = node.meta.trial.map(|trial| Trial { new: None, ..trial });
