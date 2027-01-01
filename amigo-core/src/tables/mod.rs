@@ -19,6 +19,9 @@ pub use neighbours::Neighbours;
 pub use seen::Seen;
 pub use sent::Sent;
 
+use crate::event::{RecordValue, RegionError};
+use crate::limits::CoreResources;
+use crate::region::RegionsMut;
 use crate::types::{IdentitySlot, PeerId, Slot};
 
 /// Every row is taken, and none of them may be evicted.
@@ -34,6 +37,51 @@ pub enum RestoreError {
     /// of them is in use, and the row with this number is empty. Save it as empty, or its old
     /// contents could come back after the other one is removed.
     Duplicate(u8),
+    /// The saved regions contradict each other. The table is unchanged.
+    Region(RegionError),
+}
+
+impl<
+    const CONTACTS: usize,
+    const CLIENTS: usize,
+    const SEEN: usize,
+    const TX: usize,
+    const RX: usize,
+    const INBOX: usize,
+    const NEIGHBOURS: usize,
+    const REGIONS: usize,
+    const CHANNELS: usize,
+    const SENT: usize,
+> CoreResources<CONTACTS, CLIENTS, SEEN, TX, RX, INBOX, NEIGHBOURS, REGIONS, CHANNELS, SENT>
+{
+    /// Puts one saved record in its table, before the core starts. Load each client before its
+    /// [`RecordValue::Replay`].
+    pub fn restore(&mut self, record: RecordValue<'_>) -> Result<(), RestoreError> {
+        let tables = self.tables();
+        match record {
+            RecordValue::Regions { meta, rows } => {
+                RegionsMut::new(tables.regions, tables.region_meta)
+                    .restore(&meta, rows)
+                    .map_err(RestoreError::Region)
+            }
+            RecordValue::Channel(row, channel) => {
+                Channels::new(tables.channels).restore(row, channel)
+            }
+            RecordValue::Signers(signers) => {
+                *tables.signers = *signers;
+                Ok(())
+            }
+            RecordValue::Client(row, client) => Clients::new(tables.clients).restore(row, client),
+            RecordValue::Replay {
+                row,
+                last_command,
+                last_request,
+            } => Clients::new(tables.clients).restore_replay(row, last_command, last_request),
+            RecordValue::Contact(row, contact) => {
+                Contacts::new(tables.contacts).restore(row, contact)
+            }
+        }
+    }
 }
 
 /// Where a contact or client is, after it was asked to be in the table.
