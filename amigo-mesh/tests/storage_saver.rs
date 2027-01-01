@@ -539,3 +539,84 @@ fn records_given_up_are_counted() {
         assert!(node.state().clients[0].is_some());
     });
 }
+
+/// B first. Then after a cut in between, both areas say together which one is newer.
+#[test]
+fn core_area_b_is_written_first() {
+    let flash = lived_in();
+    for key in ALL_SINGLE {
+        let mut flash = flash.clone();
+        let before = flash.clone();
+        flash.cut_power_at(amigo_flash_mock::Cut::Step(0));
+        start(&mut flash, &Start::default(), |node| {
+            assert!(node.save(key).is_err());
+        });
+        assert!(part(&flash, CORE_A) == part(&before, CORE_A));
+        let interrupted = flash.interrupted().unwrap().1;
+        assert!(CORE_B.contains(&interrupted));
+    }
+}
+
+/// An advert can arrive while the name before it is being written.
+#[test]
+fn only_the_name_that_was_saved_is_forgotten() {
+    let mut names = amigo_mesh::storage::names::NameQueue::new();
+    let row = ContactRow(0);
+    names.add(row, &meta(0x31, "One", None)).unwrap();
+    let writing = names.get(row).unwrap().number();
+    names.add(row, &meta(0x31, "Two", None)).unwrap();
+    names.remove(writing);
+    assert_eq!(names.get(row).unwrap().as_meta().name, b"Two");
+    let second = names.get(row).unwrap().number();
+    names.remove(second);
+    assert!(names.is_empty());
+}
+
+/// Both sides as a node runs them, each woken only by the other.
+#[test]
+fn the_task_and_the_loop_wake_each_other() {
+    let mut flash = lived_in();
+    restart(&mut flash, |node| {
+        rename(node, "Second");
+        let tokens = [node.token(), node.token()];
+        let mine = async {
+            // The task is already waiting for something to do.
+            embassy_futures::yield_now().await;
+            for token in tokens {
+                let now = node.time.now_for_test();
+                let class = PersistClass::Prompt;
+                let key = RecordKey::Settings;
+                node.saver.request(now, token, key, class, None).unwrap();
+                let wanted = Key::Core(key);
+                assert_eq!(node.saver.next_notice().await, Notice::Wanted(wanted));
+                let value = Value::Core(RecordRef::Settings(&node.boot.settings));
+                node.saver.supply(wanted, value);
+                let result = Ok(());
+                let answer = Notice::Persisted { token, result };
+                assert_eq!(node.saver.next_notice().await, answer);
+            }
+            assert_eq!(node.saver.flushed(), Flushed::Complete);
+        };
+        block_on(embassy_futures::select::select(
+            node.saver.run(&node.time),
+            mine,
+        ));
+    });
+    restart(&mut flash, |node| {
+        let name = &node.state().settings.identities[0].name;
+        assert_eq!(name.as_str(), "Second");
+    });
+}
+
+/// Memory of a node with the usual tables.
+#[test]
+fn the_saver_has_a_known_size() {
+    use amigo_mesh::storage::driver::Simulated;
+    use amigo_mesh::storage::flash::{CriticalSectionRawMutex, Partition};
+    use amigo_mesh::storage::gate::AlwaysPermit;
+    type Part<'a> = Partition<'a, CriticalSectionRawMutex, Simulated<MockFlash>, AlwaysPermit>;
+    type Usual<'a> = amigo_mesh::storage::saver::Saver<CriticalSectionRawMutex, Part<'a>, 200, 400>;
+    let size = size_of::<Usual<'_>>();
+    println!("{size} bytes");
+    assert!(size < 13_000, "{size}");
+}
