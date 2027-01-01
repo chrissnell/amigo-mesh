@@ -213,10 +213,10 @@ async fn peer(mesh: Mesh, before: Option<Peer>, after: bool) -> Option<Peer> {
     }
 }
 
-/// The name of who wrote this. In a channel, anyone can use any name.
+/// The name of who wrote this, or of the room that it was written in. In a channel, anyone can use any name.
 async fn sender(mesh: Mesh, message: &Message) -> Name {
     match message.sender() {
-        Sender::Node(key) => match mesh.contact(key).await {
+        Sender::Node(key) | Sender::Room { room: key, .. } => match mesh.contact(key).await {
             Some(contact) => contact.name,
             None => cut("(removed)"),
         },
