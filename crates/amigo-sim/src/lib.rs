@@ -41,6 +41,7 @@ pub mod channel;
 pub mod checks;
 pub mod clock;
 pub mod compare;
+pub mod core_node;
 mod fault;
 pub mod log;
 pub mod node;
