@@ -11,6 +11,7 @@ use amigo_proto::{
 use amigo_radio::{Access, Db, Dbm, Duration, RadioConfig, RadioState};
 
 use crate::limits::MAX_ACTIONS;
+use crate::region::OldDefault;
 use crate::settings::{AccessSettings, Applied, Settings, SettingsChange, SettingsError};
 use crate::types::{
     ChannelId, ChannelKeyLen, ChannelRow, ClientEntry, ClientId, ClientRow, ClockMark,
@@ -919,8 +920,8 @@ pub enum RegionEdit<'a> {
     /// Also for the wildcard.
     AllowFloods(RegionId, bool),
     Home(RegionId),
-    /// Replaces the whole table. Home and default are reset.
-    Replace(&'a [Option<RegionRow>]),
+    /// Replaces the whole table. Home is reset, and the default as this says.
+    Replace(&'a [Option<RegionRow>], OldDefault),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
