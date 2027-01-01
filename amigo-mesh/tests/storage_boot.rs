@@ -14,7 +14,7 @@ use amigo_mesh::storage::saver::{Report, ResetForm};
 use amigo_mesh::storage::store::{Loaded, StoreError};
 use amigo_proto::{PublicKey, SharedSecret};
 use storage_common::node::*;
-use storage_common::{Random, fail_reads_after, seeds};
+use storage_common::{Random, fail_reads_after, fail_some_reads, seeds};
 
 const DAY: u32 = 24 * 60 * 60;
 const BLOCK: u32 = 600;
@@ -811,6 +811,52 @@ fn a_passing_read_error_changes_nothing() {
             });
         }
     }
+}
+
+/// Whichever read it is.
+#[test]
+fn two_read_errors_in_a_row_change_nothing() {
+    let flash = lived_in();
+    let old = restart(&mut flash.clone(), |node| node.state());
+    let reads = {
+        let mut flash = flash.clone();
+        let reads = flash.stats().reads;
+        restart(&mut flash, |_| {});
+        flash.stats().reads - reads
+    };
+    for good in 0..reads {
+        let mut flash = flash.clone();
+        fail_some_reads(good, 2, || {
+            restart(&mut flash, |node| {
+                assert_eq!(node.report, Report::default(), "read {good}");
+                assert_eq!(node.state(), old, "read {good}");
+            });
+        });
+    }
+}
+
+/// Then it could be that the node had one.
+#[test]
+fn a_needed_identity_waits_until_everything_can_be_read() {
+    let with = Start {
+        config: TWO_IDENTITIES,
+        ..Start::default()
+    };
+    let mut flash = lived_in();
+    restart(&mut flash, |node| {
+        node.boot.settings.relay = RelayMode::On;
+        node.save(RecordKey::Settings).unwrap();
+    });
+    fail(&mut flash, Operation::Read, GOOD);
+    start(&mut flash, &with, |node| {
+        assert!(node.report.safe_mode);
+        assert!(node.boot.keys[0].is_some() && node.boot.keys[1].is_none());
+        assert!(node.save(RELAY).is_err());
+    });
+    flash.clear_faults();
+    start(&mut flash, &with, |node| {
+        assert!(!node.report.safe_mode && node.boot.keys[1].is_some());
+    });
 }
 
 /// Most nodes never need the third copy.

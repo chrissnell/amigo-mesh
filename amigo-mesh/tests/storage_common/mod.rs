@@ -110,14 +110,20 @@ impl Random {
 pub struct Shared<'a>(pub &'a RefCell<MockFlash>, pub &'a Cell<Option<(u32, u32)>>);
 
 thread_local! {
-    static READS_LEFT: Cell<Option<u64>> = const { Cell::new(None) };
+    /// How many reads work, and how many fail after that.
+    static READS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// Runs something while `fails` reads of [`Shared`] flash fail after `good` ones.
+pub fn fail_some_reads(good: u64, fails: u64, run: impl FnOnce()) {
+    READS.set((good, fails));
+    run();
+    READS.set((0, 0));
 }
 
 /// Runs something while only so many more reads of [`Shared`] flash work.
 pub fn fail_reads_after(count: u64, run: impl FnOnce()) {
-    READS_LEFT.set(Some(count));
-    run();
-    READS_LEFT.set(None);
+    fail_some_reads(count, u64::MAX, run);
 }
 
 impl ErrorType for Shared<'_> {
@@ -129,9 +135,13 @@ impl ReadNorFlash for Shared<'_> {
     const READ_SIZE: usize = MockFlash::READ_SIZE;
 
     async fn read(&mut self, offset: u32, bytes: &mut [u8]) -> core::result::Result<(), MockError> {
-        match READS_LEFT.get() {
-            Some(0) => return Err(MockError::Injected(Operation::Read)),
-            left => READS_LEFT.set(left.map(|left| left - 1)),
+        match READS.get() {
+            (0, 0) => {}
+            (0, fails) => {
+                READS.set((0, fails - 1));
+                return Err(MockError::Injected(Operation::Read));
+            }
+            (good, fails) => READS.set((good - 1, fails)),
         }
         self.0.borrow_mut().read(offset, bytes).await
     }
