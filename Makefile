@@ -197,7 +197,7 @@ golden-check: host-rust
 # ---- Firmware ----
 
 BOOTLOADER := bootloader/esp32s3-rollback.bin
-PARTITIONS := amigo-mesh/partitions/16mb.csv
+PARTITIONS := crates/amigo-mesh/partitions/16mb.csv
 # Start of the name of a log of `make bootloader-test`.
 LOG_PREFIX ?= bootloader
 export ESPFLASH BOOTLOADER PARTITIONS

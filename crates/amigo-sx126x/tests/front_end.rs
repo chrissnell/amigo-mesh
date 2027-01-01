@@ -2,7 +2,7 @@
 //! firmware, which cannot run tests on a computer.
 
 #[allow(dead_code, reason = "the firmware uses all of it")]
-#[path = "../../apps/heltec-v4/src/board/front_end.rs"]
+#[path = "../../../apps/heltec-v4/src/board/front_end.rs"]
 mod front_end;
 
 use std::cell::Cell;

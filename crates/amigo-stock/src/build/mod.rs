@@ -30,7 +30,9 @@ fn crate_dir() -> &'static Path {
 /// The `target` directory of the repository, where everything built or fetched goes. It does not follow
 /// `CARGO_TARGET_DIR`, so that fuzz targets and other workspaces find the same libraries.
 pub fn target_dir() -> PathBuf {
-    crate_dir().with_file_name("target")
+    // This crate is in `crates/`.
+    let repository = crate_dir().ancestors().nth(2);
+    repository.unwrap_or(crate_dir()).join("target")
 }
 
 /// Whether the sanitized libraries are in use. They stay loaded until the process ends, because the

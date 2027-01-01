@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 fn kept(name: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .with_file_name("testdata/golden")
+        .join("../../testdata/golden")
         .join(name);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }

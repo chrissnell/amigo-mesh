@@ -27,7 +27,7 @@ from pathlib import Path
 
 ESPFLASH = os.environ.get("ESPFLASH", "espflash")
 BOOTLOADER = os.environ.get("BOOTLOADER", "bootloader/esp32s3-rollback.bin")
-PARTITIONS = os.environ.get("PARTITIONS", "amigo-mesh/partitions/16mb.csv")
+PARTITIONS = os.environ.get("PARTITIONS", "crates/amigo-mesh/partitions/16mb.csv")
 CHIP = ["--chip", "esp32s3"]
 # The same as in the bootloader, or espflash changes its header.
 FLASH = ["--flash-size", "16mb", "--flash-mode", "dio", "--flash-freq", "80mhz"]
