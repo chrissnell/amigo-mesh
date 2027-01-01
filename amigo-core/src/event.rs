@@ -683,7 +683,9 @@ impl Default for Actions {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Delivery<'a> {
     pub identity: IdentitySlot,
-    pub link: Link,
+    /// `None` if it comes from our own other identity, and in [`EMPTY`](Self::EMPTY). Then there
+    /// is no signal to report, and `snr` and `rssi` are 0.
+    pub link: Option<Link>,
     pub trust: Trust,
     pub from: Sender<'a>,
     pub addressing: Addressing,
@@ -704,7 +706,7 @@ impl Delivery<'_> {
     /// What an outdated slot gives.
     pub const EMPTY: Self = Self {
         identity: IdentitySlot::Endpoint,
-        link: Link::LORA,
+        link: None,
         trust: Trust::Unproven,
         from: Sender::Unknown,
         addressing: Addressing::Direct,
@@ -723,6 +725,8 @@ impl Delivery<'_> {
 pub enum Sender<'a> {
     Contact(ContactId, PublicKey),
     Client(ClientId, PublicKey),
+    /// This identity of our own node, with its key.
+    Own(IdentitySlot, PublicKey),
     /// The name in a channel message. Anybody in the channel can write any name.
     Claimed(&'a [u8]),
     Unknown,
@@ -1190,6 +1194,7 @@ impl fmt::Debug for Sender<'_> {
         match self {
             Self::Contact(id, key) => f.debug_tuple("Contact").field(id).field(key).finish(),
             Self::Client(id, key) => f.debug_tuple("Client").field(id).field(key).finish(),
+            Self::Own(slot, key) => f.debug_tuple("Own").field(slot).field(key).finish(),
             Self::Claimed(name) => f.debug_tuple("Claimed").field(&Hidden(name.len())).finish(),
             Self::Unknown => f.write_str("Unknown"),
         }

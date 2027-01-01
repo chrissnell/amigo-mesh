@@ -232,7 +232,7 @@ fn edges(key: SettingKey) -> (Vec<Setting<'static>>, Vec<Setting<'static>>) {
             ],
         ),
         SettingKey::TxPower => (vec![dbm(-36), dbm(112)], vec![dbm(-37), dbm(113)]),
-        SettingKey::AirtimeFactor => floats(SettingOf::AirtimeFactor, 9.0),
+        SettingKey::AirtimeFactor => floats(SettingOf::AirtimeFactor, 99.0),
         SettingKey::RxDelayBase => floats(SettingOf::RxDelayBase, 20.0),
         SettingKey::TxDelayFactor => floats(SettingOf::TxDelayFactor, 2.0),
         SettingKey::DirectTxDelayFactor => floats(SettingOf::DirectTxDelayFactor, 2.0),
@@ -355,6 +355,27 @@ fn settings_out_of_range_named() {
             assert_eq!(settings, repeater());
         }
     }
+}
+
+/// `set dutycycle 1` stores 99 (`CommonRadioPrefs.cpp:109`), and `set af` at most 9.
+#[test]
+fn airtime_factor_covers_every_duty_cycle() {
+    for factor in [0.0, 9.0, 99.0] {
+        let mut s = repeater();
+        let setting = SettingOf::AirtimeFactor(factor);
+        assert_eq!(set(&mut s, setting, ADMIN), Ok(Applied::Now));
+        assert_eq!(s.airtime_factor, factor);
+    }
+    for percent in 1..=100_u8 {
+        let setting = SettingOf::AirtimeFactor(100.0 / f32::from(percent) - 1.0);
+        assert!(set(&mut repeater(), setting, ADMIN).is_ok(), "{percent} %");
+    }
+    let mut s = repeater();
+    assert_eq!(
+        set(&mut s, SettingOf::AirtimeFactor(100.0), ADMIN),
+        Err(SettingsError::OutOfRange(SettingKey::AirtimeFactor))
+    );
+    assert_eq!(s, repeater());
 }
 
 /// Each setting changes something, so none is accepted and then forgotten.

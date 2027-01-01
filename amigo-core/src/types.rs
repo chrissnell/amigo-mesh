@@ -6,7 +6,8 @@ use core::marker::PhantomData;
 use core::num::NonZeroU32;
 
 use amigo_proto::{
-    AckCode, ChannelHash, NodeType, PacketHash, PathBuf, PublicKey, RegionKey, SharedSecret,
+    AckCode, ChannelHash, NodeType, PacketHash, PathBuf, PathHashSize, PublicKey, RegionKey,
+    SharedSecret,
 };
 use amigo_radio::{Db, Dbm, Duration, Instant, RadioState};
 
@@ -99,6 +100,11 @@ impl<T, const N: usize> RowStore<T, N> {
         }
     }
 
+    /// See [`Rows::get`]. For reading, this needs no `&mut`.
+    pub fn get(&self, slot: Slot<T>) -> Option<&T> {
+        find(&self.generations, &self.values, slot)
+    }
+
     pub const fn rows(&mut self) -> Rows<'_, T> {
         Rows {
             generations: &mut self.generations,
@@ -148,9 +154,7 @@ impl<T> Rows<'_, T> {
 
     /// The value, unless the row is empty or in use for something else by now.
     pub fn get(&self, slot: Slot<T>) -> Option<&T> {
-        self.values
-            .get(self.current(slot)?)
-            .and_then(Option::as_ref)
+        find(self.generations, self.values, slot)
     }
 
     /// See [`get`](Self::get). To put in another value, use [`put`](Self::put).
@@ -178,9 +182,18 @@ impl<T> Rows<'_, T> {
     }
 
     fn current(&self, slot: Slot<T>) -> Option<usize> {
-        let row = usize::from(slot.index);
-        (self.generations.get(row) == Some(&slot.generation)).then_some(row)
+        current(self.generations, slot)
     }
+}
+
+/// The row of a slot, unless it is in use for something else by now.
+fn current<T>(generations: &[u16], slot: Slot<T>) -> Option<usize> {
+    let row = usize::from(slot.index);
+    (generations.get(row) == Some(&slot.generation)).then_some(row)
+}
+
+fn find<'a, T>(generations: &[u16], values: &'a [Option<T>], slot: Slot<T>) -> Option<&'a T> {
+    values.get(current(generations, slot)?)?.as_ref()
 }
 
 /// An outgoing packet.
@@ -839,6 +852,7 @@ drop_reasons! {
 pub struct TxRow {
     pub state: TxState,
     pub owner: TxOwner,
+    /// Has no meaning if `peer` is [`PeerId::Own`]: such a packet never goes on air.
     pub link: Link,
     /// Lower goes first.
     pub priority: u8,
@@ -921,11 +935,15 @@ pub enum TxExpects {
     Reply,
 }
 
-/// A row that holds a shared secret.
+/// Another node that we share a secret with, or our own other identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PeerId {
+    /// The row has the secret, like the next one.
     Contact(ContactId),
     Client(ClientId),
+    /// This identity of our own node, when the other one writes to it or hears from it. It has no
+    /// row, and the core keeps the secret of the two.
+    Own(IdentitySlot),
 }
 
 /// The region that a flood is sent in.
@@ -1009,7 +1027,9 @@ pub enum RxWait {
 pub struct InboxRow {
     pub state: InboxState,
     pub identity: IdentitySlot,
-    pub link: Link,
+    /// `None` if it comes from our own other identity. Then there is no signal to report, and
+    /// `snr` and `rssi` are 0.
+    pub link: Option<Link>,
     pub trust: Trust,
     pub from: InboxSender,
     /// `None` if it was sent to us alone.
@@ -1051,11 +1071,13 @@ pub enum InboxState {
 /// free one, it refuses the request as busy, before it uses the number of a signed command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingReply {
-    /// Who asked. If its row is gone, so is the way to answer.
+    /// Who asked. If the row of a contact or client is gone, so is the way to answer.
+    /// [`PeerId::Own`] is always there.
     pub peer: PeerId,
     /// The identity that was asked.
     pub identity: IdentitySlot,
-    pub link: Link,
+    /// `None` if our own other identity asked. Then the reply does not go on air either.
+    pub link: Option<Link>,
     pub port: Port,
     /// The request's tag, which the reply repeats.
     pub tag: u32,
@@ -1066,12 +1088,28 @@ pub struct PendingReply {
     pub until: Instant,
     /// The path that the request came by, if it was flooded. The reply tells it to the sender.
     pub flooded: Option<PathBuf>,
+    /// For the reply, if it is flooded. Like the next one, it is filled together with the row,
+    /// because the packet that it follows from is gone when the reply is sent.
+    ///
+    /// A repeater or sensor stores the region of a flooded request, if it knows the region and
+    /// allows floods in it, and [`RegionChoice::None`] for a flood without a region, if it allows
+    /// those. A first region code of 0 also counts as no region (`RegionMap.cpp:191`). In all
+    /// other cases, and always for a chat identity, it is [`RegionChoice::Default`].
+    pub region: RegionChoice,
+    /// Of the paths in a flooded reply. A repeater or sensor stores the size that the request
+    /// used, also if that was not flooded. A chat identity stores that of its own settings, see
+    /// [`Settings::path_hash_size`](crate::Settings::path_hash_size).
+    pub hash_size: PathHashSize,
+    /// The sender asked for an answer of the application. If not, this is a signed command that is
+    /// being saved, and it is confirmed as soon as it is delivered.
+    pub want_reply: bool,
 }
 
 /// Who sent a message in the inbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InboxSender {
-    /// The row has the key. If it is gone, so is the way to answer.
+    /// The row of a contact or client has the key. If it is gone, so is the way to answer.
+    /// [`PeerId::Own`] has no row and is always there.
     Peer(PeerId),
     /// The data starts with a name that anybody could have written.
     Claimed,
@@ -1355,6 +1393,10 @@ pub struct Counters {
     pub forced: u32,
     pub tx_airtime: Duration,
     pub rx_airtime: Duration,
+    /// Results of a transmission with an unknown or old token. They are ignored.
+    pub late_tokens: u32,
+    /// Transmissions without any result in time. They count as failed.
+    pub lost_results: u32,
     /// Faults, as MeshCore's status reports them.
     pub errors: u16,
     /// By [`IdentitySlot`]: packets whose first byte is that of the identity, but which no key

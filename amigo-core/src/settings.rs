@@ -24,7 +24,8 @@ pub struct Settings {
     pub radio: RadioValues,
     /// At the antenna.
     pub tx_power: Dbm,
-    /// Silence after sending, as a multiple of the time on air.
+    /// Silence after sending, as a multiple of the time on air. 0 to 99, which is a share of the
+    /// time of 100 to 1 percent.
     pub airtime_factor: f32,
     pub rx_delay_base: f32,
     pub tx_delay_factor: f32,
@@ -373,6 +374,8 @@ settings! {
         /// Takes effect at the next start.
         Radio(frequency: Hertz, lora: LoraParams),
         TxPower(value: Dbm),
+        /// 0 to 99, as `set dutycycle` needs. `set af` takes only 0 to 9, and must check that
+        /// itself (`CommonRadioPrefs.cpp:88`).
         AirtimeFactor(value: f32),
         RxDelayBase(value: f32),
         TxDelayFactor(value: f32),
@@ -712,7 +715,7 @@ impl Settings {
                 applied = self.set_radio(key, frequency, lora, origin)?;
             }
             SettingOf::TxPower(power) => applied = self.set_power(key, power, origin)?,
-            SettingOf::AirtimeFactor(value) => self.airtime_factor = float(key, value, 0.0, 9.0)?,
+            SettingOf::AirtimeFactor(value) => self.airtime_factor = float(key, value, 0.0, 99.0)?,
             SettingOf::RxDelayBase(value) => self.rx_delay_base = float(key, value, 0.0, 20.0)?,
             SettingOf::TxDelayFactor(value) => self.tx_delay_factor = float(key, value, 0.0, 2.0)?,
             SettingOf::DirectTxDelayFactor(value) => {

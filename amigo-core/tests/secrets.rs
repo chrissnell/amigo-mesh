@@ -322,7 +322,7 @@ fn rows_hide_their_contents() {
     let inbox = InboxRow {
         state: InboxState::Delivered,
         identity: RELAY,
-        link: Link::LORA,
+        link: Some(Link::LORA),
         trust: Trust::Contact,
         from: InboxSender::Claimed,
         channel: Some(ChannelId(0)),
