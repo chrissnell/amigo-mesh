@@ -10,6 +10,7 @@ before it has been marked valid is never started again, and the previous image c
 | Built in | `espressif/idf`, by the digest in `version.env` |
 | SHA-256 | in `esp32s3-rollback.bin.sha256` |
 | Settings | `idf/sdkconfig.defaults` |
+| Flash | DIO, 80 MHz, 16 MB |
 | Licence | Apache-2.0 and MIT, in `LICENSES.txt`. Pass that file on together with the binary. |
 
 Secure boot, flash encryption and rollback protection by eFuse are off, because they cannot be
@@ -21,10 +22,14 @@ undone. The build fails if the program contains anything that writes an eFuse.
 the board starts the image just written. By hand, with the files of a release:
 
 ```
-espflash flash --chip esp32s3 --flash-size 16mb --bootloader bootloader-esp32s3.bin \
-    --partition-table partitions-16mb.csv --target-app-partition ota_0 --erase-parts otadata \
+espflash flash --chip esp32s3 --flash-size 16mb --flash-mode dio --flash-freq 80mhz \
+    --bootloader bootloader-esp32s3.bin --partition-table partitions-16mb.csv --target-app-partition ota_0 --erase-parts otadata \
     heltec-v4-v4-r8.elf
 ```
+
+Do not leave out the flash options. `espflash` writes them into the header of the bootloader, and
+takes 40 MHz if it is not told otherwise. `make verify` fails if the bootloader and an application
+have different ones.
 
 ## Building it again
 

@@ -88,7 +88,7 @@ help:
 	@echo
 	@echo 'make bootloader-check    build the bootloader twice from source and compare (needs Docker)'
 	@echo 'make bootloader-tests    names of the tests of the bootloader on a board'
-	@echo 'make bootloader-test TEST=... PORT=/dev/...    ERASES the board; see $(BENCH)/README.md'
+	@echo 'make bootloader-test TEST=... PORT=/dev/... MAC=... LOGS=...    ERASES the board; see $(BENCH)/README.md'
 	@echo
 	@echo 'Needs rustup, cargo-nextest $(NEXTEST_VERSION), cargo-deny $(DENY_VERSION), espflash $(ESPFLASH_VERSION), and:'
 	@echo '  rustup toolchain install stable --component clippy,rustfmt --target $(BARE_TARGET)'
@@ -102,7 +102,7 @@ print-%:
 # ---- verify ----
 
 .PHONY: verify verify-start verify-end
-verify: verify-start lint probe stock golden-check test mixed-once bootloader app size verify-end
+verify: verify-start lint probe stock golden-check test mixed-once bootloader app size image verify-end
 
 verify-start:
 	@mkdir -p target && rm -f $(NOT_RUN)
@@ -198,14 +198,20 @@ golden-check: host-rust
 
 BOOTLOADER := bootloader/esp32s3-rollback.bin
 PARTITIONS := amigo-mesh/partitions/16mb.csv
+# Start of the name of a log of `make bootloader-test`.
+LOG_PREFIX ?= bootloader
 export ESPFLASH BOOTLOADER PARTITIONS
 
-.PHONY: app size dist flash bootloader bootloader-check bootloader-tests bootloader-test
+.PHONY: app size image dist flash bootloader bootloader-check bootloader-tests bootloader-test
 app: esp-rust
 	$(on-esp) tools/apps.sh build $(APPS)
 
 size:
 	@$(on-esp) tools/apps.sh size $(APPS)
+
+# What would be flashed: our bootloader unchanged, and the same flash settings in the application.
+image: app
+	$(on-esp) tools/apps.sh image $(APPS)
 
 dist: app
 	$(on-esp) tools/apps.sh dist $(APPS)
@@ -229,7 +235,9 @@ flash: esp-rust
 bootloader-test: bootloader
 	@test -n "$(PORT)" || { echo 'bootloader-test: name the port, so that the wrong board is not erased: PORT=/dev/...'; exit 1; }
 	@test -n "$(TEST)" || { echo 'bootloader-test: name the test: TEST=...; see make bootloader-tests'; exit 1; }
-	$(BENCH)/bench.py run $(TEST) --port $(PORT)
+	@test -n "$(MAC)" || { echo 'bootloader-test: give the MAC address of the board that may be erased: MAC=...'; exit 1; }
+	@test -n "$(LOGS)" || { echo 'bootloader-test: name a directory for the log: LOGS=...'; exit 1; }
+	$(BENCH)/bench.py run $(TEST) --port $(PORT) --mac $(MAC) --logs $(LOGS) --prefix $(LOG_PREFIX)
 
 # ---- Dependencies ----
 

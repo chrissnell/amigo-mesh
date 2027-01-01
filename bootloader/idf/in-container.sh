@@ -24,6 +24,9 @@ is BOOTLOADER_APP_ROLLBACK_ENABLE 1
 is BOOTLOADER_WDT_ENABLE 1
 is BOOTLOADER_WDT_TIME_MS 9000
 is PARTITION_TABLE_OFFSET 0x8000
+is ESPTOOLPY_FLASHMODE_DIO 1
+is ESPTOOLPY_FLASHFREQ_80M 1
+is ESPTOOLPY_FLASHSIZE_16MB 1
 off BOOTLOADER_APP_ANTI_ROLLBACK
 off SECURE_BOOT
 off SECURE_FLASH_ENC_ENABLED
@@ -35,7 +38,7 @@ off BOOTLOADER_SKIP_VALIDATE_ALWAYS
 off BOOTLOADER_FACTORY_RESET
 off BOOTLOADER_APP_TEST
 off EFUSE_VIRTUAL
-echo "check: ESP-IDF $found: rollback on, watchdog 9000 ms, secure boot, flash encryption and eFuse rollback off"
+echo "check: ESP-IDF $found: rollback on, watchdog 9000 ms, flash at 80 MHz, secure boot, flash encryption and eFuse rollback off"
 
 # ---- What the compiler made of them ----
 

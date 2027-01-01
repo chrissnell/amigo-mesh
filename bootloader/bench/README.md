@@ -22,8 +22,18 @@ Nothing is transmitted. Nothing needs to be connected except USB; a flash of 16 
 ## Running
 
 ```
-make bootloader-test TEST=good_image_is_kept PORT=/dev/...
+make bootloader-test TEST=good_image_is_kept PORT=/dev/... MAC=01:23:45:67:89:ab LOGS=DIRECTORY
 ```
+
+`MAC` is the address of the board that may be erased. The test stops before it writes anything if
+the board on `PORT` has another one. It first compares the serial number that the USB device gave
+the computer, which for the ESP32-S3 is the same address, and does not open the port if that
+differs. Then it asks the chip. After a power cut it does both again. This needs a board whose USB
+socket is connected to the chip itself, on macOS or Linux.
+
+Everything the test and the board print goes to the terminal and, at the same moment, to
+`LOGS/bootloader-TEST-HHMMSS.log`, which can be followed with `tail -f`. `LOG_PREFIX=` changes the
+first part of the name. The first line says what the test does, the last one how it ended.
 
 | `TEST` | The update | Besides the common conditions, it passes only if |
 |---|---|---|
@@ -40,10 +50,14 @@ the end is `Valid` or `Aborted` as expected, the old image refused to mark the o
 and `lkg`, `core_a` and `core_b` are unchanged.
 
 The last line is `TEST: PASS` or `TEST: FAIL: ` with the condition that was not met.
-`NOT FINISHED` means that `espflash` failed. Then the test says nothing about the bootloader.
+`NOT FINISHED` means that the connection failed, or that it is the wrong board. Then the test says
+nothing about the bootloader.
 
-Do not open a serial monitor during a test. It can reset the board, and a reset ends a trial. Such
-a reset shows in the journal as a reset reason that does not fit, and the test fails.
+The result comes from the journal in flash, not from what was printed: after some resets the port
+vanishes for a moment, and the first lines after that can be missing in the log.
+
+Do not open a serial monitor during a test: the test reads the port itself. A monitor
+can also reset the board, and a reset ends a trial. Such a reset shows in the journal as a reset reason that does not fit, and the test fails.
 
 ## Afterwards
 

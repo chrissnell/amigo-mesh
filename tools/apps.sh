@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: apps.sh clippy|build|size|dist|flash DIRECTORY...
+# Usage: apps.sh clippy|build|size|image|dist|flash DIRECTORY...
 # `flash` also reads BOARD and PORT. The Makefile sets ESPFLASH, BOOTLOADER and PARTITIONS.
 # An application that has the features `v4` and `v4-r8` is built once for each.
 set -euo pipefail
@@ -7,7 +7,8 @@ root=$PWD
 action=$1
 shift
 target=xtensa-esp32s3-none-elf
-chip=(--chip esp32s3 --flash-size 16mb)
+# The same as in the bootloader. `apps.sh image` checks that.
+chip=(--chip esp32s3 --flash-size 16mb --flash-mode dio --flash-freq 80mhz)
 
 boards() {
     local board found=0
@@ -36,7 +37,7 @@ elf() {
 
 # Never leave these to espflash: its own bootloader cannot undo a bad update, and its own
 # partition table has no place for our data.
-if [[ $action == flash || $action == dist ]]; then
+if [[ $action == flash || $action == dist || $action == image ]]; then
     for file in "$BOOTLOADER" "$PARTITIONS"; do
         [[ -f $file ]] || { echo "error: $file is missing" >&2; exit 1; }
     done
@@ -74,6 +75,13 @@ for app in "$@"; do
                 top == 64 { code += $2; flash += $2 }
                 top == 63 { data += $2; if ($1 ~ /^\.data/) flash += $2 }
                 END { printf "%-28s %10d %10d %10d %10d\n", name, flash, code, data, stack }'
+            ;;
+        image)
+            mkdir -p target/images
+            "$ESPFLASH" save-image "${chip[@]}" --merge --skip-padding --bootloader "$BOOTLOADER" \
+                --partition-table "$PARTITIONS" --target-app-partition ota_0 \
+                "$(elf "$app" "$board")" "target/images/$name.bin" >/dev/null
+            bootloader/check.sh "target/images/$name.bin"
             ;;
         dist)
             cp "$(elf "$app" "$board")" "target/dist/$name.elf"
