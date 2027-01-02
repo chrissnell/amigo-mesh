@@ -916,4 +916,4 @@ fn read_position(data: &[u8]) -> Option<Position> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
