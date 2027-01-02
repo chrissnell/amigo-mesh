@@ -18,8 +18,8 @@ use amigo_core::{
 };
 use amigo_flash_mock::Operation;
 use amigo_mesh::gate::RadioGate;
-use amigo_mesh::mesh_task::{Logic, MeshTask, Parts, RESTART_LIMIT};
-use amigo_mesh::radio_task::{RadioPort, RadioTask};
+use amigo_mesh::mesh_task::{Logic, MOST_WORK, MeshTask, Parts, RESTART_LIMIT, WORK_PAUSE};
+use amigo_mesh::radio_task::{RadioPort, RadioTask, Time};
 use amigo_mesh::start::{
     BoardCell, ConsoleCell, ConsolePort, Kept, LineTooLong, MAX_LINE, REPLY_QUEUE, Raw, ResetCause,
 };
@@ -406,6 +406,8 @@ fn input_waits_at_most_one_work() {
     });
     bench.command("0");
     bench.executor.settle();
+    // There is a pause before the third.
+    bench.executor.advance(WORK_PAUSE);
     assert_eq!(
         bench.take_calls(),
         [
@@ -418,6 +420,129 @@ fn input_waits_at_most_one_work() {
             "Command 3"
         ]
     );
+}
+
+/// Pieces of work with these lengths, over and over.
+fn work_without_end(bench: &Bench, lengths: &'static [u64]) {
+    let clock = bench.executor.time.clock.clone();
+    let mut lengths = lengths.iter().cycle();
+    bench.script.borrow_mut().on_work = Box::new(move |_| {
+        clock.advance(ms(*lengths.next().unwrap()));
+        true
+    });
+}
+
+#[test]
+fn slow_work_leaves_pauses_for_applications() {
+    for lengths in [&[50][..], &[50, 31, 47], &[1], &[99], &[200]] {
+        let mut bench = Bench::ready(ORDINARY, nothing());
+        work_without_end(&bench, lengths);
+        // It has the lowest priority, so it runs only while the loop waits.
+        let gaps = Rc::new(RefCell::new(Vec::new()));
+        let (seen, time) = (Rc::clone(&gaps), bench.executor.time.clone());
+        bench.executor.spawn(async move {
+            loop {
+                let before = time.now();
+                time.wait_until(before + ms(1)).await;
+                seen.borrow_mut().push(time.now().since(before));
+            }
+        });
+        bench.executor.advance(secs(20));
+        let longest = *gaps.borrow().iter().max().unwrap();
+        let last_piece = ms(*lengths.iter().max().unwrap());
+        assert!(
+            longest <= MOST_WORK + last_piece,
+            "{lengths:?}: {longest:?}"
+        );
+        assert!(gaps.borrow().len() > 1000, "{lengths:?}");
+        assert!(!bench.chip.watchdog_bites());
+    }
+}
+
+#[test]
+fn pauses_lose_no_work_and_cost_a_fifth() {
+    for length in [1, 7, 50, 66, 99, 100, 101] {
+        let mut bench = Bench::ready(ORDINARY, nothing());
+        let clock = bench.executor.time.clock.clone();
+        let done = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&done);
+        let mut waiting = 0..200;
+        bench.script.borrow_mut().on_work = Box::new(move |_| {
+            let Some(piece) = waiting.next() else {
+                return false;
+            };
+            clock.advance(ms(length));
+            seen.borrow_mut().push((clock.now(), piece));
+            true
+        });
+        let from = bench.executor.time.now();
+        bench.command("go");
+        bench.executor.advance(secs(60));
+        let done = done.borrow();
+        assert!(done.iter().map(|(_, piece)| *piece).eq(0..200));
+        let took = done.last().unwrap().0.since(from);
+        let work = ms(length * 200);
+        assert!(took > work, "there are pauses");
+        assert!(took <= ms(length * 240), "{length} ms: {took:?}");
+    }
+}
+
+#[test]
+fn all_but_slow_work_goes_on_in_a_pause() {
+    let mut bench = Bench::ready(
+        ORDINARY,
+        Box::new(|event, out, _| {
+            if matches!(event, Event::Command { .. }) {
+                out.push(persist(1, PersistClass::Critical));
+            }
+        }),
+    );
+    work_without_end(&bench, &[50]);
+    bench.command("begin");
+    bench.executor.settle();
+    assert!(bench.take_calls().contains(&"work".into()));
+
+    bench.command("one");
+    bench.radio.play(frame(1));
+    bench.apps.request(Event::TextListeners(true));
+    bench.script.borrow_mut().deadline = Some(bench.executor.time.now() + ms(2));
+    bench.executor.advance(WORK_PAUSE - ms(1));
+    let mut calls = bench.take_calls();
+    calls.sort();
+    assert_eq!(
+        calls,
+        [
+            "Command one",
+            "Persisted",
+            "Received",
+            "TextListeners",
+            "Tick"
+        ]
+    );
+    bench.executor.advance(ms(1));
+    assert_eq!(bench.take_calls()[..2], ["work", "work"]);
+}
+
+#[test]
+fn work_now_and_then_never_waits_for_a_pause() {
+    let mut bench = Bench::ready(ORDINARY, nothing());
+    let clock = bench.executor.time.clock.clone();
+    let wanted = Rc::new(RefCell::new(false));
+    let waits = Rc::clone(&wanted);
+    bench.script.borrow_mut().on_work = Box::new(move |_| {
+        let is_wanted = waits.replace(false);
+        if is_wanted {
+            clock.advance(ms(90));
+        }
+        is_wanted
+    });
+    for _ in 0..20 {
+        *wanted.borrow_mut() = true;
+        bench.command("go");
+        bench.executor.settle();
+        assert_eq!(bench.take_calls(), ["Command go", "work"]);
+        bench.executor.advance(WORK_PAUSE);
+    }
 }
 
 #[test]

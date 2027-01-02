@@ -43,6 +43,10 @@ const FLUSH_LOOK: Duration = Duration::from_millis(20);
 const MOST_TICKS: u32 = 16;
 /// Inputs, before the tasks beside this one get a turn.
 const MOST_INPUTS: u32 = 64;
+/// Slow work, before threads of lower priority get a turn. The last piece may go over it.
+pub const MOST_WORK: Duration = Duration::from_millis(100);
+/// That turn. Everything but slow work goes on meanwhile.
+pub const WORK_PAUSE: Duration = Duration::from_millis(20);
 
 /// The logic of a node: events in, actions out. It is [`Core`], or a stand-in in a test.
 ///
@@ -216,6 +220,46 @@ struct Leaving {
     until: Option<Instant>,
 }
 
+/// When to do slow work. This loop runs above the applications, so they stand still while it is busy.
+#[derive(Default)]
+struct Pace {
+    /// The start of the first piece of work since the last pause.
+    busy_since: Option<Instant>,
+    /// Since then, all waits together.
+    waited: Duration,
+    pause_until: Option<Instant>,
+}
+
+impl Pace {
+    fn may_work(&mut self, now: Instant) -> bool {
+        if let Some(until) = self.pause_until {
+            if now < until {
+                return false;
+            }
+            *self = Self::default();
+        }
+        if self
+            .busy_since
+            .is_some_and(|from| now.since(from) >= MOST_WORK)
+        {
+            self.pause_until = Some(now + WORK_PAUSE);
+            return false;
+        }
+        true
+    }
+
+    fn worked(&mut self, from: Instant) {
+        self.busy_since.get_or_insert(from);
+    }
+
+    fn waited(&mut self, time: Duration) {
+        self.waited += time;
+        if self.waited >= WORK_PAUSE {
+            *self = Self::default();
+        }
+    }
+}
+
 /// What the loop is made of. All but the first two are shared with other parts of the node.
 pub struct Parts<'a, L, A, F, T, P, const CONTACTS: usize, const CONTACT_KEYS: usize> {
     pub logic: L,
@@ -250,6 +294,7 @@ pub struct MeshTask<'a, L, A, F, T, P, const CONTACTS: usize, const CONTACT_KEYS
     /// The first save of the clock mark. Applications wait for it.
     clock_mark: Option<PersistToken>,
 
+    pace: Pace,
     keeper: Keeper,
     reboots: RadioReboots,
     look_at: Instant,
@@ -283,6 +328,7 @@ where
             sending: false,
             opening: false,
             clock_mark: None,
+            pace: Pace::default(),
             keeper: Keeper::default(),
             look_at: now,
             board: BoardState::default(),
@@ -335,9 +381,12 @@ where
             ticks += 1;
             self.tell(Event::Tick);
         }
-        let worked = inputs < MOST_INPUTS && {
-            let now = self.parts.time.now();
+        let now = self.parts.time.now();
+        let worked = inputs < MOST_INPUTS && self.pace.may_work(now) && {
             let worked = self.parts.logic.work(now, &mut self.out);
+            if worked {
+                self.pace.worked(now);
+            }
             self.carry_out();
             worked
         };
@@ -361,7 +410,11 @@ where
             time,
             ..
         } = &mut self.parts;
+        let from = time.now();
         let mut until = self.look_at;
+        if let Some(pause) = self.pace.pause_until {
+            until = until.min(pause);
+        }
         if let Some(due) = logic.next_deadline() {
             until = until.min(due);
         }
@@ -379,6 +432,7 @@ where
         };
         let others = select3(apps, console.called(), time.wait_until(until));
         let first = select3(radio.wait(), saver.next_notice(), others).await;
+        self.pace.waited(time.now().since(from));
         if let Either3::Second(notice) = first {
             self.notice(notice);
         }
