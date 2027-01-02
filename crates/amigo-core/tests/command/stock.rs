@@ -601,6 +601,8 @@ fn rights_match_stock() {
         format!("setperm {} 3", hex(our_keys(6).public())),
         format!("setperm {} 3", hex(our_keys(7).public())),
         format!("setperm {} 2", hex(our_keys(8).public())),
+        format!("setperm {} 2", hex(our_keys(9).public())),
+        format!("setperm {} 2", hex(our_keys(10).public())),
         "setperm  3".to_owned(),
     ] {
         assert_eq!(ours.usb(&line), stock.line(&line), "{line:?}");
