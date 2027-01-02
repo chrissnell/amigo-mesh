@@ -976,7 +976,7 @@ fn digest_is_never_that_of_nothing() {
     }
 }
 
-/// The whole core has 10 KB for what is outside its tables.
+/// The whole core has 12 KB for what is outside its tables.
 #[test]
 fn state_is_small() {
     assert!(size_of::<State>() <= 320, "{}", size_of::<State>());
