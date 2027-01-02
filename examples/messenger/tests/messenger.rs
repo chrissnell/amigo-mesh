@@ -6,7 +6,7 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::time::Duration;
 
-use amigo_mesh::fake::{FakeMesh, Incoming, SentTo};
+use amigo_mesh::fake::{FakeMesh, Incoming, SenderSees, SentTo};
 use amigo_mesh::handle::{FailReason, NodeType, Outcome, PublicKey, Radio};
 use messenger::{Input, Line, Screen, State, Terminal, Text, run};
 
@@ -120,7 +120,10 @@ fn main_path() {
         (SentTo::Contact(ANN), "hello")
     );
     fake.end(sent[0].id, Outcome::Delivered);
-    fake.receive(Incoming::text(ANN, "hi"));
+    assert_eq!(
+        fake.receive(Incoming::text(ANN, "hi")),
+        SenderSees::Delivered
+    );
     step!(app, fake);
     assert_eq!(device.lines(), ["Ann: hi", "to Ann: hello (delivered)"]);
 
@@ -134,7 +137,7 @@ fn main_path() {
     let sent = fake.take_sent();
     assert_eq!(sent[0].to, SentTo::Channel(channel));
     fake.end(sent[0].id, Outcome::Relayed);
-    fake.receive(Incoming::channel_text(channel, "Carol", "yes"));
+    let _ = fake.receive(Incoming::channel_text(channel, "Carol", "yes"));
     step!(app, fake);
     let lines = device.lines();
     assert_eq!(lines[0], "Carol in walks: yes");
@@ -194,7 +197,10 @@ fn full_queue() {
     let (mut fake, device) = (fake(), Device::default());
     start!(app, fake, device);
     for number in 0..6 {
-        fake.receive(Incoming::text(ANN, &number.to_string()));
+        assert_eq!(
+            fake.receive(Incoming::text(ANN, &number.to_string())),
+            SenderSees::Delivered
+        );
     }
     step!(app, fake);
     assert_eq!(
@@ -227,7 +233,10 @@ fn old_line_does_not_stop_its_text() {
     step!(app, fake);
     let sent = fake.take_sent();
     for _ in 0..messenger::LINES {
-        fake.receive(Incoming::text(BOB, "news"));
+        assert_eq!(
+            fake.receive(Incoming::text(BOB, "news")),
+            SenderSees::Delivered
+        );
         step!(app, fake);
     }
     assert!(device.lines().iter().all(|line| line == "Bob: news"));

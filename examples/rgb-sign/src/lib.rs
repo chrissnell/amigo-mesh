@@ -6,9 +6,10 @@
 #![no_std]
 
 use core::convert::Infallible;
+use core::future::pending;
 
 use amigo_mesh::handle::{
-    Channel, Either3, Filter, Kv, Mesh, Message, Port, SubscribeError, select3,
+    ChannelId, Either4, Filter, Kv, Mesh, Message, Port, SubscribeError, Subscription, select4,
 };
 use embedded_hal_async::delay::DelayNs;
 
@@ -89,9 +90,11 @@ pub async fn run<P: Panel, D: DelayNs>(
     let mut style = load(kv).await;
     panel.show("", style).await;
 
-    let channel = find_channel(mesh).await?;
-    let mut texts = mesh.subscribe(Filter::text().channel(channel.id))?;
+    // First of all, so that an operator can reach the sign before it has a channel.
     let mut commands = mesh.subscribe(Filter::port(PORT).from_admin())?;
+    let mut changes = mesh.changes()?;
+    let mut channel: Option<ChannelId> = None;
+    let mut texts: Option<Subscription> = None;
 
     let mut shown: Option<Message> = None;
     let mut start = 0;
@@ -99,19 +102,25 @@ pub async fn run<P: Panel, D: DelayNs>(
         let text = shown.as_ref().map_or("", Message::text);
         panel.show(text.get(start..).unwrap_or(""), style).await;
 
+        let next_text = async {
+            match &mut texts {
+                Some(texts) => texts.next().await,
+                None => pending().await,
+            }
+        };
         let step = async {
             if style.moving && !text.is_empty() {
                 delay.delay_ms(STEP_MS).await;
             } else {
-                core::future::pending().await
+                pending().await
             }
         };
-        match select3(texts.next(), commands.next(), step).await {
-            Either3::First(message) => {
+        match select4(next_text, commands.next(), step, changes.next()).await {
+            Either4::First(message) => {
                 shown = Some(message);
                 start = 0;
             }
-            Either3::Second(command) => {
+            Either4::Second(command) => {
                 let answer = match Style::from_bytes(command.bytes()) {
                     Some(new) => {
                         style = new;
@@ -126,7 +135,20 @@ pub async fn run<P: Panel, D: DelayNs>(
                 // Not everyone wants to know. Then there is nobody to tell.
                 let _ = command.reply(&[answer as u8]).await;
             }
-            Either3::Third(()) => start = next_start(text, start),
+            Either4::Third(()) => start = next_start(text, start),
+            // The operator can add the channel later, or remove it.
+            Either4::Fourth(changed) if changed.channels => {
+                let found = mesh.channel_named(CHANNEL).await.map(|channel| channel.id);
+                if found != channel {
+                    channel = found;
+                    // The old one ends first, so that one place is enough.
+                    texts = None;
+                    if let Some(id) = found {
+                        texts = Some(mesh.subscribe(Filter::text().channel(id))?);
+                    }
+                }
+            }
+            Either4::Fourth(_) => {}
         }
     }
 }
@@ -136,18 +158,6 @@ async fn load(kv: Kv) -> Style {
     match kv.get(STYLE, &mut buffer).await {
         Ok(Some(bytes)) => Style::from_bytes(bytes).unwrap_or(Style::DEFAULT),
         _ => Style::DEFAULT,
-    }
-}
-
-/// The operator may add the channel later, so this waits for it.
-async fn find_channel(mesh: Mesh) -> Result<Channel, SubscribeError> {
-    let mut changes = mesh.changes()?;
-    loop {
-        if changes.next().await.channels
-            && let Some(channel) = mesh.channel_named(CHANNEL).await
-        {
-            return Ok(channel);
-        }
     }
 }
 

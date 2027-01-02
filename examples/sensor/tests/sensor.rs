@@ -225,13 +225,22 @@ fn admin_changes_the_interval_before_sleep() {
         for (value, accepted) in [("never", false), ("5", false), ("60", true)] {
             assert!(fake.request_setting("interval", value));
             assert!(fake.run(app.as_mut()).is_pending());
-            assert_eq!(fake.take_setting_answer(), Some(accepted));
+            assert_eq!(fake.take_setting_answer("interval"), Some(accepted));
         }
         device.flash.set_fault(Some(KvError::Flash));
         assert!(fake.request_setting("interval", "70"));
         assert!(fake.run(app.as_mut()).is_pending());
-        assert_eq!(fake.take_setting_answer(), Some(false));
+        assert_eq!(fake.take_setting_answer("interval"), Some(false));
         device.flash.set_fault(None);
+
+        // Saving takes longer than the admin waits.
+        device.flash.hold();
+        assert!(fake.request_setting("interval", "80"));
+        assert!(fake.run(app.as_mut()).is_pending());
+        fake.end_setting_time();
+        device.flash.release();
+        assert!(fake.run(app.as_mut()).is_pending());
+        assert_eq!(fake.setting("interval"), Some("60"));
 
         fake.keep_listening(false);
         let Poll::Ready(permit) = fake.run(app.as_mut()) else {

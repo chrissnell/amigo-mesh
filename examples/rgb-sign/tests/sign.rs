@@ -35,6 +35,13 @@ impl Panel for Lights {
     }
 }
 
+/// A node that knows the operator.
+fn node() -> FakeMesh {
+    let mut fake = FakeMesh::new();
+    fake.add_contact(OPERATOR, "Operator", NodeType::CHAT);
+    fake
+}
+
 /// Starts the sign as `$app`, and lets it run until it waits.
 macro_rules! start {
     ($app:ident, $fake:expr, $flash:expr, $lights:expr, $delay:expr) => {
@@ -50,7 +57,7 @@ fn command(style: Style) -> Incoming {
 
 #[test]
 fn main_path() {
-    let (mut fake, flash) = (FakeMesh::new(), FakeKv::new());
+    let (mut fake, flash) = (node(), FakeKv::new());
     let (lights, delay) = (Lights::default(), FakeDelay::new());
     let other = fake.add_channel("other");
     start!(app, fake, flash, lights, delay);
@@ -59,8 +66,8 @@ fn main_path() {
     // The operator adds the channel while the sign is running.
     let channel = fake.add_channel(CHANNEL);
     assert!(fake.run(app.as_mut()).is_pending());
-    fake.receive(Incoming::channel_text(other, "Ann", "not for the sign"));
-    fake.receive(Incoming::channel_text(channel, "Ann", "Zoë!"));
+    let _ = fake.receive(Incoming::channel_text(other, "Ann", "not for the sign"));
+    let _ = fake.receive(Incoming::channel_text(channel, "Ann", "Zoë!"));
     assert!(fake.run(app.as_mut()).is_pending());
 
     // The text moves.
@@ -78,8 +85,19 @@ fn main_path() {
 }
 
 #[test]
+fn commands_work_before_there_is_a_channel() {
+    let (mut fake, flash) = (node(), FakeKv::new());
+    let (lights, delay) = (Lights::default(), FakeDelay::new());
+    start!(app, fake, flash, lights, delay);
+    assert_eq!(fake.receive(command(RED)), SenderSees::Delivered);
+    assert!(fake.run(app.as_mut()).is_pending());
+    assert_eq!(fake.take_replies(), [[Answer::Done as u8]]);
+    assert_eq!(lights.style(), RED);
+}
+
+#[test]
 fn only_a_signed_command_changes_it() {
-    let (mut fake, flash) = (FakeMesh::new(), FakeKv::new());
+    let (mut fake, flash) = (node(), FakeKv::new());
     let (lights, delay) = (Lights::default(), FakeDelay::new());
     let channel = fake.add_channel(CHANNEL);
     start!(app, fake, flash, lights, delay);
@@ -87,7 +105,7 @@ fn only_a_signed_command_changes_it() {
 
     let unsigned = Incoming::data(OPERATOR, PORT, &RED.to_bytes());
     assert_eq!(fake.receive(unsigned), SenderSees::Refused);
-    fake.receive(Incoming::channel_data(channel, PORT, &RED.to_bytes()));
+    let _ = fake.receive(Incoming::channel_data(channel, PORT, &RED.to_bytes()));
     let wrong = Incoming::command(OPERATOR, PORT, &[9, 9]).wants_reply();
     assert_eq!(fake.receive(wrong), SenderSees::Delivered);
     assert!(fake.run(app.as_mut()).is_pending());
@@ -97,12 +115,12 @@ fn only_a_signed_command_changes_it() {
 
 #[test]
 fn style_outlasts_a_restart() {
-    let (mut fake, flash) = (FakeMesh::new(), FakeKv::new());
+    let (mut fake, flash) = (node(), FakeKv::new());
     let (lights, delay) = (Lights::default(), FakeDelay::new());
     fake.add_channel(CHANNEL);
     {
         start!(app, fake, flash, lights, delay);
-        fake.receive(command(RED));
+        assert_eq!(fake.receive(command(RED)), SenderSees::Delivered);
         assert!(fake.run(app.as_mut()).is_pending());
     }
     let mut fake = fake.restart();
@@ -114,31 +132,31 @@ fn style_outlasts_a_restart() {
 /// The restart comes after the command was accepted, and before the sign has answered it.
 #[test]
 fn restart_before_the_answer() {
-    let (mut fake, flash) = (FakeMesh::new(), FakeKv::new());
+    let (mut fake, flash) = (node(), FakeKv::new());
     let (lights, delay) = (Lights::default(), FakeDelay::new());
     fake.add_channel(CHANNEL);
     {
         start!(_app, fake, flash, lights, delay);
-        fake.receive(command(RED));
+        assert_eq!(fake.receive(command(RED)), SenderSees::Delivered);
     }
     let mut fake = fake.restart();
     let lights = Lights::default();
     start!(app, fake, flash, lights, delay);
     assert_ne!(lights.style(), RED);
     // The operator got no answer, and sends it again.
-    fake.receive(command(RED));
+    assert_eq!(fake.receive(command(RED)), SenderSees::Delivered);
     assert!(fake.run(app.as_mut()).is_pending());
     assert_eq!(fake.take_replies(), [[Answer::Done as u8]]);
 }
 
 #[test]
 fn style_that_cannot_be_saved_is_used_and_reported() {
-    let (mut fake, flash) = (FakeMesh::new(), FakeKv::new());
+    let (mut fake, flash) = (node(), FakeKv::new());
     let (lights, delay) = (Lights::default(), FakeDelay::new());
     fake.add_channel(CHANNEL);
     start!(app, fake, flash, lights, delay);
     flash.set_fault(Some(KvError::Full));
-    fake.receive(command(RED));
+    assert_eq!(fake.receive(command(RED)), SenderSees::Delivered);
     assert!(fake.run(app.as_mut()).is_pending());
     assert_eq!(fake.take_replies(), [[Answer::NotSaved as u8]]);
     assert_eq!(lights.style(), RED);
@@ -146,12 +164,12 @@ fn style_that_cannot_be_saved_is_used_and_reported() {
 
 #[test]
 fn full_queue_keeps_the_newest_text_and_every_command() {
-    let (mut fake, flash) = (FakeMesh::new(), FakeKv::new());
+    let (mut fake, flash) = (node(), FakeKv::new());
     let (lights, delay) = (Lights::default(), FakeDelay::new());
     let channel = fake.add_channel(CHANNEL);
     start!(app, fake, flash, lights, delay);
     for number in 0..9 {
-        fake.receive(Incoming::channel_text(channel, "Ann", &number.to_string()));
+        let _ = fake.receive(Incoming::channel_text(channel, "Ann", &number.to_string()));
     }
     for brightness in 0..4 {
         let style = Style { brightness, ..RED };
@@ -168,18 +186,18 @@ fn full_queue_keeps_the_newest_text_and_every_command() {
 /// Without a radio the sign goes on, and so does its text.
 #[test]
 fn radio_failed() {
-    let (mut fake, flash) = (FakeMesh::new(), FakeKv::new());
+    let (mut fake, flash) = (node(), FakeKv::new());
     let (lights, delay) = (Lights::default(), FakeDelay::new());
     let channel = fake.add_channel(CHANNEL);
     start!(app, fake, flash, lights, delay);
-    fake.receive(Incoming::channel_text(channel, "Ann", "ab"));
+    let _ = fake.receive(Incoming::channel_text(channel, "Ann", "ab"));
     assert!(fake.run(app.as_mut()).is_pending());
     fake.set_radio(Radio::Failed);
     delay.elapse();
     assert!(fake.run(app.as_mut()).is_pending());
     assert_eq!(lights.text(), "b");
     fake.set_radio(Radio::Ready);
-    fake.receive(Incoming::channel_text(channel, "Ann", "back"));
+    let _ = fake.receive(Incoming::channel_text(channel, "Ann", "back"));
     assert!(fake.run(app.as_mut()).is_pending());
     assert_eq!(lights.text(), "back");
 }

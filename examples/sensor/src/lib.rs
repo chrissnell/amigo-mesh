@@ -147,12 +147,16 @@ async fn load(kv: Kv) -> u32 {
 
 /// An admin wants another interval: from 10 seconds to a day. One that cannot be saved is refused.
 async fn change(interval: &mut u32, kv: Kv, request: SettingRequest<'_>) {
-    if let Ok(seconds @ 10..=86_400) = request.value().parse::<u32>()
-        && kv.set(INTERVAL, &seconds.to_le_bytes()).await.is_ok()
-    {
+    let Ok(seconds @ 10..=86_400) = request.value().parse::<u32>() else {
+        return request.refuse();
+    };
+    if kv.set(INTERVAL, &seconds.to_le_bytes()).await.is_err() {
+        return request.refuse();
+    }
+    if request.accept().is_ok() {
         *interval = seconds;
-        request.accept();
     } else {
-        request.refuse();
+        // The admin was told that nothing has changed.
+        let _ = kv.set(INTERVAL, &interval.to_le_bytes()).await;
     }
 }
