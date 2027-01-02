@@ -162,6 +162,8 @@ pub fn start<R>(flash: &mut MockFlash, start: &Start, then: impl FnOnce(&mut Nod
             radio: RadioState::Starting,
             start: StartKind::PowerOn,
             sleep: None,
+            past: None,
+            crash: None,
         };
         let mut core = Box::new(Core::new());
         // Never the same, or a second identity would look like the first.

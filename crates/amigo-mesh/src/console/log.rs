@@ -300,6 +300,18 @@ impl Log {
             LogLine::Restarting(reason) => {
                 self.say(now, Info, format_args!("restarting: {reason:?}"));
             }
+            LogLine::CrashesForgotten(count) => self.say(
+                now,
+                Info,
+                format_args!("10 minutes without a fault: {count} crashes forgotten"),
+            ),
+            LogLine::SafeModeEnds => {
+                self.say(
+                    now,
+                    Warnings,
+                    format_args!("safe mode ends with a normal try"),
+                );
+            }
             LogLine::PoweringOff => self.say(now, Info, format_args!("powering off")),
             LogLine::Level(level) => self.set_level(level),
             LogLine::Summary { counters, time } => self.summary(now, counters, time),
@@ -358,7 +370,7 @@ impl Log {
                 },
                 storage.starts.crashes,
                 storage.starts.radio_reboots,
-                yes_no(storage.safe_mode),
+                yes_no(report.is_safe()),
             ),
         );
 
@@ -368,6 +380,24 @@ impl Log {
             }
         };
         warn(storage.safe_mode, "safe mode: saved data cannot be read");
+        if storage.starts.safe_mode {
+            let crashes = storage.starts.crashes;
+            self.say(
+                now,
+                UsbLog::Warnings,
+                format_args!("safe mode after {crashes} crashes: no application runs"),
+            );
+        }
+        warn(storage.contacts_skipped, "the contacts are left out");
+        warn(
+            storage.last_known_good,
+            "the last known good settings are in use",
+        );
+        if report.kind == StartKind::Crash
+            && let Some(crash) = &storage.crash
+        {
+            self.say(now, UsbLog::Warnings, format_args!("crash: {}", crash.line));
+        }
         warn(storage.reset_failed, "the factory reset is not complete");
         warn(storage.unsaved, "something could not be saved");
         warn(storage.contacts_failed, "the contacts cannot be read");

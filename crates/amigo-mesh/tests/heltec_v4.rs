@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use amigo_core::config::CodeContact;
-use amigo_core::event::BoardState;
+use amigo_core::event::{BoardState, RebootReason};
 use amigo_core::settings::SettingOf;
 use amigo_core::{ContactFlags, EpochSecs, NodeConfig};
 use amigo_flash_mock::MockFlash;
@@ -34,7 +34,7 @@ use apps_common::*;
 use config::Build;
 use node_common::*;
 use storage_common::node::{ALL, CONTACTS, blank_chip};
-use trial::{Acceptance, NodeFlash, Trial, Verdict};
+use trial::{Acceptance, NodeFlash, RadioBefore, Trial, Verdict};
 
 const NEW: NodeConfig = config::node(Build {
     version: "1",
@@ -301,6 +301,16 @@ struct Update {
 
 /// Starts an image on trial, as the main program does.
 fn update(config: NodeConfig, flash: MockFlash, dead_radio: bool, safe: bool) -> Update {
+    update_after(RadioBefore::Worked, config, flash, dead_radio, safe)
+}
+
+fn update_after(
+    before: RadioBefore,
+    config: NodeConfig,
+    flash: MockFlash,
+    dead_radio: bool,
+    safe: bool,
+) -> Update {
     let time = TestTime::new();
     let (radio, control) = MockRadio::new(&time.clock);
     if dead_radio {
@@ -331,6 +341,8 @@ fn update(config: NodeConfig, flash: MockFlash, dead_radio: bool, safe: bool) ->
     let Ok(Boot::Normal(node)) = start(memory, setup) else {
         panic!("it did not start normally");
     };
+    assert_eq!(RadioBefore::of(node.report()), RadioBefore::HadFailed);
+    let board = node.board();
     let beat = node.add_beat().unwrap();
     let (applications, _, radio, mesh) = node.split();
     let saved = applications.kv("firmware");
@@ -342,8 +354,11 @@ fn update(config: NodeConfig, flash: MockFlash, dead_radio: bool, safe: bool) ->
     let to = Rc::clone(&verdict);
     let node = (!safe).then_some((watching, saved, beat));
     executor.spawn(async move {
-        let verdict = trial::run(acceptance, node, time).await;
+        let verdict = trial::run(acceptance, node, before, time).await;
         *to.borrow_mut() = Some(verdict);
+        if verdict == Verdict::Undo {
+            board.refuse_image();
+        }
         std::future::pending::<()>().await;
     });
     Update {
@@ -392,7 +407,23 @@ fn update_without_a_working_radio_or_in_safe_mode_is_undone() {
         update.executor.advance(secs(10));
         assert_eq!(*update.verdict.borrow(), Some(Verdict::Undo));
         assert_eq!(states(&update.flash.borrow()), [VALID, PENDING]);
+        // The bootloader goes back at the next start, which is no crash.
+        assert!(update.chip.restarted().is_some());
+        let kept = update.chip.kept_now();
+        assert_eq!(kept.planned, Some(RebootReason::ImageCheck));
     }
+}
+
+/// The update is not to blame for a radio that was broken before.
+#[test]
+fn good_update_is_marked_if_the_radio_had_failed_before() {
+    let before = RadioBefore::HadFailed;
+    let mut update = update_after(before, WITH_RADIO, on_trial(), true, false);
+    update.executor.advance(secs(595));
+    assert_eq!(*update.verdict.borrow(), None);
+    update.executor.advance(secs(20));
+    assert_eq!(*update.verdict.borrow(), Some(Verdict::Good));
+    assert_eq!(states(&update.flash.borrow()), [VALID, VALID]);
 }
 
 #[test]

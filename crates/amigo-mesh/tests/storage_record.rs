@@ -882,10 +882,10 @@ proptest! {
 
     #[test]
     fn roundtrip_boot(
-        (crashes, radio_reboots, safe_mode, image_confirmed) in any::<(u8, u8, bool, bool)>(),
+        (crashes, radio_reboots, safe_mode, image_confirmed, cleared) in any::<(u8, u8, bool, bool, u32)>(),
         rev: u32,
     ) {
-        let boot = BootRecord { crashes, radio_reboots, safe_mode, image_confirmed };
+        let boot = BootRecord { crashes, radio_reboots, safe_mode, image_confirmed, cleared };
         let mut buffer = [0; 64];
         let bytes = encode_boot(&boot, rev, &mut buffer).unwrap();
         prop_assert_eq!(found(read_boot(bytes), rev), boot);

@@ -198,7 +198,7 @@ where
     /// erases the page that they are in.
     pub async fn start(
         &self,
-        conditions: Conditions,
+        conditions: Conditions<'_>,
         rng: Option<&mut ChaCha20Rng>,
         restore: &mut Restore<'_>,
         now: Instant,
@@ -625,6 +625,15 @@ where
         }
         let mut value = self.value.lock().await;
         let mut value = Wiped(&mut *value);
+        // Most of the time nothing has changed since the last copy.
+        let saved = stores.fetch(Area::LastKnownGood, key, &mut value, &mut pause);
+        let saved = match saved.await {
+            Ok(Loaded::Found(bytes)) => rev_in(bytes),
+            _ => None,
+        };
+        if saved == Some(stores.last_rev(key)) {
+            return Outcome::Saved;
+        }
         // Both have it, unless the last save reached only one.
         let newest = stores.last_rev(key);
         for area in [Area::A, Area::B] {
@@ -832,6 +841,8 @@ mod tests {
                     radio: RadioState::Starting,
                     start: StartKind::PowerOn,
                     sleep: None,
+                    past: None,
+                    crash: None,
                 };
                 let time = Jumping(Cell::new(0));
                 let started = block_on(saver.start(

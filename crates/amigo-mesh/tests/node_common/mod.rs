@@ -13,20 +13,22 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use amigo_core::config::StartKind;
 use amigo_core::event::{
-    Area, ChangeError, CommandReply, Delivery, EditDone, Outcome, RebootReason,
+    Area as Changed, ChangeError, CommandReply, Delivery, EditDone, Outcome, RebootReason,
 };
 use amigo_core::settings::SettingOf;
 use amigo_core::{ContactRow, EditToken, Event, NodeConfig, QuestionId, SendToken, TxToken};
 use amigo_flash_mock::MockFlash;
 use amigo_mesh::console::Log;
+use amigo_mesh::crash::{Area, Trace};
 use amigo_mesh::mesh_task::{Apps, Facts, LogLine};
 use amigo_mesh::radio_task::Time;
 use amigo_mesh::rng::{ChaCha20Rng, NoNoise};
 use amigo_mesh::start::{
-    BoardCell, Boot, Interface, IntoRadio, Kept, Platform, Raw, ResetCause, Resources, Setup,
+    BoardCell, Boot, Interface, IntoRadio, Kept, Past, Platform, Raw, ResetCause, Resources, Setup,
     StorePart, start,
 };
 use amigo_mesh::storage::driver::Simulated;
+use amigo_mesh::storage::record::{CrashKind, CrashRecord};
 use amigo_mesh::storage::saver::{Partitions, SeedableRng};
 use amigo_mesh::watchdog::TIMEOUT;
 use amigo_proto::PublicKey;
@@ -64,7 +66,7 @@ pub const CONTACT_KEYS: usize = 2 * CONTACTS;
 pub type Driver = Simulated<Shared<'static>>;
 pub type Store = StorePart<Driver>;
 pub type Saver = amigo_mesh::storage::saver::Saver<Raw, Store, CONTACTS, CONTACT_KEYS>;
-type Memory = Resources<Driver, CONTACTS, CONTACT_KEYS, 6, 4, 2, 2, 2, 2, 8, 4, 2>;
+type Memory = Resources<Driver, CONTACTS, CONTACT_KEYS, 6, 4, 2, 8, 2, 2, 8, 4, 2>;
 
 pub const fn ms(ms: u64) -> Duration {
     Duration::from_millis(ms)
@@ -230,6 +232,8 @@ pub fn now_or_never<T>(future: impl Future<Output = T>) -> Option<T> {
 pub struct ChipState {
     pub cause: ResetCause,
     pub kept: [u32; Kept::WORDS],
+    pub crash: Area,
+    pub trace: [u32; Trace::WORDS],
     fed: Instant,
     pub restarted: Option<Instant>,
     pub off: bool,
@@ -250,6 +254,8 @@ impl TestChip {
             state: Rc::new(RefCell::new(ChipState {
                 cause,
                 kept,
+                crash: Area::EMPTY,
+                trace: [0; Trace::WORDS],
                 fed: time.now(),
                 restarted: None,
                 off: false,
@@ -261,7 +267,28 @@ impl TestChip {
     }
 
     pub fn kept_now(&self) -> Kept {
-        Kept::decode(self.state.borrow().kept)
+        Kept::decode(self.state.borrow().kept).unwrap_or_default()
+    }
+
+    /// What the panic handler does, without a place.
+    pub fn panics(&self, message: &'static str) {
+        let mut state = self.state.borrow_mut();
+        let trace = Trace::decode(state.trace).unwrap_or_default();
+        state.crash = Area::new(&CrashRecord {
+            kind: CrashKind::PANIC,
+            version: CONFIG.version,
+            build_id: [0; 8],
+            uptime: trace.uptime,
+            boots: trace.starts,
+            location: Some(("src/app.rs", 7)),
+            addresses: [0x4200_1234].into_iter().collect(),
+            task: None,
+            radio: trace.radio,
+            message: Some(message),
+        });
+        if let Some(kept) = Kept::decode(state.kept) {
+            state.kept = kept.crashed().encode();
+        }
     }
 
     pub fn restarted(&self) -> Option<Instant> {
@@ -287,12 +314,28 @@ impl Platform for TestChip {
         self.state.borrow().cause
     }
 
-    fn kept(&self) -> Kept {
-        self.kept_now()
+    fn kept(&self) -> Option<Kept> {
+        Kept::decode(self.state.borrow().kept)
     }
 
-    fn keep(&mut self, kept: Kept) {
-        self.state.borrow_mut().kept = kept.encode();
+    fn keep(&mut self, kept: Option<Kept>) {
+        self.state.borrow_mut().kept = kept.map_or([0; _], Kept::encode);
+    }
+
+    fn crash(&self) -> Area {
+        self.state.borrow().crash.clone()
+    }
+
+    fn forget_crash(&mut self) {
+        self.state.borrow_mut().crash = Area::EMPTY;
+    }
+
+    fn trace(&self) -> Option<Trace> {
+        Trace::decode(self.state.borrow().trace)
+    }
+
+    fn set_trace(&mut self, trace: Trace) {
+        self.state.borrow_mut().trace = trace.encode();
     }
 
     fn feed_watchdog(&mut self) {
@@ -435,7 +478,7 @@ impl<L> Apps<L> for TestApps {
         self.see(format!("edited {}", result.is_ok()));
     }
 
-    fn changed(&mut self, area: Area) {
+    fn changed(&mut self, area: Changed) {
         self.see(format!("changed {area:?}"));
     }
 
@@ -499,6 +542,8 @@ pub struct Begin {
     pub noise: bool,
     pub cause: ResetCause,
     pub kept: [u32; Kept::WORDS],
+    pub crash: Area,
+    pub trace: [u32; Trace::WORDS],
     /// The radio answers nobody, whatever is done to it.
     pub dead_radio: bool,
 }
@@ -511,6 +556,8 @@ impl Begin {
             noise: true,
             cause: ResetCause::PowerOn,
             kept: [0; Kept::WORDS],
+            crash: Area::EMPTY,
+            trace: [0; Trace::WORDS],
             dead_radio: false,
         }
     }
@@ -523,6 +570,8 @@ impl Begin {
         }
         let (flash, driver) = share(self.flash);
         let chip = TestChip::new(&time, self.cause, self.kept);
+        chip.state.borrow_mut().crash = self.crash;
+        chip.state.borrow_mut().trace = self.trace;
         let apps = TestApps::default();
         // Never the same, or a second identity would look like the first.
         static STARTS: AtomicU32 = AtomicU32::new(0);
@@ -627,6 +676,36 @@ impl Running {
         frames.collect()
     }
 
+    /// The next start, after whatever the chip calls this. What was not saved is lost.
+    pub fn next(&self, cause: ResetCause) -> Begin {
+        let state = self.chip.state.borrow();
+        Begin {
+            cause,
+            kept: state.kept,
+            crash: state.crash.clone(),
+            trace: state.trace,
+            ..Begin::on(self.flash.borrow().clone())
+        }
+    }
+
+    /// Sends a command over USB that gets no reply.
+    pub fn tell(&mut self, line: &str) {
+        now_or_never(self.console.command(line)).unwrap().unwrap();
+        self.executor.settle();
+    }
+
+    /// The same, and returns its reply.
+    pub fn ask(&mut self, line: &str) -> String {
+        self.tell(line);
+        for _ in 0..100 {
+            self.executor.advance(ms(50));
+            if let Some(reply) = now_or_never(self.console.next_reply()) {
+                return reply.text().into();
+            }
+        }
+        panic!("no reply to {line}");
+    }
+
     /// Goes on until the node restarts. Returns what the next start has.
     pub fn until_restart(mut self, limit: Duration) -> Option<(MockFlash, [u32; Kept::WORDS])> {
         let chip = self.chip.clone();
@@ -638,9 +717,14 @@ impl Running {
 }
 
 pub fn kept(radio_reboots: u8, planned: Option<RebootReason>) -> [u32; Kept::WORDS] {
-    Kept {
+    let past = Past {
         radio_reboots,
+        ..Past::default()
+    };
+    Kept {
+        past,
         planned,
+        panicked: false,
     }
     .encode()
 }

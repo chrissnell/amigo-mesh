@@ -1,5 +1,6 @@
 //! Loads everything when the node starts, and repairs what can be repaired.
 //!
+//! 0. The crash that led to this start is saved, and the record of starts says how to go on.
 //! 1. Everything in both core areas and the last known good settings is read and checked. Nothing
 //!    is written before that.
 //! 2. [`decide`] says for each record which copy counts.
@@ -27,6 +28,10 @@ use heapless::Vec;
 pub use rand_chacha::ChaCha20Rng;
 pub use rand_chacha::rand_core::SeedableRng;
 
+use crate::boot::{Past, decide as decide_start};
+use crate::crash::line;
+use crate::history::{EventLog, LastCrash};
+
 use super::decide::{Contents, CoreArea, Decision, Event, Kind, Read, Replacement, decide};
 use super::flash::FlashError;
 use super::probe::probe_stores;
@@ -52,7 +57,7 @@ const MAX_EVENTS: usize = SINGLE_RECORDS.len();
 
 /// What the node knows when it starts, besides what is in flash.
 #[derive(Clone, Debug)]
-pub struct Conditions {
+pub struct Conditions<'a> {
     pub config: NodeConfig,
     /// The running firmware has proved itself.
     pub image_confirmed: bool,
@@ -62,6 +67,10 @@ pub struct Conditions {
     pub radio: RadioState,
     pub start: StartKind,
     pub sleep: Option<SleepSnapshot>,
+    /// How to start. `None` if only the flash knows what happened before.
+    pub past: Option<Past>,
+    /// The crash that led to this start.
+    pub crash: Option<&'a CrashRecord<'a>>,
 }
 
 /// Puts a record in the tables of the core. For
@@ -99,8 +108,16 @@ pub struct Report {
     pub refused: u8,
     /// Channels and clients for which the tables of this application have no row.
     pub without_row: u8,
-    /// The last record of starts.
+    /// The contacts were left alone, because of crashes.
+    pub contacts_skipped: bool,
+    /// Settings, regions or channels are the last known good ones, because of crashes.
+    pub last_known_good: bool,
+    /// The record of starts, with this one. Its mode says nothing about storage that cannot be
+    /// read: see `safe_mode`.
     pub starts: BootRecord,
+    /// The last crash that the operator has not cleared.
+    pub crash: Option<LastCrash>,
+    pub events: EventLog,
     /// The row for the next crash, and for the next event.
     pub next_crash: u8,
     pub next_event: u8,
@@ -136,6 +153,8 @@ struct Values {
     vacate: [bool; MAX_CLIENTS],
     /// Revision of the record of each identity. Secrets of clients belong to it.
     identity_revs: [u32; 2],
+    /// Some of them are the last known good ones.
+    last_known_good: bool,
     refused: u8,
     without_row: u8,
 }
@@ -317,7 +336,7 @@ where
     /// identities.
     pub(super) async fn start(
         &mut self,
-        conditions: Conditions,
+        conditions: Conditions<'_>,
         rng: Option<&mut ChaCha20Rng>,
         restore: &mut Restore<'_>,
         value: &mut [u8],
@@ -327,12 +346,18 @@ where
         let rules = Rules::new(&conditions.config, conditions.image_confirmed);
         let mut report = Report::default();
         let reset = self.go_on_with_reset(&mut report, value, pause).await;
+        let noted = self
+            .note_start(&conditions, reset.is_none(), &mut report, value, pause)
+            .await;
+        let past = report.starts.past();
 
         let mut survey = self.survey(rules, restore, value, pause).await;
         let mut heard = EpochSecs(0);
         if report.reset_failed {
             survey.forget(reset == Some(ResetForm::KeepIdentities));
             report.contacts_failed = true;
+        } else if past.skips_contacts() {
+            report.contacts_skipped = true;
         } else {
             let contacts = self.load_contacts(restore, &mut report, value, pause);
             heard = contacts.await;
@@ -343,6 +368,7 @@ where
                 rules,
                 reset,
                 heard,
+                past.uses_last_known_good(),
                 &mut survey,
                 restore,
                 value,
@@ -388,6 +414,8 @@ where
                 self.closed = true;
             }
         }
+        report.unsaved |= !noted;
+        report.last_known_good = values.last_known_good;
         report.refused = values.refused;
         report.without_row = values.without_row;
 
@@ -399,6 +427,8 @@ where
             radio,
             start,
             sleep,
+            past: _,
+            crash: _,
         } = conditions;
         let boot = BootState {
             config,
@@ -447,6 +477,45 @@ where
         None
     }
 
+    /// Saves the crash that led to this start, and how the node starts now. Before anything else,
+    /// because that may crash again. False if something could not be saved.
+    async fn note_start(
+        &mut self,
+        conditions: &Conditions<'_>,
+        may_save: bool,
+        report: &mut Report,
+        value: &mut [u8],
+        pause: &mut impl AsyncFnMut(),
+    ) -> bool {
+        let found = report.starts;
+        let past = conditions
+            .past
+            .unwrap_or_else(|| decide_start(conditions.start, false, found.past()));
+        report.starts = found.with(past);
+        report.events.set_next(report.next_event);
+        let may_save = may_save && self.writable.diagnostics;
+        let mut is_saved = true;
+        if let Some(crash) = conditions.crash {
+            let key = Key::Crash(report.next_crash);
+            let rev = self.next_rev(key);
+            report.crash = Some(LastCrash {
+                rev,
+                line: line(crash),
+            });
+            if may_save && let Ok(bytes) = encode_crash(crash, rev, value) {
+                is_saved &= self.write_now(key, bytes, pause).await == Outcome::Saved;
+                report.next_crash = (report.next_crash + 1) % DIAGNOSTIC_ROWS;
+            }
+        }
+        if may_save && report.starts != found {
+            let rev = self.next_rev(Key::Boot);
+            if let Ok(bytes) = encode_boot(&report.starts, rev, value) {
+                is_saved &= self.write_now(Key::Boot, bytes, pause).await == Outcome::Saved;
+            }
+        }
+        is_saved
+    }
+
     /// `None` if something cannot be read.
     async fn load_diagnostics(
         &mut self,
@@ -469,14 +538,29 @@ where
         for row in 0..DIAGNOSTIC_ROWS {
             let key = Key::Crash(row);
             let loaded = self.fetch(Area::Diagnostics, key, value, pause).await;
-            let read = read_record(key, loaded, used, None, |bytes| read_crash(bytes).state());
+            let (cleared, last) = (report.starts.cleared, &mut report.crash);
+            let read = read_record(key, loaded, used, None, |bytes| {
+                let read = read_crash(bytes);
+                if let Read::Found { value, rev } = &read
+                    && *rev > last.as_ref().map_or(cleared, |last| last.rev)
+                {
+                    *last = Some(LastCrash {
+                        rev: *rev,
+                        line: line(value),
+                    });
+                }
+                read.state()
+            });
             let rev = self.rev_of_row(key, read)?;
             if rev < crash {
                 (crash, report.next_crash) = (rev, row);
             }
             let key = Key::Event(row);
             let loaded = self.fetch(Area::Diagnostics, key, value, pause).await;
-            let read = read_record(key, loaded, used, None, |bytes| read_event(bytes).state());
+            let events = &mut report.events;
+            let read = read_record(key, loaded, used, None, |bytes| {
+                read_event(bytes).map(|event| events.restore(row, event))
+            });
             let rev = self.rev_of_row(key, read)?;
             if rev < event {
                 (event, report.next_event) = (rev, row);
@@ -689,10 +773,11 @@ where
     )]
     async fn load_values(
         &mut self,
-        conditions: &Conditions,
+        conditions: &Conditions<'_>,
         rules: Rules,
         reset: Option<ResetForm>,
         heard: EpochSecs,
+        prefer_last_known_good: bool,
         survey: &mut Survey,
         restore: &mut Restore<'_>,
         value: &mut [u8],
@@ -701,9 +786,21 @@ where
         let fresh = reset.is_some();
         let config = &conditions.config;
         let time = conditions.time.map_or(EpochSecs(0), |(time, _)| time);
+        let mut last_known_good = false;
+        // Only for this start: the newest copies stay where they are.
+        let mut pick = |survey: &Survey, key| {
+            if let [.., Read::Found { rev, .. }] = survey.copies(key)
+                && prefer_last_known_good
+                && !fresh
+            {
+                last_known_good = true;
+                return Some((Area::LastKnownGood, rev));
+            }
+            chosen(&survey.decide(key, fresh))
+        };
 
         let key = RecordKey::Settings;
-        let (mut settings, mut refused) = match chosen(&survey.decide(key, fresh)) {
+        let (mut settings, mut refused) = match pick(survey, key) {
             Some(copy) => {
                 let read = |bytes: &[u8]| read_settings(bytes, rules);
                 let loaded = self.load_again(survey, key, copy, value, pause, read);
@@ -727,7 +824,7 @@ where
         };
 
         let key = RecordKey::Regions;
-        match chosen(&survey.decide(key, fresh)) {
+        match pick(survey, key) {
             Some(copy) => {
                 let read = |bytes: &[u8]| match read_regions(bytes) {
                     Read::Found { value, rev } if restore_regions(&value, restore).is_ok() => {
@@ -755,7 +852,7 @@ where
                 without_row = without_row.saturating_add(1);
             }
         };
-        match chosen(&survey.decide(key, fresh)) {
+        match pick(survey, key) {
             Some(copy) => {
                 let read = |bytes: &[u8]| {
                     read_channels(bytes)
@@ -889,6 +986,7 @@ where
             signers_lost: chosen(&decision).is_none() && !is_first,
             vacate,
             identity_revs,
+            last_known_good,
             refused,
             without_row,
         })
@@ -903,7 +1001,7 @@ where
     )]
     async fn write_values(
         &mut self,
-        conditions: &Conditions,
+        conditions: &Conditions<'_>,
         fresh: bool,
         survey: &Survey,
         values: &mut Values,
@@ -1024,7 +1122,7 @@ where
     async fn create(
         &mut self,
         slot: IdentitySlot,
-        conditions: &Conditions,
+        conditions: &Conditions<'_>,
         values: &mut Values,
         rng: &mut ChaCha20Rng,
         value: &mut [u8],

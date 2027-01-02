@@ -7,6 +7,7 @@ use heapless::Vec;
 
 use super::super::decide::Read;
 use super::{Coded, DecodeError, EncodeError, Form, HEADER_SIZE, Key, codes, field_size as size};
+use crate::boot::Past;
 
 // ---- Format ----
 
@@ -152,12 +153,13 @@ mod boot_tag {
     pub const RADIO_REBOOTS: u8 = 2;
     pub const SAFE_MODE: u8 = 3;
     pub const IMAGE_CONFIRMED: u8 = 4;
+    pub const CLEARED: u8 = 5;
 }
 
-pub(super) const BOOT_SIZE: usize = HEADER_SIZE + 4 * size(1);
+pub(super) const BOOT_SIZE: usize = HEADER_SIZE + 4 * size(1) + size(4);
 pub(super) const BOOT: Form = Form::new(1, 64, BOOT_SIZE);
 
-/// What decides how the node starts.
+/// What the next start needs to know, also after a power cut.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BootRecord {
     /// In a row, without a healthy time between them.
@@ -165,8 +167,36 @@ pub struct BootRecord {
     /// Restarts in a row because of the radio. They are not crashes.
     pub radio_reboots: u8,
     pub safe_mode: bool,
-    /// The running firmware has proved itself.
+    /// Not used: the bootloader keeps whether the running firmware has proved itself.
     pub image_confirmed: bool,
+    /// The operator has seen all crashes up to this revision. 0 if none.
+    pub cleared: u32,
+}
+
+impl BootRecord {
+    #[must_use]
+    pub const fn past(&self) -> Past {
+        Past {
+            crashes: self.crashes,
+            radio_reboots: self.radio_reboots,
+            safe_mode: self.safe_mode,
+        }
+    }
+
+    #[must_use]
+    pub const fn with(self, past: Past) -> Self {
+        let Past {
+            crashes,
+            radio_reboots,
+            safe_mode,
+        } = past;
+        Self {
+            crashes,
+            radio_reboots,
+            safe_mode,
+            ..self
+        }
+    }
 }
 
 pub fn encode_boot<'b>(
@@ -179,12 +209,17 @@ pub fn encode_boot<'b>(
         radio_reboots,
         safe_mode,
         image_confirmed,
+        cleared,
     } = *boot;
     BOOT.encode(buffer, rev, |e| {
         e.put(boot_tag::CRASHES, crashes)?;
         e.put(boot_tag::RADIO_REBOOTS, radio_reboots)?;
         e.put(boot_tag::SAFE_MODE, safe_mode)?;
-        e.put(boot_tag::IMAGE_CONFIRMED, image_confirmed)
+        e.put(boot_tag::IMAGE_CONFIRMED, image_confirmed)?;
+        if cleared != 0 {
+            e.put(boot_tag::CLEARED, cleared)?;
+        }
+        Ok(())
     })
 }
 
@@ -195,6 +230,7 @@ pub fn read_boot(bytes: &[u8]) -> Read<BootRecord> {
             radio_reboots: fields.get(boot_tag::RADIO_REBOOTS)?.unwrap_or_default(),
             safe_mode: fields.get(boot_tag::SAFE_MODE)?.unwrap_or_default(),
             image_confirmed: fields.get(boot_tag::IMAGE_CONFIRMED)?.unwrap_or_default(),
+            cleared: fields.get(boot_tag::CLEARED)?.unwrap_or_default(),
         })
     })
 }
@@ -278,6 +314,8 @@ pub struct CrashKind(pub u8);
 impl CrashKind {
     pub const PANIC: Self = Self(1);
     pub const WATCHDOG: Self = Self(2);
+    /// A restart that nobody had asked for and that left no record.
+    pub const RESTART: Self = Self(3);
 }
 
 /// What the radio was doing.
@@ -316,7 +354,7 @@ pub struct CrashRecord<'a> {
     pub build_id: [u8; 8],
     /// In seconds.
     pub uptime: u32,
-    /// Starts of this node so far.
+    /// Starts since the power was last off.
     pub boots: u32,
     /// File, at most 32 bytes, and line.
     pub location: Option<(&'a str, u32)>,

@@ -9,10 +9,13 @@
 #![cfg_attr(not(feature = "esp32s3"), forbid(unsafe_code))]
 
 pub mod apps;
+pub mod boot;
 pub mod console;
+pub mod crash;
 pub mod fake;
 pub mod gate;
 pub mod handle;
+pub mod history;
 mod kv_store;
 pub mod mesh_task;
 pub mod radio_task;

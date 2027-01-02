@@ -443,6 +443,7 @@ fn loads_stored_sample_v1_boot() {
         radio_reboots: 2,
         safe_mode: true,
         image_confirmed: false,
+        cleared: 0,
     };
     assert_eq!(found(read_boot(&boot_sample())), boot);
     assert_writes(&boot_sample(), |b| encode_boot(&boot, REV, b));

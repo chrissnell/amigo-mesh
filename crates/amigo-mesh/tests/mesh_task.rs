@@ -19,13 +19,13 @@ use amigo_core::{
 };
 use amigo_flash_mock::{MockFlash, Operation};
 use amigo_mesh::gate::RadioGate;
+use amigo_mesh::history::History;
 use amigo_mesh::mesh_task::{Logic, MOST_WORK, MeshTask, Parts, RESTART_LIMIT, WORK_PAUSE};
 use amigo_mesh::radio_task::{RadioPort, RadioTask, Time};
 use amigo_mesh::start::{
     BoardCell, ConsoleCell, ConsolePort, Kept, LineTooLong, MAX_LINE, REPLY_QUEUE, Raw, ResetCause,
 };
 use amigo_mesh::storage::flash::FlashArbiter;
-use amigo_mesh::storage::record::BootRecord;
 use amigo_mesh::storage::saver::{ChaCha20Rng, Conditions, MAX_OPEN, Partitions, SeedableRng};
 use amigo_mesh::watchdog::{Beats, TIMEOUT};
 use amigo_radio::airtime::time_on_air;
@@ -141,6 +141,14 @@ impl Logic for StandIn {
         self.script.borrow().counters
     }
 
+    fn calendar(&self) -> EpochSecs {
+        EpochSecs(1_900_000_000)
+    }
+
+    fn has_trial(&self) -> bool {
+        false
+    }
+
     fn record(&self, key: RecordKey) -> RecordRef<'_> {
         if key == RecordKey::Settings {
             let mut settings = Settings::new(Rules::new(&CONFIG, true));
@@ -229,6 +237,8 @@ impl Bench {
             radio: RadioState::Starting,
             start: StartKind::PowerOn,
             sleep: None,
+            past: None,
+            crash: None,
         };
         let mut tables = Box::new(CoreResources::<CONTACTS, 6, 1, 1, 1, 1, 1, 8, 4, 1>::new());
         block_on(saver.start(
@@ -263,6 +273,8 @@ impl Bench {
         let (console, console_port) = console.port();
         let chip = TestChip::new(&time, ResetCause::PowerOn, [0; Kept::WORDS]);
         let apps = TestApps::default();
+        let mut history = History::default();
+        history.starts.radio_reboots = like.radio_reboots;
         let mut task = MeshTask::new(Parts {
             logic,
             apps: (!like.safe).then(|| apps.clone()),
@@ -273,9 +285,9 @@ impl Bench {
             beats,
             time: time.clone(),
             platform: chip.clone(),
-            radio_reboots: like.radio_reboots,
+            start: StartKind::PowerOn,
             may_transmit: like.may_transmit,
-            starts: BootRecord::default(),
+            history,
         });
         let mut executor = Executor::new(&time);
         let radio_time = time.clone();
@@ -1352,13 +1364,17 @@ fn asks(about: Question) -> (OnEvent, Answers) {
 }
 
 #[test]
-fn questions_without_an_answer_say_so_at_once() {
-    for about in [Question::Crash, Question::ClearCrash, Question::Events] {
+fn questions_about_the_past_are_answered_at_once() {
+    for (about, text) in [
+        (Question::Crash, "-none-"),
+        (Question::ClearCrash, "OK"),
+        (Question::Events, "0s ago: power on"),
+    ] {
         let (on_event, answers) = asks(about);
         let mut bench = Bench::ready(ORDINARY, on_event);
         bench.command("ask");
         bench.executor.settle();
-        assert_eq!(*answers.borrow(), [(4, None)]);
+        assert_eq!(*answers.borrow(), [(4, Some(text.into()))]);
     }
 }
 

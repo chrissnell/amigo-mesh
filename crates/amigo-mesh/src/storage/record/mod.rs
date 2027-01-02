@@ -797,7 +797,11 @@ mod tests {
         assert_eq!(encoded, node::FORMAT_SIZE);
         let encoded = encode_clock_mark(ClockMark::default(), 1, b).unwrap().len();
         assert_eq!(encoded, node::CLOCK_MARK_SIZE);
-        let encoded = encode_boot(&BootRecord::default(), 1, b).unwrap().len();
+        let boot = BootRecord {
+            cleared: 1,
+            ..BootRecord::default()
+        };
+        let encoded = encode_boot(&boot, 1, b).unwrap().len();
         assert_eq!(encoded, node::BOOT_SIZE);
 
         let reset = ResetRecord {

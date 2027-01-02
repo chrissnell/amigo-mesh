@@ -108,6 +108,8 @@ fn start(flash: &mut MockFlash, seed: u64) -> Found {
         radio: RadioState::Starting,
         start: StartKind::PowerOn,
         sleep: None,
+        past: None,
+        crash: None,
     };
     let mut core = Core::new();
     let mut rng = ChaCha20Rng::seed_from_u64(seed);

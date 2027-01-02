@@ -71,6 +71,15 @@ measured on yours.
 
 If your network uses regions, add yours with `region def NAME`, and then type `region default NAME`.
 
+### Stay away from 868.0 MHz
+
+**Do not use exactly 868.0 MHz.** In Europe a limit for how much of the time a node may send changes there.
+The signal lies on both sides of the edge, so the stricter limit counts, which is 0.1 % of the time. The
+node soon has to be silent for most of each hour. If you change to it over the radio, the node may then be
+unable to answer you, and it goes back to the old frequency: see
+[Changing a node that is far away](#changing-a-node-that-is-far-away). Keep the whole signal away from the
+edge: at least half the bandwidth, so for 62.5 kHz use 868.1 or 868.3 MHz instead.
+
 ## 5. Try it
 
 - `advert` tells other nodes that yours is there. It does not say where, unless you `set lat` and `set lon`, and
@@ -91,6 +100,59 @@ set name Hilltop Repeater
 password another-password
 use endpoint
 ```
+
+## Changing a node that is far away
+
+With its password you can send the node the same commands over the radio. Some changes could cut you off. So
+the node only **tries** these if they come over the radio:
+
+| Change | The trial begins |
+|---|---|
+| `set radio` | With the next start, so type `reboot` after it |
+| `set tx` with less power than before | At once |
+| `region default` | At once |
+
+**You have 15 minutes to keep the change.** Change your own device to the new settings if it needs them,
+log in again, and then send any command, for example `ver`. The login alone is not enough. If you do nothing,
+or if the node restarts meanwhile, it goes back to the old value. `trial` shows what is being tried.
+At the node itself, over USB, `trial confirm` keeps the change and `trial revert` undoes it at once.
+
+**For programs that sign their commands: wait for the reply to each command before you send the next.** The
+first signed command and its reply show that both directions work, and only a second command after that
+reply keeps the change. The node cannot see whether your program has received the reply. A program that
+sends two commands without waiting can keep a change that has cut it off.
+
+A change over USB needs no trial.
+
+## If the node crashes
+
+The node restarts by itself, and the settings, contacts and keys stay as they are. What happens next depends
+on how often it has crashed in a row:
+
+| Crashes in a row | The node |
+|---|---|
+| 1 or 2 | starts as always |
+| 3 or more | starts in **safe mode**. It passes on messages and takes commands, over the radio and over USB, but the program on it that answers `ping` and the like does not run. |
+| 5 or more | also leaves the contacts alone. They are not lost, but it does not know them in this time. |
+| 7 or more | also uses the last settings that had worked for 10 minutes, and waits before each start, up to 10 minutes. During the wait it does not answer. |
+
+Nothing is erased in safe mode. `reboot` ends it, and after 6 hours the node tries a normal start by itself.
+If it crashes again, it goes back to safe mode at once. After 10 minutes without a crash in normal mode,
+all earlier ones are forgotten. Turning the power off and on does not end safe mode.
+
+With 7 crashes or more, a setting that you change is saved together with the other settings in use, which
+are the older ones. So check the others too after that.
+
+| Type | It shows |
+|---|---|
+| `crash` | The last crash in one line, or `-none-`. Send this line to whoever can repair it. It never holds a password, a key or the text of a message. |
+| `crash clear` | Does not show that crash any more |
+| `events` | The newest of the last 8 events, and how long ago they were: starts, safe mode, changes that were kept or undone, and a radio that failed |
+
+All three also work over the radio.
+
+**If the radio fails** and cannot be repaired, the node restarts up to three times. These restarts are no
+crashes. After that it goes on without a radio, and tries it again every 10 minutes.
 
 ## Reading the log
 
@@ -200,4 +262,5 @@ What this count **can** tell you: if it goes up, other repeaters take packets fr
 | `Error, invalid radio params` | The board can use 863 to 928 MHz, and the four numbers must fit together |
 | Nothing arrives | Compare `get radio` with a node that works. All four numbers must be equal. |
 | The node does not say why | `set usb.log info` shows more, and `set usb.log packets` every packet. See [Reading the log](#reading-the-log). |
+| The log says `safe mode` | See [If the node crashes](#if-the-node-crashes), and type `crash` |
 | You want to begin again | `erase confirm` deletes all settings, contacts and **the key of the node**. To others it is then a new node. |

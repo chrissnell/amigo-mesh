@@ -6,7 +6,8 @@
 //!
 //! - the node runs normally, so that its settings and contacts could be read,
 //! - it has keys, and nothing is waiting because it could not be saved,
-//! - the radio works without a repair, or is off because no frequency is set,
+//! - the radio works without a repair, or is off because no frequency is set, or had already failed
+//!   before the update, which then is not to blame,
 //! - and the radio task, the mesh task, and the executor of the applications and the console report
 //!   to the watchdog, which restarts the chip otherwise.
 //!
@@ -16,6 +17,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use amigo_mesh::handle::{Kv, Mesh, Radio, Status};
 use amigo_mesh::radio_task::Time;
+use amigo_mesh::start::StartReport;
 use amigo_mesh::storage::driver::FlashDriver;
 use amigo_mesh::storage::layout::SECTOR_SIZE;
 use amigo_mesh::watchdog::AppBeat;
@@ -165,9 +167,28 @@ pub enum Verdict {
     Undo,
 }
 
-fn works(status: &Status) -> bool {
+/// Whether the radio worked before the update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RadioBefore {
+    Worked,
+    /// Restarts could not repair it.
+    HadFailed,
+}
+
+impl RadioBefore {
+    pub const fn of(report: &StartReport) -> Self {
+        if report.radio_had_failed() {
+            Self::HadFailed
+        } else {
+            Self::Worked
+        }
+    }
+}
+
+fn works(status: &Status, before: RadioBefore) -> bool {
     // The radio only stays at `Starting` if there is no frequency.
-    let radio = matches!(status.radio, Radio::Ready | Radio::Starting);
+    let radio =
+        before == RadioBefore::HadFailed || matches!(status.radio, Radio::Ready | Radio::Starting);
     radio && status.key.is_some() && !status.storage_fault
 }
 
@@ -175,6 +196,7 @@ fn works(status: &Status) -> bool {
 pub async fn run(
     acceptance: &Acceptance,
     node: Option<(Mesh, Kv, AppBeat<'_>)>,
+    radio: RadioBefore,
     time: impl Time,
 ) -> Verdict {
     let start = time.now();
@@ -189,10 +211,12 @@ pub async fn run(
             beat.beat();
             let status = mesh.status();
             // A repair can be over before the next look.
-            if core::mem::replace(&mut repairs, status.radio_repairs) != status.radio_repairs {
+            let had_repair =
+                core::mem::replace(&mut repairs, status.radio_repairs) != status.radio_repairs;
+            if had_repair && radio == RadioBefore::Worked {
                 good_since = None;
             }
-            good_since = works(&status).then(|| good_since.unwrap_or(now));
+            good_since = works(&status, radio).then(|| good_since.unwrap_or(now));
             if good_since.is_some_and(|since| now.since(since) >= GOOD_AFTER) {
                 acceptance.wanted.store(true, Ordering::Release);
                 // Another value each time, because an equal one is not written.

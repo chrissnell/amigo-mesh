@@ -11,7 +11,7 @@ use amigo_core::settings::SettingOf;
 use amigo_core::{EditToken, Event, NodeConfig, Setting, SettingsChange};
 use amigo_flash_mock::{MockFlash, Operation};
 use amigo_mesh::start::{
-    Boot, Kept, MAX_RADIO_REBOOTS, RADIO_HEALTHY_AFTER, RadioReboots, ResetCause, start_kind,
+    Boot, Kept, MAX_RADIO_REBOOTS, Past, RADIO_HEALTHY_AFTER, RadioReboots, ResetCause, start_kind,
 };
 use amigo_mesh::storage::record::Key;
 use amigo_proto::PublicKey;
@@ -19,7 +19,8 @@ use amigo_radio::mock::CallKind;
 use amigo_radio::{Clock, Dbm, Instant, RadioState};
 use node_common::*;
 use storage_common::node::{
-    self, CONFIG, CORE_A, CORE_B, ENDPOINT, blank_chip, damage_newest, fail, lived_in, restart,
+    self, CONFIG, CORE_A, CORE_B, DIAGNOSTICS, ENDPOINT, blank_chip, damage_newest, fail, lived_in,
+    restart,
 };
 
 const CORES: [Range<u32>; 2] = [CORE_A, CORE_B];
@@ -124,7 +125,11 @@ fn unreadable_storage_is_safe_mode() {
     node.executor.advance(secs(120));
     // The applications do not run at all, and nothing is written over what may still be there.
     assert_eq!(node.apps.0.borrow().looks, 0);
-    assert_eq!(node.flash.borrow().bytes(), before);
+    // Only the events are written down, in a store of their own.
+    let after = node.flash.borrow().bytes().to_vec();
+    let changed = (0..).zip(before.iter().zip(&after));
+    let changed = changed.filter_map(|(at, (before, after))| (before != after).then_some(at));
+    assert!(changed.into_iter().all(|at| DIAGNOSTICS.contains(&at)));
     assert!(node.frames_sent().is_empty());
     assert!(!node.chip.watchdog_bites());
 }
@@ -246,13 +251,7 @@ fn radio_reboots_three_times_then_failed() {
             .run()
             .until_restart(secs(120))
             .expect("the radio is broken, so it restarts");
-        assert_eq!(
-            Kept::decode(words),
-            Kept {
-                radio_reboots: reboot,
-                planned: Some(RebootReason::Radio),
-            }
-        );
+        assert_eq!(words, kept(reboot, Some(RebootReason::Radio)));
         cause = ResetCause::Software;
     }
 
@@ -269,7 +268,7 @@ fn radio_reboots_three_times_then_failed() {
     node.executor.advance(secs(3600));
     assert!(node.chip.restarted().is_none());
     assert!(!node.chip.watchdog_bites());
-    assert_eq!(node.chip.kept_now().radio_reboots, MAX_RADIO_REBOOTS);
+    assert_eq!(node.chip.kept_now().past.radio_reboots, MAX_RADIO_REBOOTS);
     assert!(node.chip.has_logged("RadioGaveUp { reboot: false }"));
     let looks = node.apps.0.borrow().looks;
     assert!(looks > 3000, "the application side still runs");
@@ -318,11 +317,11 @@ fn a_healthy_radio_clears_the_count() {
     .start()
     .run();
     // What was planned is used up at once. A crash from now on must be seen as one.
-    assert_eq!(Kept::decode(kept(2, None)), node.chip.kept_now());
+    assert_eq!(Kept::decode(kept(2, None)), Some(node.chip.kept_now()));
     node.executor.advance(secs(595));
-    assert_eq!(node.chip.kept_now().radio_reboots, 2);
+    assert_eq!(node.chip.kept_now().past.radio_reboots, 2);
     node.executor.advance(secs(10));
-    assert_eq!(node.chip.kept_now().radio_reboots, 0);
+    assert_eq!(node.chip.kept_now().past.radio_reboots, 0);
 }
 
 #[test]
@@ -350,14 +349,14 @@ fn ram_garbage_is_zero() {
         [u32::MAX; Kept::WORDS],
         [0x1234_5678, 0x9ABC_DEF0, 0x0F0F_0F0F],
     ] {
-        assert_eq!(Kept::decode(words), Kept::default());
+        assert_eq!(Kept::decode(words), None);
     }
     // Each single bit counts.
     let good = kept(3, Some(RebootReason::Radio));
     for bit in 0..32 * Kept::WORDS {
         let mut words = good;
         words[bit / 32] ^= 1 << (bit % 32);
-        assert_eq!(Kept::decode(words), Kept::default(), "bit {bit}");
+        assert_eq!(Kept::decode(words), None, "bit {bit}");
     }
     for reason in [
         RebootReason::Command,
@@ -365,11 +364,19 @@ fn ram_garbage_is_zero() {
         RebootReason::Settings,
         RebootReason::ImageCheck,
     ] {
-        let value = Kept {
+        let past = Past {
+            crashes: 200,
             radio_reboots: 2,
-            planned: Some(reason),
+            safe_mode: true,
         };
-        assert_eq!(Kept::decode(value.encode()), value);
+        let value = Kept {
+            past,
+            planned: Some(reason),
+            panicked: false,
+        };
+        assert_eq!(Kept::decode(value.encode()), Some(value));
+        let crashed = value.crashed();
+        assert_eq!(Kept::decode(crashed.encode()), Some(crashed));
     }
 
     // After a power cut it does not count, whatever it says.
@@ -388,8 +395,8 @@ fn ram_garbage_is_zero() {
 fn a_panic_before_the_start_is_a_crash() {
     for planned in [RebootReason::ImageCheck, RebootReason::Radio] {
         let words = kept(2, Some(planned));
-        let after = Kept::decode(words).crashed();
-        assert_eq!(after.radio_reboots, 2);
+        let after = Kept::decode(words).unwrap().crashed();
+        assert_eq!(after.past.radio_reboots, 2);
         let started = Begin {
             cause: ResetCause::Software,
             kept: after.encode(),
@@ -397,7 +404,15 @@ fn a_panic_before_the_start_is_a_crash() {
         }
         .start();
         assert_eq!(report(&started).kind, StartKind::Crash);
-        assert_eq!(started.chip.kept_now(), after);
+        let past = Past {
+            crashes: 1,
+            ..after.past
+        };
+        let now = Kept {
+            past,
+            ..Kept::default()
+        };
+        assert_eq!(started.chip.kept_now(), now);
     }
 }
 
@@ -418,7 +433,14 @@ fn radio_reboot_is_not_a_crash() {
         (Cause::PowerOn, Some(Reason::Radio), Kind::PowerOn),
         (Cause::DeepSleep, None, Kind::Wake),
     ] {
-        assert_eq!(start_kind(cause, planned), kind, "{cause:?} {planned:?}");
+        let kept = Kept {
+            planned,
+            ..Kept::default()
+        };
+        let found = start_kind(cause, Some(kept));
+        assert_eq!(found, kind, "{cause:?} {planned:?}");
+        // The mark of a panic says more than the chip does.
+        assert_eq!(start_kind(cause, Some(kept.crashed())), Kind::Crash);
     }
     let started = Begin {
         cause: Cause::Software,

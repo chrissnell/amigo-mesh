@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use amigo_core::config::StartKind;
 use amigo_core::core::{Core, LeftOut};
-use amigo_core::event::{BoardState, CommandReply, RebootReason};
+use amigo_core::event::{BoardState, CommandReply};
 use amigo_core::{BootState, CoreResources, NodeConfig, ReplyText, ShortStr, TxToken};
 use amigo_proto::PublicKey;
 use amigo_radio::{Duration, Instant, Radio, RadioState};
@@ -27,8 +27,14 @@ use embassy_sync::signal::Signal;
 use heapless::{Deque, String, Vec};
 use rand_chacha::rand_core::SeedableRng;
 
+use crate::boot::decide;
+pub use crate::boot::{
+    Kept, MAX_RADIO_REBOOTS, Past, RADIO_HEALTHY_AFTER, RadioReboots, ResetCause, start_kind,
+};
+use crate::crash::{self, Trace};
 use crate::gate::{RadioGate, Supply};
 use crate::handle::KvRequests;
+use crate::history::History;
 use crate::kv_store::{self, AfterSaves};
 use crate::mesh_task::{Apps, LogLine, MeshTask, NoApps, Parts, run_with_storage};
 use crate::radio_task::{RadioPort, RadioTask, RunnerSide, Time};
@@ -222,6 +228,7 @@ pub struct BoardCell {
     state: Mutex<Raw, RefCell<BoardState>>,
     supply: Supply,
     image_confirmed: AtomicBool,
+    image_refused: AtomicBool,
 }
 
 impl Default for BoardCell {
@@ -247,6 +254,7 @@ impl BoardCell {
             })),
             supply: Supply::new(),
             image_confirmed: AtomicBool::new(false),
+            image_refused: AtomicBool::new(false),
         }
     }
 
@@ -271,193 +279,46 @@ impl BoardCell {
         self.image_confirmed.store(true, Ordering::Release);
     }
 
+    /// To be called when the running firmware, on trial, has not proved itself. Within seconds the
+    /// node saves what waits and restarts, so that the bootloader goes back to the firmware before
+    /// it. That is not a crash.
+    pub fn refuse_image(&self) {
+        self.image_refused.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_refused(&self) -> bool {
+        self.image_refused.swap(false, Ordering::AcqRel)
+    }
+
     /// True once after each call of [`confirm_image`](Self::confirm_image).
     pub(crate) fn take_confirmed(&self) -> bool {
         self.image_confirmed.swap(false, Ordering::AcqRel)
     }
 }
 
-// ---- What survives a restart ----
-
-/// Restarts in a row that may be tried to repair the radio.
-pub const MAX_RADIO_REBOOTS: u8 = 3;
-/// For so long the radio must work without a repair before earlier restarts are forgotten.
-/// A radio that fails a minute after each start would otherwise restart the node for ever.
-pub const RADIO_HEALTHY_AFTER: Duration = Duration::from_secs(600);
-
-/// Counts the restarts because of the radio.
-#[derive(Debug)]
-pub struct RadioReboots {
-    count: u8,
-    healthy_since: Option<Instant>,
-    has_failed: bool,
-    repairs: u32,
-}
-
-impl RadioReboots {
-    #[must_use]
-    pub const fn new(count: u8) -> Self {
-        Self {
-            count,
-            healthy_since: None,
-            has_failed: false,
-            repairs: 0,
-        }
-    }
-
-    #[must_use]
-    pub const fn count(&self) -> u8 {
-        self.count
-    }
-
-    /// The radio task asks for a restart. If this is true, save the new count first. Otherwise
-    /// restarting has not helped, and the node goes on without a radio.
-    #[must_use]
-    pub const fn ask(&mut self) -> bool {
-        if self.count >= MAX_RADIO_REBOOTS {
-            return false;
-        }
-        self.count += 1;
-        true
-    }
-
-    /// The state has changed. True if the count has too.
-    pub fn state(&mut self, now: Instant, state: RadioState) -> bool {
-        match state {
-            RadioState::Ready { .. } => {
-                self.healthy_since.get_or_insert(now);
-                core::mem::take(&mut self.has_failed) && self.forget()
-            }
-            RadioState::Starting | RadioState::Recovering => {
-                self.healthy_since = None;
-                false
-            }
-            RadioState::Failed => {
-                self.healthy_since = None;
-                self.has_failed = true;
-                false
-            }
-        }
-    }
-
-    /// To be called regularly, with the number of repairs since the start. A short repair shows
-    /// only there. True if the count has changed.
-    pub fn repairs(&mut self, now: Instant, repairs: u32) -> bool {
-        if repairs != self.repairs {
-            self.repairs = repairs;
-            self.healthy_since = self.healthy_since.map(|_| now);
-        }
-        let is_healthy = self
-            .healthy_since
-            .is_some_and(|since| now.since(since) >= RADIO_HEALTHY_AFTER);
-        is_healthy && self.forget()
-    }
-
-    fn forget(&mut self) -> bool {
-        core::mem::take(&mut self.count) != 0
-    }
-}
-
-/// What is kept in memory that survives a restart, but not a power cut.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Kept {
-    /// Restarts in a row because of the radio.
-    pub radio_reboots: u8,
-    /// Written just before a restart that was meant to happen.
-    pub planned: Option<RebootReason>,
-}
-
-impl Kept {
-    /// Size in memory, in words.
-    pub const WORDS: usize = 3;
-    const MAGIC: u32 = 0x414D_4B31;
-
-    #[must_use]
-    pub fn encode(self) -> [u32; Self::WORDS] {
-        let planned = match self.planned {
-            None => 0,
-            Some(RebootReason::Command) => 1,
-            Some(RebootReason::Radio) => 2,
-            Some(RebootReason::Settings) => 3,
-            Some(RebootReason::ImageCheck) => 4,
-        };
-        let value = u32::from_le_bytes([self.radio_reboots, planned, 0, 0]);
-        [Self::MAGIC, value, Self::check(value)]
-    }
-
-    /// After a power cut the memory holds anything. Then this is the default.
-    #[must_use]
-    pub fn decode(words: [u32; Self::WORDS]) -> Self {
-        let [magic, value, check] = words;
-        if magic != Self::MAGIC || check != Self::check(value) {
-            return Self::default();
-        }
-        let [radio_reboots, planned, ..] = value.to_le_bytes();
-        Self {
-            radio_reboots: radio_reboots.min(MAX_RADIO_REBOOTS),
-            planned: match planned {
-                1 => Some(RebootReason::Command),
-                2 => Some(RebootReason::Radio),
-                3 => Some(RebootReason::Settings),
-                4 => Some(RebootReason::ImageCheck),
-                _ => None,
-            },
-        }
-    }
-
-    /// After a panic. A restart that was planned before it, and whose mark no start has used up
-    /// yet, must not hide the crash.
-    #[must_use]
-    pub const fn crashed(self) -> Self {
-        Self {
-            planned: None,
-            ..self
-        }
-    }
-
-    fn check(value: u32) -> u32 {
-        const CRC: crc::Crc<u32, crc::NoTable> = crc::Crc::<u32, _>::new(&crc::CRC_32_ISO_HDLC);
-        let mut digest = CRC.digest();
-        digest.update(&Self::MAGIC.to_le_bytes());
-        digest.update(&value.to_le_bytes());
-        digest.finalize()
-    }
-}
-
-/// Why the chip has started, as its hardware says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResetCause {
-    /// Also after the supply voltage was too low for a moment.
-    PowerOn,
-    /// By a program: a planned restart, or the end of a panic.
-    Software,
-    Watchdog,
-    /// By a computer, over USB.
-    Usb,
-    DeepSleep,
-}
-
-/// Why the node has started.
-#[must_use]
-pub const fn start_kind(cause: ResetCause, planned: Option<RebootReason>) -> StartKind {
-    match (cause, planned) {
-        (ResetCause::DeepSleep, _) => StartKind::Wake,
-        (ResetCause::PowerOn, _) => StartKind::PowerOn,
-        (_, Some(RebootReason::Radio)) => StartKind::RadioReboot,
-        (_, Some(_)) | (ResetCause::Usb, None) => StartKind::Reboot,
-        (ResetCause::Software | ResetCause::Watchdog, None) => StartKind::Crash,
-    }
-}
+// ---- The chip ----
 
 /// What a node needs from its chip, besides radio, flash and clock. Nothing here may wait, but
 /// for [`pause`](Self::pause).
 pub trait Platform {
     fn reset_cause(&self) -> ResetCause;
 
-    /// What was kept over the restart.
-    fn kept(&self) -> Kept;
+    /// What was kept over the restart. `None` if the memory lost it.
+    fn kept(&self) -> Option<Kept>;
 
-    fn keep(&mut self, kept: Kept);
+    /// `None` forgets it.
+    fn keep(&mut self, kept: Option<Kept>);
+
+    /// What a panic has left, if anything.
+    fn crash(&self) -> crash::Area;
+
+    /// To be called when it has been saved.
+    fn forget_crash(&mut self);
+
+    /// The state that the running node noted last, also before a restart.
+    fn trace(&self) -> Option<Trace>;
+
+    fn set_trace(&mut self, trace: Trace);
 
     /// The watchdog must run already, with [`TIMEOUT`](crate::watchdog::TIMEOUT).
     fn feed_watchdog(&mut self);
@@ -475,6 +336,9 @@ pub trait Platform {
 }
 
 // ---- Starting ----
+
+/// Between two times that the watchdog is fed while the start waits.
+const WAIT_STEP: Duration = Duration::from_secs(1);
 
 /// The parts of a radio that can still be moved to the task that uses it.
 ///
@@ -684,6 +548,21 @@ pub struct StartReport {
     pub public_keys: [Option<PublicKey>; 2],
 }
 
+impl StartReport {
+    /// No application runs: because of crashes, or because storage cannot be read.
+    #[must_use]
+    pub const fn is_safe(&self) -> bool {
+        self.storage.starts.safe_mode || self.storage.safe_mode || self.storage.reset_failed
+    }
+
+    /// Restarts could not repair the radio, and the node has started without one. It is still tried
+    /// every 10 minutes.
+    #[must_use]
+    pub const fn radio_had_failed(&self) -> bool {
+        self.storage.starts.radio_reboots >= MAX_RADIO_REBOOTS
+    }
+}
+
 /// A node that is ready to run.
 pub enum Boot<
     H,
@@ -696,8 +575,8 @@ pub enum Boot<
     const CONTACT_KEYS: usize,
 > {
     Normal(Node<H, R, A, D, T, P, CONTACTS, CONTACT_KEYS>),
-    /// Storage could not be read. The mesh and the console work as far as possible, and
-    /// applications do not run.
+    /// The node has crashed several times in a row, or storage could not be read. The mesh, the
+    /// commands and the console work as far as possible, and applications do not run.
     Safe(SafeNode<R, A, D, T, P, CONTACTS, CONTACT_KEYS>),
 }
 
@@ -857,8 +736,9 @@ where
 
 /// Starts a node. Returns when everything is loaded, repaired and, on a new node, created.
 ///
-/// This blocks for as long as that takes. The watchdog is fed meanwhile, and must have been
-/// started right after the chip was set up.
+/// This blocks for as long as that takes, and after many crashes for up to 10 minutes more: see
+/// [`boot`](crate::boot). The watchdog is fed meanwhile, and must have been started right after the
+/// chip was set up.
 ///
 /// On the ESP32-S3, with the default sizes of the tables, it needs about 25 KB of stack, and
 /// interrupts need more on top. That is calculated from the compiled code, and not yet measured.
@@ -940,7 +820,20 @@ where
     let saver = resources.saver.insert(Saver::new(open(arbiter, stores)?));
 
     platform.feed_watchdog();
-    let (kind, radio_reboots) = take_kept(&mut platform);
+    let cause = platform.reset_cause();
+    let (kind, past) = take_kept(cause, &mut platform);
+    let trace = platform.trace();
+    let since_power = trace.map_or(0, |trace| trace.starts).saturating_add(1);
+    platform.set_trace(Trace {
+        starts: since_power,
+        ..Trace::default()
+    });
+    let area = platform.crash();
+    let mut buffer = [0; _];
+    let crash = (kind == StartKind::Crash).then(|| {
+        area.read(&mut buffer)
+            .unwrap_or_else(|| crash::without_panic(cause, &config, trace))
+    });
     let conditions = Conditions {
         config,
         image_confirmed,
@@ -949,6 +842,8 @@ where
         radio: RadioState::Starting,
         start: kind,
         sleep: None,
+        past,
+        crash: crash.as_ref(),
     };
     let now = time.now();
     let Started {
@@ -973,14 +868,24 @@ where
         )
     };
 
+    platform.forget_crash();
+    platform.keep(Some(Kept {
+        past: storage.starts.past(),
+        ..Kept::default()
+    }));
     let random = boot.random;
     let public_keys = boot
         .keys
         .each_ref()
         .map(|keys| keys.as_ref().map(|keys| *keys.public()));
     let has_keys = public_keys.iter().any(Option::is_some);
-    let is_safe = storage.safe_mode || storage.reset_failed;
-    let starts = storage.starts;
+    let history = History {
+        starts: storage.starts,
+        crash: storage.crash.clone(),
+        events: storage.events.clone(),
+        since_power,
+        storage_failed: storage.safe_mode || storage.reset_failed,
+    };
     let core = new_core(
         &mut resources.logic,
         &mut resources.core,
@@ -997,6 +902,7 @@ where
         public_keys,
     };
     platform.log(time.now(), LogLine::Started(&report));
+    let is_safe = report.is_safe();
 
     let (console, console_port) = resources.console.port();
     let (mesh, apps, values) = if is_safe {
@@ -1020,9 +926,9 @@ where
         beats,
         time: time.clone(),
         platform,
-        radio_reboots,
+        start: kind,
         may_transmit: random && has_keys,
-        starts,
+        history,
     });
     let common = SafeNode {
         report,
@@ -1048,19 +954,29 @@ where
     })
 }
 
-/// Why the node has started, and how often in a row because of the radio. What says that the last
-/// restart was planned is used up, so that a crash from now on is seen as one.
-fn take_kept(platform: &mut impl Platform) -> (StartKind, u8) {
-    let cause = platform.reset_cause();
-    let kept = match cause {
-        ResetCause::PowerOn => Kept::default(),
-        _ => platform.kept(),
-    };
-    platform.keep(Kept {
-        planned: None,
-        ..kept
-    });
-    (start_kind(cause, kept.planned), kept.radio_reboots)
+/// Why the node has started, and how it starts. The second is `None` if only the flash knows. What
+/// says that the last restart was planned is used up, so that a crash from now on is seen as one.
+///
+/// After many crashes this waits. It comes before the first use of the flash, and the new count is
+/// kept before that, because the crash may be in what follows.
+fn take_kept(cause: ResetCause, platform: &mut impl Platform) -> (StartKind, Option<Past>) {
+    let kept = platform.kept();
+    let kind = start_kind(cause, kept);
+    // After a power cut the flash knows better.
+    let kept = kept.filter(|kept| cause != ResetCause::PowerOn || kept.panicked);
+    let past = kept.map(|kept| decide(kind, kept.planned.is_some(), kept.past));
+    platform.keep(past.map(|past| Kept {
+        past,
+        ..Kept::default()
+    }));
+    let mut left = past.map_or(Duration::ZERO, |past| past.wait(kind));
+    while left > Duration::ZERO {
+        let step = left.min(WAIT_STEP);
+        platform.pause(step);
+        platform.feed_watchdog();
+        left = Duration::from_micros(left.as_micros().saturating_sub(step.as_micros()));
+    }
+    (kind, past)
 }
 
 fn open<D: FlashDriver>(
@@ -1158,9 +1074,11 @@ pub use chip::{Esp32S3, Logger, after_panic};
 mod chip {
     use core::future::Future;
     use core::mem::MaybeUninit;
+    use core::panic::PanicInfo;
     use core::pin::Pin;
     use core::sync::atomic::{AtomicBool, Ordering};
 
+    use amigo_core::NodeConfig;
     use amigo_radio::{Duration, Instant};
     use esp_hal::peripherals::{LPWR, RTC_TIMER};
     use esp_hal::rtc_cntl::sleep::{LowPower, RtcSleepConfig};
@@ -1168,7 +1086,9 @@ mod chip {
     use esp_hal::system::{reset_reason, software_reset};
 
     use super::{Kept, Platform, ResetCause, drive};
+    use crate::crash::{self, Addresses, Area, Trace};
     use crate::mesh_task::LogLine;
+    use crate::storage::record::CrashRecord;
     use crate::watchdog;
 
     const SPACE: usize = 10 * 1024;
@@ -1222,6 +1142,10 @@ mod chip {
     /// Kept over every restart but a power cut. After that it holds anything.
     #[esp_hal::ram(unstable(rtc_fast, persistent))]
     static mut KEPT: [u32; Kept::WORDS] = [0; Kept::WORDS];
+    #[esp_hal::ram(unstable(rtc_fast, persistent))]
+    static mut CRASH: [u32; Area::WORDS] = [0; Area::WORDS];
+    #[esp_hal::ram(unstable(rtc_fast, persistent))]
+    static mut TRACE: [u32; Trace::WORDS] = [0; Trace::WORDS];
 
     /// How long the chip sleeps when it is off, because it needs something that ends the sleep.
     const OFF_FOR: esp_hal::time::Duration = esp_hal::time::Duration::from_hours(365 * 24);
@@ -1253,35 +1177,78 @@ mod chip {
     }
 
     fn cause(reason: Option<SocResetReason>) -> ResetCause {
-        use SocResetReason::*;
-        match reason {
-            Some(CoreDeepSleep) => ResetCause::DeepSleep,
-            Some(CoreSw | CpuSw) => ResetCause::Software,
-            Some(CoreUsbUart | CoreUsbJtag) => ResetCause::Usb,
-            Some(
-                CoreMwdt0 | CoreMwdt1 | CoreRtcWdt | CpuMwdt0 | CpuMwdt1 | CpuRtcWdt | SysRtcWdt
-                | SysSuperWdt,
-            ) => ResetCause::Watchdog,
-            _ => ResetCause::PowerOn,
-        }
+        reason.map_or(ResetCause::PowerOn, |reason| {
+            ResetCause::from_code(reason as u32)
+        })
     }
+
+    // The numbers in `ResetCause::from_code`.
+    const _: () = {
+        use SocResetReason::*;
+        const fn is(reason: SocResetReason, cause: ResetCause) {
+            assert!(ResetCause::from_code(reason as u32) as u8 == cause as u8);
+        }
+        is(ChipPowerOn, ResetCause::PowerOn);
+        is(CoreSw, ResetCause::Software);
+        is(CoreDeepSleep, ResetCause::DeepSleep);
+        is(CoreMwdt0, ResetCause::Watchdog);
+        is(CoreMwdt1, ResetCause::Watchdog);
+        is(CoreRtcWdt, ResetCause::Watchdog);
+        is(CpuMwdt0, ResetCause::Watchdog);
+        is(CpuSw, ResetCause::Software);
+        is(CpuRtcWdt, ResetCause::Watchdog);
+        is(SysBrownOut, ResetCause::PowerOn);
+        is(SysRtcWdt, ResetCause::Watchdog);
+        is(CpuMwdt1, ResetCause::Watchdog);
+        is(SysSuperWdt, ResetCause::Watchdog);
+        is(SysClkGlitch, ResetCause::PowerOn);
+        is(CoreEfuseCrc, ResetCause::PowerOn);
+        is(CoreUsbUart, ResetCause::Usb);
+        is(CoreUsbJtag, ResetCause::Usb);
+        is(CorePwrGlitch, ResetCause::PowerOn);
+    };
 
     impl Platform for Esp32S3 {
         fn reset_cause(&self) -> ResetCause {
             self.cause
         }
 
-        fn kept(&self) -> Kept {
+        fn kept(&self) -> Option<Kept> {
             let memory = &raw const KEPT;
             // SAFETY: only a platform uses this memory, and there is only one RTC_TIMER to make
-            // one from. Any bits are valid.
+            // one from. Any bits are valid. It is the same for the two others below.
             Kept::decode(unsafe { memory.read_volatile() })
         }
 
-        fn keep(&mut self, kept: Kept) {
+        fn keep(&mut self, kept: Option<Kept>) {
+            let words = kept.map_or([0; _], Kept::encode);
             let memory = &raw mut KEPT;
             // SAFETY: as in `kept`.
-            unsafe { memory.write_volatile(kept.encode()) }
+            unsafe { memory.write_volatile(words) }
+        }
+
+        fn crash(&self) -> Area {
+            let memory = &raw const CRASH;
+            // SAFETY: as in `kept`.
+            Area(unsafe { memory.read_volatile() })
+        }
+
+        fn forget_crash(&mut self) {
+            let memory = &raw mut CRASH;
+            // SAFETY: as in `kept`.
+            unsafe { memory.write_volatile([0; _]) }
+        }
+
+        fn trace(&self) -> Option<Trace> {
+            let memory = &raw const TRACE;
+            // SAFETY: as in `kept`.
+            Trace::decode(unsafe { memory.read_volatile() })
+        }
+
+        fn set_trace(&mut self, trace: Trace) {
+            let memory = &raw mut TRACE;
+            // SAFETY: as in `kept`.
+            unsafe { memory.write_volatile(trace.encode()) }
         }
 
         fn feed_watchdog(&mut self) {
@@ -1311,13 +1278,19 @@ mod chip {
     /// For the message of a panic to reach the computer.
     const LAST_WORDS: esp_hal::time::Duration = esp_hal::time::Duration::from_millis(200);
 
-    /// For the panic handler of a program: lets `report` print, and restarts the chip. The next
-    /// start counts as a crash.
+    /// For the panic handler of a program: writes down the crash, lets `report` print, and restarts
+    /// the chip. The next start counts as a crash and saves the record. `addresses` are those that
+    /// led here, the last call first. Without them the rest is kept all the same.
     ///
-    /// Nothing else runs on this processor core meanwhile. A panic in `report` restarts the chip
-    /// at once, and if `report` hangs, the watchdog does it after
+    /// Nothing else runs on this processor core meanwhile. A second panic, in `addresses` or
+    /// `report`, restarts the chip at once, and if one of them hangs, the watchdog does it after
     /// [`PANIC_TIMEOUT`](watchdog::PANIC_TIMEOUT), also if it was not running before.
-    pub fn after_panic(report: impl FnOnce()) -> ! {
+    pub fn after_panic(
+        info: &PanicInfo<'_>,
+        config: &NodeConfig,
+        addresses: impl FnOnce() -> Addresses,
+        report: impl FnOnce(&[u32]),
+    ) -> ! {
         static HAS_BEGUN: AtomicBool = AtomicBool::new(false);
 
         esp_hal::xtensa_lx::interrupt::disable();
@@ -1330,15 +1303,36 @@ mod chip {
 
         let memory = &raw mut KEPT;
         // SAFETY: as in `Platform::keep`. If this has interrupted it, the check is wrong, and the
-        // memory counts as empty.
+        // next start goes by the flash.
         unsafe {
-            let kept = Kept::decode(memory.read_volatile());
-            memory.write_volatile(kept.crashed().encode());
+            if let Some(kept) = Kept::decode(memory.read_volatile()) {
+                memory.write_volatile(kept.crashed().encode());
+            }
         }
 
-        report();
+        let now = Instant::from_micros(
+            esp_hal::time::Instant::now()
+                .duration_since_epoch()
+                .as_micros(),
+        );
+        let trace = &raw const TRACE;
+        // SAFETY: as above.
+        let trace = Trace::decode(unsafe { trace.read_volatile() });
+        let mut crash = crash::record(info, config, now, trace, Addresses::new());
+        write_crash(&crash);
+        crash.addresses = addresses();
+        write_crash(&crash);
+
+        report(&crash.addresses);
         esp_hal::delay::Delay::new().delay(LAST_WORDS);
         software_reset()
+    }
+
+    #[inline(never)]
+    fn write_crash(crash: &CrashRecord<'_>) {
+        let memory = &raw mut CRASH;
+        // SAFETY: as in `Platform::forget_crash`, and only one panic comes here.
+        unsafe { memory.write_volatile(Area::new(crash).0) }
     }
 
     // The runners are made in one thread and run in others.
