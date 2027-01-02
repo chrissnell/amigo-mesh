@@ -6,10 +6,11 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use amigo_core::command::{Command, Line, SettingName, parse};
+use amigo_core::event::BoardState;
 use amigo_core::limits::MAX_COMMAND_REPLY;
-use amigo_core::{IdentityKeys, Origin};
+use amigo_core::{Event, IdentityKeys, Origin, Settings};
 
-use super::node::{Node, RELAY, RULES, Stock};
+use super::node::{Node, RELAY, RULES, Stock, Whole};
 use super::stock_differences::DIFFERENCES;
 
 /// Valid, extreme and junk values, all of them for every setting.
@@ -167,6 +168,7 @@ fn both() -> (Stock, Node) {
     }
     ours.keys = Some(IdentityKeys::from_private(&private).unwrap());
     ours.usb("set key.export on");
+    ours.compare_with_whole();
     start(&mut stock, &mut ours);
     (stock, ours)
 }
@@ -459,6 +461,77 @@ fn stock_knows_the_same_commands() {
         parse("get acl", Origin::Usb, RELAY),
         Ok(Command::AccessList)
     );
+}
+
+/// What only a whole node can answer.
+#[test]
+fn information_and_clock_match_stock() {
+    let mut stock = Stock::boot();
+    let mut ours = Whole::new(Settings::new(RULES), [None, None]);
+    stock.set_battery(3987);
+    stock.set_time(1_700_000_000);
+    ours.give(Event::Board(BoardState {
+        battery_millivolts: Some(3987),
+        ..BoardState::default()
+    }));
+    for line in [
+        "clock",
+        "clocks",
+        "clock sync now",
+        "time",
+        "time ",
+        "time 0",
+        "time junk",
+        "time 1700000000",
+        "power",
+        "clear stats",
+        "clear statsX",
+        "1a|clear stats",
+        "tempradio 910.525,62.5,7,5,2",
+        "tempradio 910.525.0,62.5.0,7.0,5.0,2.0,9",
+        "tempradio 149.9,62.5,7,5,2",
+        "tempradio 2501,62.5,7,5,2",
+        "sensor set a 1",
+        "sensor set ",
+        // Ends of days, months and years, and days that are not in each year.
+        "time 1700006399",
+        "time 1700006400",
+        "time 1704067199",
+        "time 1704067200",
+        "time 1709251199x",
+        "1a|time 1709251200",
+        "time 1709251100",
+        "time 1772323199",
+        "time 1772323200",
+        "time 1835395199",
+        "time 1835395200",
+        "time 1835481600",
+        "time 2147483647",
+        "time 2147483648",
+        "time 2240610000",
+    ] {
+        let theirs = stock.line(line);
+        let mine = match line {
+            "clock sync now" => {
+                assert_eq!(ours.usb(line), "ERR: no time from USB, use time");
+                "ERR: clock cannot go backwards".to_owned()
+            }
+            _ => ours.usb(line),
+        };
+        assert_eq!(mine, theirs, "{line:?}");
+        assert_eq!(ours.usb("clock"), stock.line("clock"), "after {line:?}");
+    }
+
+    // The values differ, but programs read the names.
+    let names = |text: &str| text.replace(|c: char| c.is_ascii_digit() || c == '-', "");
+    for line in ["stats-core", "stats-radio", "stats-packets", "stats-core x"] {
+        let (theirs, mine) = (stock.line(line), ours.usb(line));
+        assert!(theirs.starts_with('{') && !mine.contains('\n'));
+        assert_eq!(names(&mine), names(&theirs), "{line}");
+    }
+    assert!(stock.line("ver").ends_with(')') && stock.line("ver").contains(" (Build: "));
+    assert_eq!(ours.usb("ver"), "v1.19.0 (Build: 1 Jan 2027)");
+    assert_eq!(ours.usb("boards"), "Test board");
 }
 
 /// The same region command to both, and then the whole table.

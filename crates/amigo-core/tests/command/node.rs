@@ -4,16 +4,20 @@ use amigo_core::command::region::{LoadStep, RegionStep, default_changed, saved};
 use amigo_core::command::{
     Command, Line, RegionCommand, RegionLoad, Reply, Shown, parse, settings::key_replaced,
 };
-use amigo_core::config::{BoardLimits, Profile};
+use amigo_core::config::{BoardLimits, Profile, StartKind};
+use amigo_core::core::Core;
 use amigo_core::event::ChangeError;
 use amigo_core::region::{Regions, RegionsMut};
 use amigo_core::settings::Rules;
+use amigo_core::types::{ClockMark, EpochSecs, LocalOrigin, TimeSource};
 use amigo_core::{
-    IdentityKeys, IdentitySlot, Origin, RegionMeta, RegionRow, Settings, SettingsChange, SignerId,
-    Slot,
+    Action, Actions, BootState, CoreResources, Event, IdentityKeys, IdentitySlot, NodeConfig,
+    Origin, RegionMeta, RegionRow, Settings, SettingsChange, SignerId, Slot,
 };
-use amigo_radio::{Dbm, Hertz, Instant};
+use amigo_radio::{Dbm, Hertz, Instant, RadioState};
 use amigo_stock::{Files, Program, Run, StockLib, StockNode, Version};
+use rand_chacha::ChaCha20Rng;
+use rand_chacha::rand_core::SeedableRng;
 
 pub const RELAY: IdentitySlot = IdentitySlot::Relay;
 pub const ENDPOINT: IdentitySlot = IdentitySlot::Endpoint;
@@ -57,6 +61,8 @@ pub struct Node {
     pub now: Instant,
     pub keys: Option<IdentityKeys>,
     pub slot: IdentitySlot,
+    /// A whole node. It gets the same lines over USB, and must give the same answers.
+    pub whole: Option<Whole>,
 }
 
 impl Node {
@@ -69,7 +75,14 @@ impl Node {
             now: Instant::from_micros(5_000_000),
             keys: None,
             slot: RELAY,
+            whole: None,
         }
+    }
+
+    /// From now on, a whole node with the same key and settings must agree.
+    pub fn compare_with_whole(&mut self) {
+        let keys = self.keys.clone();
+        self.whole = Some(Whole::new(self.settings.clone(), [None, keys]));
     }
 
     /// The answer with its prefix. `None` if the line is a command that this node cannot do.
@@ -139,13 +152,99 @@ impl Node {
     }
 
     pub fn usb(&mut self, line: &str) -> String {
-        self.line(line, Origin::Usb)
+        let answer = self.line(line, Origin::Usb);
+        if let Some(whole) = &mut self.whole {
+            assert_eq!(whole.usb(line), answer, "{line:?}, by a whole node");
+        }
+        answer
     }
 
     /// The line must be answered with exactly this.
     #[track_caller]
     pub fn expect(&mut self, line: &str, origin: Origin, answer: &str) {
         assert_eq!(self.line(line, origin), answer, "{line:?}");
+    }
+}
+
+/// The core of a repeater. Its saves all succeed at once, and it has nobody to ask.
+pub struct Whole {
+    core: Core<'static>,
+    now: Instant,
+}
+
+impl Whole {
+    pub fn new(settings: Settings, keys: [Option<IdentityKeys>; 2]) -> Self {
+        let now = Instant::from_micros(5_000_000);
+        let resources: &'static mut CoreResources = Box::leak(Box::new(CoreResources::new()));
+        let config = NodeConfig {
+            profile: settings.rules.profile,
+            relay_allowed: settings.rules.relay_allowed,
+            sleeps: settings.rules.sleeps,
+            board: settings.rules.board,
+            settings: &[],
+            channels: &[],
+            signers: &[],
+            contacts: &[],
+            version: "v1.19.0",
+            board_name: "Test board",
+            build_date: "1 Jan 2027",
+            build_time: EpochSecs(1_700_000_000),
+        };
+        let boot = BootState {
+            config,
+            settings,
+            keys,
+            keys_created: [EpochSecs(0); 2],
+            clock_mark: ClockMark::default(),
+            time: Some((EpochSecs(1_700_000_000), TimeSource::Operator)),
+            airtime: None,
+            radio: RadioState::Starting,
+            start: StartKind::PowerOn,
+            sleep: None,
+            signers_lost: false,
+            random: true,
+        };
+        let rng = ChaCha20Rng::from_seed([1; 32]);
+        let core = Core::new(resources, boot, rng, now);
+        Self { core, now }
+    }
+
+    /// The answer to an event, after all that follows from it.
+    pub fn give(&mut self, event: Event<'_>) -> String {
+        let (mut reply, mut next) = (String::new(), Vec::new());
+        let mut actions = Actions::new();
+        self.core.handle(self.now, event, &mut actions);
+        loop {
+            for action in actions.iter() {
+                match action {
+                    Action::Persist { token, .. } => {
+                        let result = Ok(());
+                        next.push(Event::Persisted { token, result });
+                    }
+                    Action::Ask { question, .. } => {
+                        let text = Err(());
+                        next.push(Event::Answer { question, text });
+                    }
+                    Action::CommandReply(slot) => {
+                        assert_eq!(reply, "", "a second answer");
+                        let answer = self.core.reply(slot);
+                        assert!(answer.framed && !answer.more);
+                        reply = answer.text.to_owned();
+                    }
+                    _ => {}
+                }
+            }
+            actions.clear();
+            let Some(event) = next.pop() else {
+                return reply;
+            };
+            self.core.handle(self.now, event, &mut actions);
+        }
+    }
+
+    pub fn usb(&mut self, line: &str) -> String {
+        let from = LocalOrigin::Usb;
+        self.give(Event::Command { from, line })
     }
 }
 
@@ -187,6 +286,14 @@ impl Stock {
             return String::new();
         };
         answer.strip_suffix("\r\n").unwrap().to_owned()
+    }
+
+    pub fn set_time(&mut self, unix_seconds: u32) {
+        self.node.set_time(unix_seconds);
+    }
+
+    pub fn set_battery(&mut self, millivolts: u16) {
+        self.node.set_battery(millivolts);
     }
 
     pub fn restarts_on(&mut self, line: &str) -> bool {
