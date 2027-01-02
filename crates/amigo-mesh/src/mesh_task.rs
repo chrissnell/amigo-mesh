@@ -572,6 +572,10 @@ where
             self.tell(Event::Board(self.board));
             return true;
         }
+        if self.parts.board.take_confirmed() {
+            self.tell(Event::ImageConfirmed);
+            return true;
+        }
         self.tell_request()
     }
 

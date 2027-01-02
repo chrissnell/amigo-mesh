@@ -141,9 +141,9 @@ async fn run_battery(mut battery: Battery, board: &'static BoardCell) {
 }
 
 #[embassy_executor::task]
-async fn run_trial(node: Option<(Mesh, Kv, AppBeat<'static>)>) {
+async fn run_trial(node: Option<(Mesh, Kv, AppBeat<'static>)>, board: &'static BoardCell) {
     match trial::run(&ACCEPTANCE, node, EmbassyTime).await {
-        Verdict::Good => {}
+        Verdict::Good => board.confirm_image(),
         Verdict::Undo => panic!("the update has not proved itself, going back"),
     }
 }
@@ -207,8 +207,9 @@ struct Others {
 fn launch(spawner: Spawner, setup: NodeSetup, others: Others) {
     let (port, radio, mesh) = match start(NODE.take(), setup) {
         Ok(Boot::Normal(node)) => {
+            let board = node.board();
             if let Some(battery) = others.battery {
-                spawner.spawn(or_panic(run_battery(battery, node.board())));
+                spawner.spawn(or_panic(run_battery(battery, board)));
             }
             let beat = others.on_trial.then(|| node.add_beat()).flatten();
             let (applications, port, radio, mesh) = node.split();
@@ -217,7 +218,7 @@ fn launch(spawner: Spawner, setup: NodeSetup, others: Others) {
             spawner.spawn(or_panic(run_answers(answering)));
             match beat {
                 Some(beat) => {
-                    spawner.spawn(or_panic(run_trial(Some((watching, saved, beat)))));
+                    spawner.spawn(or_panic(run_trial(Some((watching, saved, beat)), board)));
                 }
                 None => watching.can_sleep(None),
             }
@@ -225,7 +226,7 @@ fn launch(spawner: Spawner, setup: NodeSetup, others: Others) {
         }
         Ok(Boot::Safe(node)) => {
             if others.on_trial {
-                spawner.spawn(or_panic(run_trial(None)));
+                spawner.spawn(or_panic(run_trial(None, node.board())));
             }
             node.split()
         }

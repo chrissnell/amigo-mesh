@@ -12,6 +12,7 @@
 use core::cell::RefCell;
 use core::future::{Future, pending};
 use core::ops::Range;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use amigo_core::config::StartKind;
 use amigo_core::core::{Core, LeftOut};
@@ -220,6 +221,7 @@ impl ConsolePort<'_> {
 pub struct BoardCell {
     state: Mutex<Raw, RefCell<BoardState>>,
     supply: Supply,
+    image_confirmed: AtomicBool,
 }
 
 impl Default for BoardCell {
@@ -244,6 +246,7 @@ impl BoardCell {
                 storage_fault: false,
             })),
             supply: Supply::new(),
+            image_confirmed: AtomicBool::new(false),
         }
     }
 
@@ -259,6 +262,18 @@ impl BoardCell {
 
     pub const fn supply(&self) -> &Supply {
         &self.supply
+    }
+
+    /// To be called when the running firmware has been marked as valid, if [`Setup`] said that it
+    /// was not. From then on, within a second, the radio can be changed over the mesh. Before,
+    /// that is refused, because the change needs a restart, which would undo the update.
+    pub fn confirm_image(&self) {
+        self.image_confirmed.store(true, Ordering::Release);
+    }
+
+    /// True once after each call of [`confirm_image`](Self::confirm_image).
+    pub(crate) fn take_confirmed(&self) -> bool {
+        self.image_confirmed.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -633,7 +648,7 @@ pub struct Setup<R, D, T, P, I> {
     pub platform: P,
     pub interface: I,
     /// The running firmware has proved itself. While it is false, no change of the radio is
-    /// accepted from the mesh.
+    /// accepted from the mesh. See [`BoardCell::confirm_image`].
     pub image_confirmed: bool,
     pub config: NodeConfig,
 }
