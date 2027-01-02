@@ -43,7 +43,9 @@ const MAX_CONTENTS: usize = 172;
 ///
 /// **The sender of a message to this node gets a confirmation as soon as an application receives
 /// this kind of message or this port**, also if the other parts of its filter leave the message
-/// out. The node does not know those parts when it confirms.
+/// out. The node does not know those parts when it confirms. There is one exception: if everybody who
+/// listens on a port has [`from_admin`](Self::from_admin), the node refuses data without a signature,
+/// and its sender is told so.
 #[derive(Clone, Copy)]
 #[must_use = "it does nothing before `Mesh::subscribe`"]
 pub struct Filter<M = Everything> {
@@ -383,7 +385,8 @@ pub struct Signal {
 pub enum ReplyError {
     /// The longest answer to this message is `limit` bytes.
     TooLarge { limit: usize },
-    /// The sender does not wait for an answer. Use [`Mesh::send`] to write to it.
+    /// The sender does not wait for an answer, because it did not use
+    /// [`want_reply`](crate::send::Outgoing::want_reply). Use [`Mesh::send`] to write to it.
     NotAsked,
     /// The sender waits no longer, or has an answer already.
     TooLate,

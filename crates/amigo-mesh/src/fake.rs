@@ -143,7 +143,8 @@ impl Sent {
     }
 }
 
-/// An answer, for [`Outcome::Replied`]. Panics if it is too long for a packet.
+/// The outcome of a message whose receiver has answered, for [`FakeMesh::end`]. Panics if the answer
+/// is too long for a packet.
 pub fn reply(bytes: &[u8]) -> Outcome {
     Outcome::Replied(Reply::new(bytes, false).expect("longer than any answer"))
 }
@@ -253,7 +254,8 @@ impl Incoming {
         }
     }
 
-    /// The sender wants an answer from the application. Only for data and commands to this node.
+    /// The sender wants an answer from the application, which comes to
+    /// [`FakeMesh::take_replies`]. Only for data and commands to this node.
     pub fn wants_reply(mut self) -> Self {
         self.reply_limit = Some(Self::REPLY_LIMIT);
         self
@@ -403,8 +405,9 @@ impl FakeMesh {
         }
     }
 
-    /// The node after a restart or after sleep: it still has its contacts, channels and status,
-    /// and [`AppResources`] of the same sizes. All else is gone. Drop the applications first, as a
+    /// The node after a restart or after sleep: it still has its contacts, channels, status and time,
+    /// and [`AppResources`] of the same sizes. A real node may have to learn the time again: for that,
+    /// call [`set_time`](Self::set_time) with `None`. All else is gone. Drop the applications first, as a
     /// restart does.
     pub fn restart(self) -> Self {
         let mut new = Self::start((self.empty)(), self.empty);
@@ -430,6 +433,8 @@ impl FakeMesh {
 
     /// Lets the application run until it waits for something that is not there yet, and carries
     /// out what it asks of the mesh meanwhile.
+    ///
+    /// For an application in a `Pin<Box<dyn Future>>`, give it `Pin::new(&mut app)`.
     ///
     /// Panics if it never waits. On a board, such an application would keep the processor awake.
     pub fn run<F: Future>(&mut self, mut app: Pin<&mut F>) -> Poll<F::Output> {
@@ -472,7 +477,7 @@ impl FakeMesh {
         id
     }
 
-    /// In seconds since 1970.
+    /// In seconds since 1970. Until the next call, the time stands still.
     pub fn set_time(&mut self, time: Option<u32>) {
         self.time = time.map(EpochSecs);
         self.mesh.set_time(self.time);
@@ -491,7 +496,9 @@ impl FakeMesh {
         }
     }
 
-    /// Whether the node has too many packets of others to take a new message.
+    /// Whether the node has too many packets of others to take a new message. The outcome is
+    /// `Failed(QueueFull)` then. For an error of [`Mesh::send`] itself, use
+    /// [`with_resources`](Self::with_resources) with few sends.
     pub const fn set_queue_full(&mut self, full: bool) {
         self.queue_full = full;
     }
@@ -672,7 +679,8 @@ impl FakeMesh {
     // ---- Sleep ----
 
     /// Lets time pass for [`Sleep::shutdown`] and [`Mesh::can_sleep`]. It sees this when something
-    /// [runs](Self::run) again. What an application itself waits for is in [`FakeDelay`].
+    /// [runs](Self::run) again. What an application itself waits for is in [`FakeDelay`], and
+    /// [`set_time`](Self::set_time) is the clock.
     pub fn advance(&mut self, time: Duration) {
         self.now += to_core(time);
     }
