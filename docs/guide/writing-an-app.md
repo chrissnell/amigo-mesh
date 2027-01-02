@@ -218,6 +218,10 @@ async fn report(mesh: Mesh, base: PublicKey, reading: &[u8]) -> bool {
 `Outgoing::command` is the same with a signature, for a node that has this one on its list. To reach
 a contact that sleeps, add `hold_until_heard(limit)`.
 
+**To several contacts, one after the other.** Wait for the outcome of one message before you write to
+the next contact. Nodes confirm after a fixed short time. If two get a message at the same moment and
+do not hear each other, both confirm at once, and you may hear neither, at every attempt.
+
 | Message | Most bytes |
 |---|---|
 | `text` | 160 |
