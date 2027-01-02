@@ -9,7 +9,7 @@ use super::*;
 use crate::core::tests::{Node, RADIO, boot, take_calls};
 use crate::event::Event;
 use crate::settings::SettingOf;
-use crate::types::ClientId;
+use crate::types::{AdvertTimers, ClientId, SleepSnapshot, TrialSnapshot};
 
 const ADMIN: Origin = Origin::StockAdmin {
     client: ClientId::new(0, 0),
@@ -616,7 +616,8 @@ fn radio(values: RadioValues) -> SettingOf<&'static str> {
     SettingOf::Radio(values.frequency.unwrap(), values.lora)
 }
 
-/// A node that was told over the mesh to use [`OTHER_RADIO`], at its next start.
+/// A node that was told over the mesh to use [`OTHER_RADIO`], at its next start. No timer has run
+/// yet, so the trial is as it was. If the node wakes, it still knows how much time is left.
 fn restarted(start: StartKind, phase: TrialPhase) -> Node {
     let mut state = boot();
     state.settings.radio = OTHER_RADIO;
@@ -626,7 +627,22 @@ fn restarted(start: StartKind, phase: TrialPhase) -> Node {
         phase,
     });
     state.start = start;
-    Node::new(state)
+    state.sleep = (start == StartKind::Wake).then(|| SleepSnapshot {
+        budget: Duration::ZERO,
+        budget_age: Duration::ZERO,
+        seen: [None; SleepSnapshot::SEEN],
+        adverts: [AdvertTimers::default(); 2],
+        trials: [
+            Some(TrialSnapshot {
+                left: Duration::from_secs(600),
+                login: None,
+            }),
+            None,
+            None,
+        ],
+        last_timestamp: EpochSecs(0),
+    });
+    Node::just_started(state)
 }
 
 #[test]
