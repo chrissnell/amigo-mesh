@@ -322,6 +322,8 @@ impl Platform for TestChip {
 pub struct AppState {
     pub requests: Vec<Event<'static>>,
     pub seen: Vec<String>,
+    /// Until it comes.
+    pub wanted_name: Option<(ContactRow, PublicKey)>,
     /// What the interface got when the node started.
     pub split: Option<(StartKind, &'static BoardCell)>,
     pub looks: u32,
@@ -412,10 +414,14 @@ impl<L> Apps<L> for TestApps {
     }
 
     fn wanted_name(&self) -> Option<(ContactRow, PublicKey)> {
-        None
+        self.0.borrow().wanted_name
     }
 
-    fn name(&mut self, _: Option<&[u8]>) {}
+    fn name(&mut self, name: Option<&[u8]>) {
+        self.0.borrow_mut().wanted_name = None;
+        let name = name.map(|name| std::str::from_utf8(name).unwrap());
+        self.see(format!("name {name:?}"));
+    }
 
     fn edited(&mut self, _: EditToken, result: Result<EditDone, ChangeError>) {
         self.see(format!("edited {}", result.is_ok()));
