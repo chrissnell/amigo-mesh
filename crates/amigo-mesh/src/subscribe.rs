@@ -21,7 +21,7 @@ use amigo_proto::PublicKey;
 use amigo_radio::{Db, Dbm, MAX_FRAME};
 
 use crate::handle::shared::wake;
-use crate::handle::{Answer, Mesh, Question};
+use crate::handle::{Answer, Mesh, Question, Tables};
 
 /// Longest contents of a packet, with the name in front of a text in a channel.
 const MAX_CONTENTS: usize = 172;
@@ -610,6 +610,10 @@ pub(crate) struct SubscriptionSlot {
     first: u8,
     len: u8,
     missed: u32,
+    /// The application has a message, and its filter has not seen it yet.
+    in_hand: bool,
+    /// Whose it is, see [`Applications`](crate::handle::Applications).
+    application: usize,
     waker: Option<Waker>,
 }
 
@@ -619,8 +623,15 @@ impl SubscriptionSlot {
         first: 0,
         len: 0,
         missed: 0,
+        in_hand: false,
+        application: 0,
         waker: None,
     };
+
+    /// Whether a message for this application waits. The node must not go to sleep with one.
+    pub(crate) fn keeps_awake(&self, application: usize) -> bool {
+        self.application == application && (self.len > 0 || self.in_hand)
+    }
 }
 
 /// A ring of messages. `first` and `len` say where they are.
@@ -695,6 +706,7 @@ impl Mesh {
             let (place, slot) = places.find(|(_, slot)| slot.rule.is_none())?;
             slot.rule = Some(filter.rule);
             slot.missed = 0;
+            slot.application = self.application;
             Some(place)
         });
         let place = place.ok_or(SubscribeError::NoSlot)?;
@@ -716,7 +728,9 @@ impl<M: Matches> Subscription<M> {
                     .map_or(Poll::Pending, Poll::Ready)
             })
             .await;
-            if self.matches.matches(&message) {
+            let wanted = self.matches.matches(&message);
+            self.queue.seen(wanted);
+            if wanted {
                 return message;
             }
         }
@@ -726,7 +740,9 @@ impl<M: Matches> Subscription<M> {
     pub fn try_next(&mut self) -> Option<Message> {
         loop {
             let message = self.queue.pop(None)?;
-            if self.matches.matches(&message) {
+            let wanted = self.matches.matches(&message);
+            self.queue.seen(wanted);
+            if wanted {
                 return Some(message);
             }
         }
@@ -762,6 +778,7 @@ impl Queue {
             if received.is_none() && waker.is_some() {
                 core::mem::swap(&mut slot.waker, &mut waker);
             }
+            slot.in_hand = received.is_some();
             received
         });
         let received = received?;
@@ -774,6 +791,24 @@ impl Queue {
             received,
         })
     }
+
+    /// After the filter of the application. With a message, the application has something to do.
+    fn seen(&self, wanted: bool) {
+        let end = |tables: Tables<'_>| {
+            if let Some(slot) = tables.subscriptions.get_mut(usize::from(self.place)) {
+                slot.in_hand = false;
+            }
+            if wanted {
+                tables.common.sleep.busy(self.mesh.application);
+            }
+        };
+        if wanted {
+            self.mesh.with(end);
+        } else {
+            // Maybe nothing else keeps the node awake.
+            self.mesh.hand_over(end);
+        }
+    }
 }
 
 impl Drop for Queue {
@@ -784,6 +819,7 @@ impl Drop for Queue {
             let slot = tables.subscriptions.get_mut(usize::from(self.place))?;
             while pop(messages, &mut slot.first, &mut slot.len).is_some() {}
             slot.rule = None;
+            slot.in_hand = false;
             slot.waker.take()
         });
     }
@@ -871,6 +907,9 @@ impl Mesh {
                     found.signed_only = false;
                 }
             }
+            if tables.common.sleep.refuses_commands() {
+                found.room = found.room.map(|_| 0);
+            }
             found
         })
     }
@@ -880,16 +919,6 @@ impl Mesh {
         self.with(|tables| {
             let mut rules = tables.subscriptions.iter().filter_map(|slot| slot.rule);
             rules.any(|rule| rule.kind == Kind::Text && !rule.only_channels())
-        })
-    }
-
-    /// Whether a signed command waits to be read. The node must not go to sleep with one.
-    pub(crate) fn command_waits(self) -> bool {
-        self.with(|tables| {
-            tables.subscriptions.iter().any(|slot| {
-                let signed = slot.rule.and_then(|rule| rule.admin) == Some(Admin::Signed);
-                signed && slot.len > 0
-            })
         })
     }
 }

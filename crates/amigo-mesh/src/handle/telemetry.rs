@@ -156,6 +156,7 @@ impl Telemetry {
             slot.changed = true;
             slot.name = name;
             slot.value = value;
+            slot.application = self.mesh.application;
             Some(Ok(place))
         });
         let place = place.ok_or(SettingError::NoSlot)??;
@@ -231,6 +232,8 @@ pub(crate) struct SettingSlot {
     request: Request,
     /// Of the request, so that a late answer does not reach the next one.
     number: u32,
+    /// Whose it is, see [`Applications`](super::Applications).
+    application: usize,
     waker: Option<Waker>,
 }
 
@@ -263,8 +266,15 @@ impl SettingSlot {
         value: ShortStr::EMPTY,
         request: Request::None,
         number: 0,
+        application: 0,
         waker: None,
     };
+
+    /// Whether an admin waits for an answer of this application. The node must not go to sleep
+    /// before the mesh task has taken it.
+    pub(crate) fn keeps_awake(&self, application: usize) -> bool {
+        self.application == application && !matches!(self.request, Request::None)
+    }
 }
 
 /// An admin wants to change a setting. Answer within 3 seconds, or the admin is told that it
@@ -330,7 +340,9 @@ impl SensorSetting {
             let slot = tables.common.settings.get_mut(self.place)?;
             if let Request::New(value) = slot.request {
                 slot.request = Request::Seen;
-                return Some((slot.number, value));
+                let number = slot.number;
+                tables.common.sleep.busy(self.mesh.application);
+                return Some((number, value));
             }
             if waker.is_some() {
                 core::mem::swap(&mut slot.waker, &mut waker);
@@ -450,11 +462,15 @@ impl Mesh {
         })
     }
 
-    /// `None` if nobody offers this setting, or the last request for it has no answer yet. After
+    /// `None` if nobody offers this setting, the last request for it has no answer yet, or the node
+    /// sleeps without asking the applications. After
     /// [`ANSWER_TIME`](amigo_core::limits::ANSWER_TIME), call [`end_setting`](Self::end_setting).
     pub(crate) fn request_setting(self, name: &str, value: &str) -> Option<SettingId> {
         let value = shown(value).ok()?;
         let (id, waker) = self.with(|tables| {
+            if tables.common.sleep.refuses_commands() {
+                return (None, None);
+            }
             let mut settings = tables.common.settings.iter_mut().enumerate();
             let slot = settings.find(|(_, slot)| slot.used && slot.name.as_str() == name);
             match slot {
@@ -471,8 +487,8 @@ impl Mesh {
         id
     }
 
-    /// The admin waits no longer. Take the answers that are there first. An application that has not seen the request never will, and
-    /// one that accepts it now is told that it is too late.
+    /// The admin waits no longer. Take the answers that are there first. An application that has
+    /// not seen the request never will, and one that accepts it now is told that it is too late.
     pub(crate) fn end_setting(self, id: SettingId) {
         self.with(|tables| {
             let slot = tables.common.settings.get_mut(id.place);
@@ -494,14 +510,6 @@ impl Mesh {
                 let number = slot.number;
                 Some((SettingId { place, number }, accepted))
             })
-        })
-    }
-
-    /// Whether an admin waits for the application. The node must not go to sleep then.
-    pub(crate) fn setting_waits(self) -> bool {
-        self.with(|tables| {
-            let mut settings = tables.common.settings.iter();
-            settings.any(|slot| matches!(slot.request, Request::New(_) | Request::Seen))
         })
     }
 }
