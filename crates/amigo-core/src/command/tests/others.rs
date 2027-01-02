@@ -12,16 +12,6 @@ use crate::types::{ClientEntry, NeighbourRow, NeighbourSource, Permissions};
 const APPLICATION: Origin = Origin::Application;
 
 impl Talk {
-    /// Slow work, and the actions that come of it.
-    pub(super) fn work_off(&mut self) {
-        let mut is_more = true;
-        while is_more {
-            is_more = self.node.core.work(self.node.now, &mut self.node.out);
-            self.actions.extend(self.node.out.iter());
-            self.node.out.clear();
-        }
-    }
-
     /// The line must be answered with this after all work and all saves, and not before. Returns
     /// how many saves it took.
     #[track_caller]

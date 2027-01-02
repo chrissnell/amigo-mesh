@@ -110,6 +110,8 @@ fn administer(server: Option<Profile>) -> Vec<String> {
     for line in [
         "use relay",
         &format!("password {ADMIN}"),
+        // Without one, MeshCore takes everybody as a guest.
+        "set guest.password visitor",
         "set advert.interval 0",
         "advert",
     ] {
@@ -177,7 +179,7 @@ fn administer(server: Option<Profile>) -> Vec<String> {
 #[test]
 fn an_app_administers_ours_like_stock() {
     let theirs = administer(None);
-    assert_eq!(theirs.len(), 18, "{theirs:?}");
+    assert_eq!(theirs.len(), 20, "{theirs:?}");
     for profile in [Profile::Repeater, Profile::Combined(EndpointKind::Chat)] {
         assert_eq!(administer(Some(profile)), theirs, "{profile:?}");
     }

@@ -134,6 +134,11 @@ impl Talk {
     /// All jobs, such as to calculate a key.
     fn work(&mut self) {
         self.actions.clear();
+        self.work_off();
+    }
+
+    /// The same, and the actions from before stay.
+    fn work_off(&mut self) {
         while {
             let more = self.node.core.work(self.node.now, &mut self.node.out);
             self.actions.extend(self.node.out.iter());
@@ -800,30 +805,8 @@ fn admin_login_is_turned_off_only_with_a_signer() {
 #[test]
 fn what_is_not_built_says_so() {
     let mut talk = Talk::new();
-    let key = "11".repeat(32);
-    for line in [
-        "advert",
-        "advert.zerohop",
-        "neighbors",
-        "neighbor.remove 11",
-        "discover.neighbors",
-        "setperm 11 3",
-        "get acl",
-        "signer",
-        &format!("signer add {key}"),
-        &format!("signer remove {key}"),
-        &format!("signer clear {key}"),
-        "relay",
-        "relay enable",
-        "relay disable",
-        "use relay",
-        "trial",
-        "trial confirm",
-        "trial revert",
-        "sensor get a",
-        "sensor list",
-    ] {
-        talk.expect(USB, line, "Error: unsupported");
+    for line in ["trial", "trial confirm", "trial revert"] {
+        talk.expect(USB, line, UNSUPPORTED);
         assert_eq!(talk.actions, []);
     }
 }
