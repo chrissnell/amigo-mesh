@@ -6,8 +6,8 @@ use amigo_core::event::owned::OwnedEvent;
 use amigo_core::event::{
     Action, BoardState, Body, Category, ChangeError, ChannelEdit, Destination, Edit, EditDone,
     Fate, Location, Note, Outcome, PersistClass, PersistError, PowerState, Question, Reading,
-    ReadingKind, RecordKey, ReplyRequest, RevertReason, RouteChoice, SendOptions, SendRequest,
-    TelemetryUpdate,
+    ReadingKind, RecordKey, Repeated, ReplyRequest, RevertReason, RouteChoice, SendOptions,
+    SendRequest, TelemetryUpdate, Through,
 };
 use amigo_core::settings::{Applied, Rules, SettingKey, SettingOf, SettingsError};
 use amigo_core::{
@@ -268,6 +268,10 @@ fn notes() -> Vec<Note> {
         Note::Damaged {
             airtime: Duration::from_micros(1),
         },
+        Note::Waited {
+            hash: PacketHash([8; 8]),
+            waited: Duration::from_millis(412),
+        },
         Note::SignersLost,
         Note::ContactsFull,
         Note::ClientsFull,
@@ -280,6 +284,18 @@ fn notes() -> Vec<Note> {
         DropReason::ALL
             .iter()
             .map(|reason| packet(snr, rssi, Fate::Dropped(*reason))),
+    );
+    let hash = PacketHash([8; 8]);
+    notes.extend([true, false].map(|good| Note::Signature { hash, good }));
+    notes.extend(
+        [
+            Repeated::Own,
+            Repeated::Direct,
+            Repeated::Flood(Through::Us),
+            Repeated::Flood(Through::Others),
+            Repeated::Flood(Through::Unknown),
+        ]
+        .map(|of| Note::Repeat { hash, of }),
     );
     for kind in [TrialKind::Radio, TrialKind::Power, TrialKind::DefaultRegion] {
         notes.extend([Note::TrialBegan(kind), Note::TrialKept(kind)]);

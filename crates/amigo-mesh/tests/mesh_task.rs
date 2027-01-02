@@ -14,8 +14,8 @@ use amigo_core::event::{
 };
 use amigo_core::settings::{Rules, Settings, UsbLog};
 use amigo_core::{
-    Action, Actions, ClockMark, CoreResources, EpochSecs, Event, Link, LocalOrigin, Origin,
-    PersistOwner, PersistToken, QuestionId, ReplySlot, RxSlot, SendToken, TxSlot, TxToken,
+    Action, Actions, ClockMark, CoreResources, Counters, EpochSecs, Event, Link, LocalOrigin,
+    Origin, PersistOwner, PersistToken, QuestionId, ReplySlot, RxSlot, SendToken, TxSlot, TxToken,
 };
 use amigo_flash_mock::{MockFlash, Operation};
 use amigo_mesh::gate::RadioGate;
@@ -57,6 +57,7 @@ struct Script {
     /// The deadline is still there after a tick.
     always_due: bool,
     usb_log: Rc<Cell<UsbLog>>,
+    counters: Counters,
 }
 
 struct StandIn {
@@ -134,6 +135,10 @@ impl Logic for StandIn {
             framed: true,
             more: self.said.more,
         }
+    }
+
+    fn counters(&self) -> Counters {
+        self.script.borrow().counters
     }
 
     fn record(&self, key: RecordKey) -> RecordRef<'_> {
@@ -242,6 +247,7 @@ impl Bench {
             deadline: None,
             always_due: false,
             usb_log: Rc::new(Cell::new(UsbLog::Warnings)),
+            counters: Counters::default(),
         }));
         let logic = Box::leak(Box::new(StandIn {
             script: Rc::clone(&script),

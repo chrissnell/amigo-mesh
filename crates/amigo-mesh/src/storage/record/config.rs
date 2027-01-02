@@ -17,7 +17,7 @@ codes! {
     AdvertPosition { None = 0, Share = 1, Prefs = 2 }
     RelayMode { Disabled = 0, Paused = 1, On = 2 }
     LoopDetect { Off = 0, Minimal = 1, Moderate = 2, Strict = 3 }
-    UsbLog { Warnings = 0, Info = 1, Packets = 2 }
+    UsbLog { Warnings = 0, Info = 1, Packets = 2, Details = 3 }
     TrialPhase { Armed = 0, Running = 1 }
 }
 
