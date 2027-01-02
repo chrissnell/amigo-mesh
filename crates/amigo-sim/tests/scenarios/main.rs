@@ -14,6 +14,7 @@ mod p3_5;
 mod p3_6;
 mod p3_7;
 mod p5_2;
+mod p5_3;
 mod stock;
 mod telemetry;
 mod world;

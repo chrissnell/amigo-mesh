@@ -802,15 +802,6 @@ fn admin_login_is_turned_off_only_with_a_signer() {
     assert!(!talk.node.core.settings().access.stock_admin);
 }
 
-#[test]
-fn what_is_not_built_says_so() {
-    let mut talk = Talk::new();
-    for line in ["trial", "trial confirm", "trial revert"] {
-        talk.expect(USB, line, UNSUPPORTED);
-        assert_eq!(talk.actions, []);
-    }
-}
-
 // ---- Commands that other modules carry out ----
 
 #[test]
