@@ -342,7 +342,6 @@ fn an_answer_can_be_dropped_at_every_await() {
 
 // ---- The node itself ----
 
-// WAITS FOR 3.6c (`sensor get`). Remove this line when it is there.
 #[test]
 fn a_setting_is_changed_from_the_console() {
     let (mut world, ann, ..) = pair();
