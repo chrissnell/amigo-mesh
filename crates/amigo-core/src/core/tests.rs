@@ -863,6 +863,28 @@ fn with_a_clock_timestamps_are_there_at_once() {
     assert!(node.with(|ctx| ctx.time.unique(ctx.now)).0.is_ok());
 }
 
+#[test]
+fn time_asleep_counts_for_adverts() {
+    let mut state = relaying();
+    state.settings.identities[1].advert_interval = 2;
+    let mut node = Node::new(state);
+    let due = |node: &mut Node| {
+        node.with(|ctx| crate::advert::next_deadline(&ctx.m.advert))
+            .0
+    };
+    // The first one after the start does not move, but the one by the timer comes before it.
+    let first = due(&mut node).unwrap();
+    assert_eq!(first, node.now + Duration::from_secs(16));
+    node.handle(Event::Power(PowerState::Woke { slept: None }));
+    assert_eq!(due(&mut node), Some(first));
+    let slept = Duration::from_secs(110);
+    node.handle(Event::Power(PowerState::Woke { slept: Some(slept) }));
+    assert_eq!(
+        due(&mut node),
+        Some(node.now + Duration::from_secs(120) - slept)
+    );
+}
+
 // ---- What the application has in its code ----
 
 fn signer(key: u8, source: SignerSource) -> Option<SignerRow> {
