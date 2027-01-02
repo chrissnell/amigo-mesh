@@ -2,13 +2,18 @@
 //! nodes in the same place for comparison.
 
 use amigo_core::config::{EndpointKind, Profile};
-use amigo_core::event::{BoardState, Category, Event as CoreEvent, Reading, TelemetryUpdate};
+use amigo_core::event::{
+    BoardState, Body, Category, Destination, Event as CoreEvent, Reading, SendOptions, SendRequest,
+    TelemetryUpdate,
+};
 use amigo_core::settings::{AutoAdd, Passwords, RelayMode};
-use amigo_core::types::{IdentitySlot, ShortStr, StoredPassword};
+use amigo_core::types::{
+    ContactEntry, EpochSecs, IdentitySlot, SendToken, ShortStr, StoredPassword,
+};
 use amigo_proto::{NodeType, PublicKey};
 use amigo_radio::{Access, Dbm, Duration, Hertz, Instant, LoraParams, RadioConfig};
 use amigo_sim::app::{Event, console_expect, key_of};
-use amigo_sim::core_node::CoreNode;
+use amigo_sim::core_node::{CoreNode, Said};
 use amigo_sim::node::{AirEvent, Boot, Link, NodeOut, SimNode, TxTag};
 use amigo_sim::{AirtimeRule, App, Check, Fault, NodeId, Rules, Stock, World, millis, secs};
 use amigo_stock::{Functions, PacketSpec, Version};
@@ -481,6 +486,120 @@ fn login_in_an_advert_storm() {
         let heard = w.stats().nodes[server.index()].received - heard;
         assert!(heard > minutes * 150, "{heard}");
         w.run_for(secs(60));
+        w.finish();
+    }
+}
+
+/// Everybody who can stand at the end of the line.
+fn all_servers() -> impl Iterator<Item = (Server, Option<Profile>)> {
+    let stock = [(Server::Repeater, None), (Server::Sensor, None)];
+    let ours = Server::PROFILES.map(|(kind, profile)| (kind, Some(profile)));
+    stock.into_iter().chain(ours)
+}
+
+/// The replies to a command, flooded and then along the path. Our nodes say the same as MeshCore's.
+#[test]
+fn commands_of_a_stock_companion() {
+    for (kind, profile) in all_servers() {
+        let w = &mut World::new(5);
+        let line = line(w, kind, profile);
+        let context = format!("{kind:?} {profile:?}");
+        assert!(line.log_in(w, ADMIN), "{context}");
+        for (command, expected) in [
+            ("get name", "> Peak"),
+            ("ab|get name", "ab|> Peak"),
+            ("set name Top", "OK"),
+            ("get name", "> Top"),
+        ] {
+            for flooded in [true, false] {
+                if flooded {
+                    line.forget_path(w);
+                }
+                line.alice.events(w);
+                line.alice.command(w, &line.key, command);
+                w.run_for(secs(15));
+                let replies: Vec<String> = line
+                    .alice
+                    .events(w)
+                    .into_iter()
+                    .filter_map(|(_, event)| match event {
+                        Event::Text { kind: 1, text, .. } => String::from_utf8(text).ok(),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(replies, [expected], "{context}: {command}");
+                // The flooded reply tells no path, so a request has to.
+                line.ask(w, &[TELEMETRY, 0]).1.expect("an answer");
+            }
+        }
+        w.finish();
+    }
+}
+
+/// Our companion as admin of MeshCore's nodes, and of ours.
+#[test]
+fn our_companion_as_admin() {
+    for (kind, profile) in all_servers() {
+        let w = &mut World::new(6);
+        let line = line(w, kind, profile);
+        let context = format!("{kind:?} {profile:?}");
+        let contact = ContactEntry::new(line.key, kind.node_type(), EpochSecs(0));
+        let bob = w.add("Bob", (0, 0), CoreNode::companion().contact(contact));
+        w.restore(bob, line.relays[0]);
+        console_expect(w, line.relays[1], "advert.zerohop", "OK");
+        w.run_for(secs(30));
+        let own = w.node::<CoreNode>(bob).public_key(IdentitySlot::Endpoint);
+        let near = key_of(w, line.relays[1]);
+
+        let mut token = 0;
+        let mut ask = |w: &mut World, body: Body<'_>| {
+            token += 1;
+            CoreNode::said(w, bob);
+            let request = SendRequest {
+                token: SendToken(token),
+                from: IdentitySlot::Endpoint,
+                to: Destination::Contact(line.key),
+                body,
+                options: SendOptions::default(),
+            };
+            CoreNode::give(w, bob, CoreEvent::Send(request));
+            w.run_for(secs(40));
+            let said = CoreNode::said(w, bob).into_iter().map(|(_, said)| said);
+            said.collect::<Vec<_>>()
+        };
+        let text = |said: &[Said]| {
+            said.iter().find_map(|said| match said {
+                Said::Delivered { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+        };
+        for round in 0..2 {
+            let said = ask(
+                w,
+                Body::Login {
+                    password: ADMIN.as_bytes(),
+                },
+            );
+            assert!(text(&said).is_some(), "{context} {round}: {said:?}");
+            let mut request = |kind, bytes: &[u8]| {
+                let said = ask(w, Body::Request { kind, bytes });
+                text(&said)
+            };
+            let all = [1, 116, 1, 142, 2, 103, 0, 215];
+            assert!(starts(&request(TELEMETRY, &[0]), &all), "{context}");
+            let mut row = own.0[..6].to_vec();
+            row.push(if kind == Server::Repeater { 3 } else { 0xC3 });
+            assert!(starts(&request(5, &[0, 0]), &row), "{context}");
+            if kind == Server::Repeater {
+                let status = request(STATUS, &[]).expect("an answer");
+                assert_eq!(status[..2], 3987_u16.to_le_bytes(), "{context}");
+                let neighbours = request(6, &NEIGHBOURS[1..]).expect("an answer");
+                assert_eq!(neighbours[..4], [1, 0, 1, 0], "{context}");
+                assert_eq!(neighbours[4..8], near.0[..4], "{context}");
+            }
+            let said = ask(w, Body::Command(b"get name"));
+            assert!(starts(&text(&said), b"> Peak"), "{context}: {said:?}");
+        }
         w.finish();
     }
 }
