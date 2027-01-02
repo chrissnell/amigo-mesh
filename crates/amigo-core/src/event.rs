@@ -776,7 +776,7 @@ pub enum DeliveryBody<'a> {
     },
     /// A packet in a format of its own.
     Raw(&'a [u8]),
-    /// A node that is not a contact, from its advert or its answer to a search.
+    /// A node from its advert, if it did not become a contact, or from its answer to a search.
     Discovered {
         node_type: NodeType,
         key: PublicKey,
