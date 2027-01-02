@@ -13,6 +13,7 @@ use amigo_proto::{
     Addressed, Packet, PathReturn, PayloadType, PlainBuf, PublicKey, Response, Signature,
 };
 use amigo_radio::{Duration, Instant};
+use rand_chacha::rand_core::Rng;
 
 use crate::app::{self, Answer};
 use crate::command::{self, Answered, CommandError, CommandId, Reply};
@@ -989,7 +990,9 @@ pub fn to_sign(ctx: &Ctx<'_, '_>, slot: TxSlot) -> Option<ToSign> {
 /// [`reply::finish`](crate::reply::finish).
 /// At most [`FEW_ACTIONS`](crate::core::FEW_ACTIONS).
 pub fn on_signed(ctx: &mut Ctx<'_, '_>, slot: TxSlot, signature: &Signature) {
-    let signed = put_signature(ctx, slot, signature).ok_or(FailReason::TooLarge);
+    let mut random = [0];
+    ctx.rng.fill_bytes(&mut random);
+    let signed = put_signature(ctx, slot, signature, random).ok_or(FailReason::TooLarge);
     let Err(why) = signed.and_then(|()| reply::finish(ctx, slot)) else {
         return;
     };
@@ -1001,17 +1004,26 @@ pub fn on_signed(ctx: &mut Ctx<'_, '_>, slot: TxSlot, signature: &Signature) {
     }
 }
 
-fn put_signature(ctx: &mut Ctx<'_, '_>, slot: TxSlot, signature: &Signature) -> Option<()> {
+/// An answer gets a random byte behind it, where nobody reads. Without that, the answer to another
+/// attempt would be the same packet, and relays would drop it as a copy.
+fn put_signature(
+    ctx: &mut Ctx<'_, '_>,
+    slot: TxSlot,
+    signature: &Signature,
+    random: [u8; 1],
+) -> Option<()> {
     let row = ctx.tx.rows.get_mut(slot)?;
     let packet = Packet::parse(row.bytes.as_slice()).ok()?;
-    let before = match packet.payload_type {
-        PayloadType::Req => packet.payload,
-        _ => packet
-            .payload
-            .get(..packet.payload.len().checked_sub(SIGNATURE)?)?,
+    let (before, after): (_, &[u8]) = match packet.payload_type {
+        PayloadType::Req => (packet.payload, &[]),
+        _ => {
+            let before = packet.payload.len().checked_sub(SIGNATURE)?;
+            (packet.payload.get(..before)?, &random)
+        }
     };
     let mut payload = PlainBuf::from_slice(before).ok()?;
     payload.extend(&signature.0).ok()?;
+    payload.extend(after).ok()?;
     let payload = payload.as_slice();
     row.bytes = sched::write(&Packet { payload, ..packet })?;
     Some(())

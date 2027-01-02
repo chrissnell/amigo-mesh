@@ -576,6 +576,53 @@ fn stale_reply_fits_full_path() {
     ));
 }
 
+/// Relays drop a packet that they have seen, also if the last one got lost behind them.
+#[test]
+fn repeated_stale_answer_is_another_packet() {
+    use crate::send::tests::rx;
+    use amigo_proto::PathRef;
+
+    for flood in [true, false] {
+        let mut pair = pair();
+        let first = command(&pair, T, 10);
+        give(&mut pair, &first);
+        result(&mut pair);
+        pair.air.clear();
+        let key = *pair.keys[0].public();
+        let low = command(&pair, T + 1, 9);
+        for _ in 0..2 {
+            pair.nodes[1].with(|ctx| {
+                let peer = Peer {
+                    key,
+                    contact: ctx.contacts.find(&key),
+                    client: None,
+                    own: None,
+                };
+                let path = PathRef::parse(0, &[]).unwrap();
+                tell_stale(ctx, &rx(flood, path), &peer, &low, 10)
+            });
+            pair.run_secs(5);
+        }
+        let secret = pair.keys[0].exchange(pair.keys[1].public()).unwrap();
+        let sent = pair.air.iter().filter(|(from, _)| *from == 1);
+        let answers: Vec<_> = sent
+            .map(|(_, frame)| {
+                let packet = Packet::parse(frame).unwrap();
+                let data = opened(&secret, &packet);
+                let data = match packet.payload_type {
+                    PayloadType::Path => PathReturn::parse(&data).unwrap().response().unwrap(),
+                    _ => &data,
+                };
+                let reply = envelope::Reply::parse(data).unwrap();
+                (frame.clone(), Stale::parse(reply.data).unwrap())
+            })
+            .collect();
+        assert_eq!(answers.len(), 2);
+        assert_ne!(answers[0].0, answers[1].0);
+        assert_eq!(answers[0].1, answers[1].1, "the same answer");
+    }
+}
+
 /// A node that lies about its last number harms only the numbers that are for it.
 #[test]
 fn numbers_are_separate_for_each_node() {
