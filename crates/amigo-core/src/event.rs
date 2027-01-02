@@ -62,20 +62,24 @@ pub enum Event<'a> {
     },
     /// The last reply to this origin said that there is more, and has been printed.
     CommandMore(LocalOrigin),
-    /// Who listens on a port, and how much more they can take. Sent when any of it changes.
+    /// Who listens on a port for data to this node, and how much more they can take. Sent when any
+    /// of it changes. Before the first one, nobody listens. It says nothing about channels, whose
+    /// data is always delivered.
     ///
     /// It counts every subscription for the port, also one that filters further. An answer or
-    /// confirmation can therefore be sent for a message that a filter then leaves out.
+    /// confirmation can therefore be sent for data that a filter then leaves out. Signed commands
+    /// are never left out.
     PortRoom {
         port: Port,
-        /// Free places. A signed command must reach every listener that takes only signed ones,
-        /// so it is the lowest number among those. If there are only others, it is 255: they
-        /// lose their oldest message instead. `None` if nobody listens.
+        /// Free places for signed commands. They go only to the listeners that ask for them, and
+        /// must reach each of those, so it is the lowest number among them. `None` if there is
+        /// none, also if others listen: then a signed command gets the answer that nobody listens.
         ///
         /// The core counts down for each signed command that it delivers, until the next event.
         /// Without room, it refuses the command before its number is used.
         room: Option<u8>,
-        /// All listeners take only signed commands.
+        /// Nobody takes data without a signature. Such data is refused if `room` is there, and
+        /// otherwise nobody listens at all.
         signed_only: bool,
     },
     /// Whether an application takes texts from contacts. Sent when it changes, and false at the
