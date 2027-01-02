@@ -426,6 +426,9 @@ fn day(w: &mut World, traffic: &Traffic, count: usize, version: Version) -> [Out
     for relay in relays {
         w.run_for(millis(stream.below(10_000)));
         relay.expect(w, "set advert.interval 240", "OK");
+        // Every 12 hours both are due. In the same second they would be the same packet, and the others
+        // would drop the flood as one that they have seen.
+        w.run_for(secs(5));
         relay.expect(w, "set flood.advert.interval 12", "OK");
     }
     let start = Instant::from_micros(0) + secs(900);

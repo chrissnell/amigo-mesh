@@ -15,6 +15,7 @@ mod region;
 mod relaying;
 mod room;
 mod servers;
+mod signed;
 
 use std::env;
 
