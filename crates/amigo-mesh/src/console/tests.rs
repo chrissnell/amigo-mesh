@@ -618,6 +618,47 @@ fn log_overflow_reports() {
 }
 
 #[test]
+fn lines_of_several_writers_stay_whole() {
+    const WRITERS: u32 = 3;
+    const LINES: u32 = 20_000;
+    let log = &Log::new(CONFIG);
+    let (mut last, mut kept, mut lost) = ([None; WRITERS as usize], 0, 0);
+    let mut read = |text: &str| {
+        let count = text.strip_prefix('[').unwrap();
+        if let Some(count) = count.strip_suffix(" log lines lost]") {
+            lost += count.parse::<u32>().unwrap();
+            return;
+        }
+        let number = count.strip_prefix("0.000] warning: ").unwrap();
+        let number = number.strip_suffix(" records were not saved").unwrap();
+        let number = number.parse::<u32>().unwrap();
+        let (writer, line) = ((number % WRITERS) as usize, Some(number / WRITERS));
+        assert!(last[writer] < line, "in order");
+        last[writer] = line;
+        kept += 1;
+    };
+    std::thread::scope(|scope| {
+        let writers = [0, 1, 2].map(|writer| {
+            scope.spawn(move || {
+                for line in 0..LINES {
+                    let number = line * WRITERS + writer;
+                    log.add(Instant::from_micros(0), &LogLine::RecordsGivenUp(number));
+                }
+            })
+        });
+        while !writers.iter().all(|writer| writer.is_finished()) {
+            if let Some(line) = log.try_next() {
+                read(&line);
+            }
+        }
+    });
+    while let Some(line) = log.try_next() {
+        read(&line);
+    }
+    assert_eq!(kept + lost, WRITERS * LINES);
+}
+
+#[test]
 fn levels() {
     let mut bench = Bench::new();
     let radio = LogLine::RadioGaveUp { reboot: true };
