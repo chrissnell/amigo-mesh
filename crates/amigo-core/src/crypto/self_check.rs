@@ -2,6 +2,11 @@
 //!
 //! The values are from MeshCore's own code. The tests on a computer compare many more.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "the checks run before the node starts"
+)]
+
 use amigo_proto::{PlainBuf, PublicKey, Sealed, SharedSecret, Signature};
 
 use crate::crypto::{Opened, channel_hash, open, seal, verify};
