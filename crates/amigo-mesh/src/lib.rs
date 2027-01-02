@@ -9,6 +9,7 @@
 #![cfg_attr(not(feature = "esp32s3"), forbid(unsafe_code))]
 
 pub mod apps;
+pub mod console;
 pub mod fake;
 pub mod gate;
 pub mod handle;
