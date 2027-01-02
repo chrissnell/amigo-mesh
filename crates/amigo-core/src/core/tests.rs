@@ -90,7 +90,7 @@ pub(crate) fn boot() -> BootState {
         keys: [None, None],
         keys_created: [EpochSecs(0); 2],
         clock_mark: ClockMark {
-            time: EpochSecs(BUILD_TIME.0 + 100_000),
+            time: EpochSecs(BUILD_TIME.0 + 1200),
             source: TimeSource::Gps,
         },
         time: Some((BUILD_TIME, TimeSource::Gps)),
@@ -494,7 +494,7 @@ fn radio_is_configured_at_the_start() {
 #[test]
 fn next_deadline_is_that_of_the_clock_mark() {
     let mut node = Node::new(boot());
-    let due = node.now + Duration::from_secs(100_000 - 600);
+    let due = node.now + Duration::from_secs(1200 - 600);
     assert_eq!(node.core.next_deadline(), Some(due));
     node.now = due;
     let actions = node.handle(Event::Tick);
@@ -509,7 +509,7 @@ fn next_deadline_is_that_of_the_clock_mark() {
         panic!("{actions:?}");
     };
     let new = ClockMark {
-        time: EpochSecs(BUILD_TIME.0 + 100_600),
+        time: EpochSecs(BUILD_TIME.0 + 600 + 1200),
         source: TimeSource::Gps,
     };
     let record = node.core.record(RecordKey::ClockMark);

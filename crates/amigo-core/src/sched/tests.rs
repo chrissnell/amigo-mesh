@@ -63,6 +63,8 @@ fn limited(used: Duration, age: Duration) -> Node {
     let now = node.now;
     node.with(|ctx| ctx.tx.log.record(used, now));
     node.pass(age);
+    // After that time, the clock mark is moved.
+    node.handle(Event::Tick);
     node
 }
 
