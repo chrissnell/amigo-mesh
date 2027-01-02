@@ -482,6 +482,7 @@ impl TimeSource {
 /// How sure it is who sent a message, from least to most.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Trust {
     Unproven,
     /// Somebody who has the channel's key.
@@ -520,6 +521,14 @@ impl<const N: usize> ShortStr<N> {
             .get_mut(..text.len())?
             .copy_from_slice(text.as_bytes());
         Some(new)
+    }
+
+    /// As much of the start of `text` as fits. No character is cut in two.
+    pub fn cut(text: &str) -> Self {
+        let (start, _) = text
+            .split_at_checked(text.floor_char_boundary(N))
+            .unwrap_or_default();
+        Self::new(start).unwrap_or(Self::EMPTY)
     }
 
     pub fn as_str(&self) -> &str {
