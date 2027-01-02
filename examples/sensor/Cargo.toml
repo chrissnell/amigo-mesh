@@ -1,0 +1,29 @@
+[package]
+name = "sensor"
+description = "A battery device that measures, reports and sleeps"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["Chris Snell"]
+publish = false
+
+[dependencies]
+amigo-mesh = { path = "../../crates/amigo-mesh" }
+amigo-outbox = { path = "../../crates/amigo-outbox" }
+embedded-hal-async = "1.0.0"
+embedded-storage-async = "0.4.2"
+
+[dev-dependencies]
+amigo-flash-mock = { path = "../../crates/amigo-flash-mock" }
+amigo-mesh = { path = "../../crates/amigo-mesh", features = ["fake"] }
+critical-section = { version = "1.2.0", features = ["std"] }
+
+[lints.cargo]
+unused_dependencies = "allow"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+allow_attributes_without_reason = "deny"

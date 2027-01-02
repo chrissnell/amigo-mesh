@@ -1,0 +1,9 @@
+# One of these takes up to 66 ms on the chip, so the core does them one at a time, as slow work.
+# `make lint` checks this. Tests may use them, so there `make lint` switches the rule off.
+disallowed-methods = [
+    { path = "amigo_core::crypto::identity::verify", reason = "only `jobs` does work with public keys" },
+    { path = "amigo_core::types::IdentityKeys::exchange", reason = "only `jobs` does work with public keys" },
+    { path = "amigo_core::types::IdentityKeys::from_private", reason = "only `jobs` does work with public keys" },
+    { path = "amigo_core::types::IdentityKeys::sign", reason = "only `jobs` does work with public keys" },
+    { path = "amigo_core::types::IdentityKeys::try_create", reason = "only `jobs` does work with public keys" },
+]

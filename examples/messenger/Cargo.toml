@@ -1,0 +1,25 @@
+[package]
+name = "messenger"
+description = "A hand-held device that sends and receives texts"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["Chris Snell"]
+publish = false
+
+[dependencies]
+amigo-mesh = { path = "../../crates/amigo-mesh" }
+
+[dev-dependencies]
+amigo-mesh = { path = "../../crates/amigo-mesh", features = ["fake"] }
+critical-section = { version = "1.2.0", features = ["std"] }
+
+[lints.cargo]
+unused_dependencies = "allow"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+allow_attributes_without_reason = "deny"

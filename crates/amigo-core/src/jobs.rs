@@ -4,6 +4,11 @@
 //! [`Core::work`](crate::core::Core::work) does one at a time. Only this module does such
 //! operations. The modules say what to do, and get the result through a function of theirs.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "this is the only place for work with public keys, but for the start"
+)]
+
 use amigo_proto::{
     Advert, Anon, Buf, Packet, PacketHash, PayloadType, PublicKey, SharedSecret, Signature,
     hash_input,
@@ -732,3 +737,6 @@ fn is_valid_advert(ctx: &mut Ctx<'_, '_>, row: &RxRow) -> bool {
     let message = hash_input::advert_message(&advert.key, advert.timestamp, advert.app_data());
     message.is_ok_and(|message| is_signed(&advert.key, &[message.as_slice()], &advert.signature))
 }
+
+#[cfg(test)]
+mod tests;

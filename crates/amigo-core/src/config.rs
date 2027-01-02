@@ -126,12 +126,20 @@ pub struct CodeContact {
 impl CodeContact {
     /// Of `flags`, only those in [`ContactFlags::SETTABLE`] count. The others belong to the
     /// core, and are dropped here.
+    ///
+    /// # Panics
+    ///
+    /// If the name has more than 31 bytes, which no advert can hold.
     pub const fn new(
         name: &'static str,
         key: PublicKey,
         node_type: NodeType,
         flags: ContactFlags,
     ) -> Self {
+        assert!(
+            name.len() < amigo_proto::MAX_ADVERT_DATA,
+            "the name of a contact has at most 31 bytes"
+        );
         Self {
             name,
             key,
@@ -159,6 +167,7 @@ impl fmt::Debug for CodeContact {
 /// Why the node has started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum StartKind {
     PowerOn,
     /// It was asked to restart.
