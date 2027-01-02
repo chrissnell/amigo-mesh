@@ -5,6 +5,7 @@
 
 mod admin;
 mod combined;
+mod day;
 mod delivery;
 mod finding;
 mod letters;
