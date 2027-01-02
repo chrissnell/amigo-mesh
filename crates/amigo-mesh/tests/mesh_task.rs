@@ -1048,6 +1048,7 @@ fn sets_the_level(level: &Rc<Cell<UsbLog>>) -> OnEvent {
     Box::new(move |event, out, _| {
         if let Event::Command { line, .. } = event {
             level.set(match *line {
+                "details" => UsbLog::Details,
                 "packets" => UsbLog::Packets,
                 "info" => UsbLog::Info,
                 _ => UsbLog::Warnings,
@@ -1066,19 +1067,24 @@ fn the_level_is_logged_at_the_start_and_when_it_changes() {
         bench.script.borrow_mut().on_event = sets_the_level(&level);
         bench.executor.settle();
         assert_eq!(logged(&bench, "Level"), ["Level(Info)"]);
-        for line in ["info", "packets", "packets", "warnings"] {
+        for line in ["info", "packets", "packets", "details", "warnings"] {
             bench.command(line);
             bench.executor.settle();
         }
         assert_eq!(
             logged(&bench, "Level"),
-            ["Level(Info)", "Level(Packets)", "Level(Warnings)"]
+            [
+                "Level(Info)",
+                "Level(Packets)",
+                "Level(Details)",
+                "Level(Warnings)"
+            ]
         );
     }
 }
 
 #[test]
-fn the_status_is_logged_once_a_minute_at_the_highest_level() {
+fn the_status_is_logged_once_a_minute_at_the_two_highest_levels() {
     let mut bench = Bench::ready(ORDINARY, nothing());
     let level = Rc::clone(&bench.script.borrow().usb_log);
     bench.script.borrow_mut().on_event = sets_the_level(&level);
@@ -1111,10 +1117,69 @@ fn the_status_is_logged_once_a_minute_at_the_highest_level() {
     bench.executor.advance(secs(300));
     assert!((5..=6).contains(&logged(&bench, "Status").len()));
 
+    bench.command("details");
+    let before = logged(&bench, "Status").len();
+    bench.executor.advance(secs(300));
+    assert!((4..=5).contains(&(logged(&bench, "Status").len() - before)));
+
     bench.command("info");
     let before = logged(&bench, "Status").len();
     bench.executor.advance(secs(300));
     assert_eq!(logged(&bench, "Status").len(), before);
+}
+
+/// Each has what was counted since the one before it, or since the level was set.
+#[test]
+fn a_summary_is_logged_every_five_minutes_from_info_on() {
+    let mut bench = Bench::ready(ORDINARY, nothing());
+    let level = Rc::clone(&bench.script.borrow().usb_log);
+    bench.script.borrow_mut().on_event = sets_the_level(&level);
+    let count = |bench: &Bench, heard| bench.script.borrow_mut().counters.received_flood += heard;
+    count(&bench, 100);
+    bench.command("warnings");
+    bench.executor.advance(secs(900));
+    assert!(logged(&bench, "Summary").is_empty());
+
+    bench.command("info");
+    bench.executor.advance(secs(1));
+    for (number, heard) in [(1, 7), (2, 0), (3, 30)] {
+        count(&bench, heard);
+        bench.executor.advance(secs(285));
+        assert_eq!(logged(&bench, "Summary").len(), number - 1);
+        bench.executor.advance(secs(15));
+        let lines = logged(&bench, "Summary");
+        assert_eq!(lines.len(), number);
+        let heard = format!("received_flood: {heard},");
+        assert!(lines[number - 1].contains(&heard), "{lines:?}");
+    }
+}
+
+/// The application that gets raw packets is not needed for it.
+#[test]
+fn whole_packets_are_logged_only_with_details() {
+    for (line, count) in [("packets", 0), ("details", 1)] {
+        let mut bench = Bench::ready(ORDINARY, nothing());
+        let level = Rc::clone(&bench.script.borrow().usb_log);
+        bench.script.borrow_mut().on_event = sets_the_level(&level);
+        bench.command(line);
+        bench.executor.settle();
+        bench.radio.play(frame(5));
+        bench.executor.advance(secs(1));
+        let mut sends = true;
+        bench.script.borrow_mut().on_event = Box::new(move |_, out, _| {
+            if std::mem::take(&mut sends) {
+                out.push(transmit(1));
+            }
+        });
+        bench.command("anything");
+        bench.executor.advance(secs(2));
+        let frames = logged(&bench, "Frame");
+        let of = |is_sent: bool| {
+            let end = format!("is_sent: {is_sent} }}");
+            frames.iter().filter(|line| line.ends_with(&end)).count()
+        };
+        assert_eq!([of(false), of(true)], [count; 2], "{line}: {frames:?}");
+    }
 }
 
 /// Times at which the loop ran while nothing happened.
@@ -1139,6 +1204,7 @@ fn the_log_does_not_wake_the_loop() {
     assert!(runs > 0);
     assert_eq!(idle_runs(UsbLog::Info), runs);
     assert_eq!(idle_runs(UsbLog::Packets), runs);
+    assert_eq!(idle_runs(UsbLog::Details), runs);
 }
 
 // ---- Console ----

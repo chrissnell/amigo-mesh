@@ -14,13 +14,21 @@ use std::rc::Rc;
 use std::string::String;
 use std::sync::Arc;
 use std::task::Wake;
+use std::vec;
 use std::vec::Vec;
 
 use amigo_core::config::{BoardLimits, EndpointKind, NodeConfig, Profile, StartKind};
-use amigo_core::event::{CommandReply, Fate, Note, RebootReason, RecordKey, RevertReason};
+use amigo_core::event::{
+    CommandReply, Fate, Note, RebootReason, RecordKey, Repeated, RevertReason, Through,
+};
 use amigo_core::settings::UsbLog;
-use amigo_core::{DropReason, EpochSecs, Origin, TrialKind};
-use amigo_proto::{PacketHash, PublicKey};
+use amigo_core::{Counters, DropReason, EpochSecs, Origin, TrialKind};
+use amigo_proto::control::DiscoveredKey;
+use amigo_proto::{
+    Advert, AdvertData, DiscoverRequest, DiscoverResponse, MAX_FRAME, MAX_PAYLOAD, NodeType,
+    Packet, PacketHash, PathHashSize, PathLen, PathRef, PayloadType, Position, PublicKey, Route,
+    Signature, Trace, TransportCode,
+};
 use amigo_radio::{Clock, Db, Dbm, Hertz};
 use proptest::prelude::*;
 
@@ -957,4 +965,380 @@ proptest! {
         bench.reply("1");
         prop_assert!(bench.shown().ends_with("ver\r\n  -> 1\r\n"));
     }
+}
+
+// ---- Details of packets ----
+
+const LATE: Instant = Instant::from_micros(u32::MAX as u64 * 1_000_000);
+
+fn packet(
+    route: Route,
+    kind: PayloadType,
+    size: PathHashSize,
+    path: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    let count = u8::try_from(path.len() / size.len()).unwrap();
+    let len = PathLen::empty(size).to_byte() | count;
+    let path = PathRef::parse(len, path).unwrap();
+    let packet = Packet::new(route, kind, path, payload).unwrap();
+    let mut out = [0; MAX_FRAME];
+    let len = packet.write(&mut out).unwrap();
+    out[..len].to_vec()
+}
+
+fn nearby(kind: PayloadType, payload: &[u8]) -> Vec<u8> {
+    let route = match kind {
+        PayloadType::Trace => Route::Direct,
+        _ => Route::Flood,
+    };
+    packet(route, kind, PathHashSize::One, &[0xA1, 0xB2], payload)
+}
+
+/// What a packet adds to the log, without the time and the hash, which every line has.
+fn details(bytes: &[u8], now: Instant) -> Vec<String> {
+    let log = Log::new(CONFIG);
+    log.set_level(UsbLog::Details);
+    let is_sent = false;
+    log.add(now, &LogLine::Frame { bytes, is_sent });
+    let start = format!("@1 {} ", now.as_micros() / 1000);
+    let lines = std::iter::from_fn(|| log.try_next()).map(|line| {
+        assert!(line.len() < MAX_LOG_LINE, "perhaps cut: {line}");
+        let line = line.strip_prefix(&start).unwrap();
+        let (event, rest) = line.split_once(" hash=").unwrap();
+        assert!(rest[..16].bytes().all(|byte| byte.is_ascii_hexdigit()));
+        format!("{event}{}", &rest[16..])
+    });
+    lines.collect()
+}
+
+fn advert(data: &AdvertData<'_>) -> Vec<u8> {
+    let data = data.encode().unwrap();
+    let key = PublicKey(core::array::from_fn(|at| at as u8 + 1));
+    let advert = Advert::new(key, 1_800_000_000, Signature([7; 64]), data.as_slice()).unwrap();
+    advert.to_payload().unwrap().as_slice().to_vec()
+}
+
+const HILL: AdvertData<'_> = AdvertData {
+    node_type: NodeType::REPEATER,
+    position: Some(Position {
+        latitude: 12_034_567,
+        longitude: -450_000,
+    }),
+    feature_1: None,
+    feature_2: None,
+    name: "Hill Top".as_bytes(),
+};
+
+/// A payload of each type, and where the part begins that nobody else can read, or that can hold
+/// anything.
+fn payloads() -> Vec<(PayloadType, Vec<u8>, usize, Option<&'static str>)> {
+    let sealed = |start: &[u8]| [start, &[0x5E; 34]].concat();
+    let address = Some("event=address to=C3 from=D4");
+    let channel = Some("event=channel channel=C3");
+    let mut anonymous = vec![0xC3];
+    anonymous.extend([0xD4; 32]);
+    let request = DiscoverRequest {
+        short_key: true,
+        types: 0x04,
+        tag: 99,
+        since: None,
+    };
+    let trace = Trace::new(1, 2, 0, &[0x11, 0x22, 0x33]).unwrap();
+    vec![
+        (PayloadType::Req, sealed(&[0xC3, 0xD4]), 2, address),
+        (PayloadType::Response, sealed(&[0xC3, 0xD4]), 2, address),
+        (PayloadType::TxtMsg, sealed(&[0xC3, 0xD4]), 2, address),
+        (PayloadType::Path, sealed(&[0xC3, 0xD4]), 2, address),
+        (
+            PayloadType::AnonReq,
+            sealed(&anonymous),
+            33,
+            Some("event=address to=C3 from=D4D4D4D4D4D4"),
+        ),
+        (PayloadType::GrpTxt, sealed(&[0xC3]), 1, channel),
+        (PayloadType::GrpData, sealed(&[0xC3]), 1, channel),
+        (PayloadType::Ack, vec![1, 2, 3, 4], 0, None),
+        (PayloadType::Multipart, vec![0x13, 1, 2, 3, 4], 1, None),
+        (PayloadType::RawCustom, b"any words".to_vec(), 0, None),
+        (PayloadType::Reserved12, b"any words".to_vec(), 0, None),
+        (
+            PayloadType::Advert,
+            advert(&HILL),
+            usize::MAX,
+            Some(
+                "event=advert key=010203040506 time=1800000000 type=repeater \
+                 lat=12.034567 lon=-0.450000 name=Hill_Top",
+            ),
+        ),
+        (
+            PayloadType::Control,
+            request.to_payload().unwrap().as_slice().to_vec(),
+            usize::MAX,
+            Some("event=search types=04"),
+        ),
+        (
+            PayloadType::Trace,
+            trace.to_payload().unwrap().as_slice().to_vec(),
+            usize::MAX,
+            Some("event=trace route_size=1 route=112233 snr=-23.75,-19.50"),
+        ),
+    ]
+}
+
+#[test]
+fn each_type_of_packet_has_its_lines() {
+    for (kind, payload, _, line) in payloads() {
+        let lines = details(&nearby(kind, &payload), Instant::from_micros(0));
+        let path = match kind {
+            PayloadType::Trace => "",
+            _ => " path_size=1 path=A1B2",
+        };
+        let path = format!("event=path way=received payload={}{path}", payload.len());
+        let expected = std::iter::once(path.as_str()).chain(line);
+        assert_eq!(lines, expected.collect::<Vec<_>>(), "{kind:?}");
+    }
+
+    let found = DiscoverResponse {
+        node_type: NodeType::SENSOR,
+        snr: -30,
+        tag: 99,
+        key: DiscoveredKey::Short([1, 2, 3, 4, 5, 6, 7, 8]),
+    };
+    let found = found.to_payload().unwrap();
+    let found = packet(
+        Route::Direct,
+        PayloadType::Control,
+        PathHashSize::One,
+        &[],
+        found.as_slice(),
+    );
+    assert_eq!(
+        details(&found, Instant::from_micros(0)),
+        [
+            "event=path way=received payload=14 path_size=1 path=",
+            "event=found key=010203040506 type=sensor snr=-7.50",
+        ]
+    );
+}
+
+/// What is encrypted, and what can hold anything, changes nothing but the hash.
+#[test]
+fn details_do_not_depend_on_what_is_secret() {
+    for (kind, payload, secret, _) in payloads() {
+        let now = Instant::from_micros(0);
+        let lines = details(&nearby(kind, &payload), now);
+        for at in secret..payload.len() {
+            let mut other = payload.clone();
+            other[at] ^= 0xFF;
+            assert_eq!(details(&nearby(kind, &other), now), lines, "{kind:?}, {at}");
+        }
+    }
+}
+
+#[test]
+fn adverts_that_say_less_or_something_strange() {
+    let name = |name| AdvertData { name, ..HILL };
+    for (data, shown) in [
+        (
+            AdvertData {
+                position: Some(Position {
+                    latitude: 0,
+                    longitude: 0,
+                }),
+                name: b"",
+                ..HILL
+            },
+            " type=repeater",
+        ),
+        (
+            name("a=b hash=\x1b[2J".as_bytes()),
+            " type=repeater lat=12.034567 lon=-0.450000 name=a=b_hash=?[2J",
+        ),
+    ] {
+        let lines = details(
+            &nearby(PayloadType::Advert, &advert(&data)),
+            Instant::from_micros(0),
+        );
+        let start = "event=advert key=010203040506 time=1800000000";
+        assert_eq!(lines[1], format!("{start}{shown}"));
+    }
+}
+
+#[test]
+fn the_longest_path_is_whole() {
+    let codes = [TransportCode([0xAB, 0xCD]), TransportCode([0xEF, 1])];
+    let bytes: Vec<u8> = (100..164).collect();
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+    // As long as they can be: 63 entries, or 64 bytes.
+    for (size, len) in [
+        (PathHashSize::One, 63),
+        (PathHashSize::Two, 64),
+        (PathHashSize::Three, 63),
+    ] {
+        let payload = [9; MAX_PAYLOAD];
+        let bytes = packet(
+            Route::TransportFlood(codes),
+            PayloadType::GrpTxt,
+            size,
+            &bytes[..len],
+            &payload,
+        );
+        let (size, path) = (size.len(), &hex[..2 * len]);
+        assert_eq!(
+            details(&bytes, LATE)[0],
+            format!(
+                "event=path way=received payload=184 region=ABCD,EF01 path_size={size} path={path}"
+            )
+        );
+    }
+}
+
+#[test]
+fn a_long_trace_is_cut_visibly() {
+    let trace = Trace::new(1, 2, 3, &[0xAA; 168]).unwrap();
+    let trace = trace.to_payload().unwrap();
+    let bytes = packet(
+        Route::Direct,
+        PayloadType::Trace,
+        PathHashSize::One,
+        &[0x80; 60],
+        trace.as_slice(),
+    );
+    let (route, snr) = ("AA".repeat(40), ["-32.00"; 12].join(","));
+    assert_eq!(
+        details(&bytes, LATE)[1],
+        format!("event=trace route_size=8 route={route}.. snr={snr}..")
+    );
+}
+
+#[test]
+fn details_only_at_the_highest_level() {
+    let hash = PacketHash([1, 2, 3, 4, 5, 6, 7, 0xAB]);
+    let bytes = &nearby(PayloadType::GrpTxt, &[9; 19]);
+    let is_sent = true;
+    let notes = [
+        Note::Waited {
+            hash,
+            waited: ms(412),
+        },
+        Note::Signature { hash, good: false },
+        Note::Repeat {
+            hash,
+            of: Repeated::Own,
+        },
+        Note::Repeat {
+            hash,
+            of: Repeated::Direct,
+        },
+        Note::Repeat {
+            hash,
+            of: Repeated::Flood(Through::Us),
+        },
+        Note::Repeat {
+            hash,
+            of: Repeated::Flood(Through::Others),
+        },
+        Note::Repeat {
+            hash,
+            of: Repeated::Flood(Through::Unknown),
+        },
+    ];
+    for level in [UsbLog::Warnings, UsbLog::Info, UsbLog::Packets] {
+        let log = Log::new(CONFIG);
+        log.set_level(level);
+        log.add(LATE, &LogLine::Frame { bytes, is_sent });
+        for note in notes {
+            log.add(LATE, &LogLine::Note(note));
+        }
+        assert_eq!(log.try_next(), None, "{level:?}");
+    }
+
+    let log = Log::new(CONFIG);
+    log.set_level(UsbLog::Details);
+    let hash = "hash=01020304050607AB";
+    for (note, shown) in notes.into_iter().zip([
+        format!("waited {hash} waited_ms=412"),
+        format!("signature {hash} good=no"),
+        format!("repeat {hash} of=own"),
+        format!("repeat {hash} of=relayed"),
+        format!("repeat {hash} of=relayed through_us=yes"),
+        format!("repeat {hash} of=relayed through_us=no"),
+        format!("repeat {hash} of=relayed through_us=unknown"),
+    ]) {
+        log.add(Instant::from_micros(0), &LogLine::Note(note));
+        assert_eq!(*log.try_next().unwrap(), format!("@1 0 event={shown}"));
+    }
+    log.add(LATE, &LogLine::Frame { bytes, is_sent });
+    assert!(log.try_next().unwrap().contains(" way=sent "));
+}
+
+// ---- The summary ----
+
+#[test]
+fn summary_lines() {
+    let log = Log::new(CONFIG);
+    let mut counters = Counters {
+        received_flood: 40,
+        received_direct: 2,
+        damaged: 3,
+        sent_flood: 11,
+        sent_direct: 2,
+        relayed: 12,
+        relayed_flood: 10,
+        came_back: 4,
+        rx_airtime: ms(12_345),
+        tx_airtime: ms(3_210),
+        ..Counters::default()
+    };
+    let time = ms(300_000);
+    let show = |counters: &Counters, now| {
+        log.add(now, &LogLine::Summary { counters, time });
+        let lines = std::iter::from_fn(|| log.try_next());
+        lines
+            .map(|line| String::from(line.as_str()))
+            .collect::<Vec<_>>()
+    };
+    let start = Instant::from_micros(0);
+    assert!(show(&counters, start).is_empty(), "not for warnings");
+    log.set_level(UsbLog::Info);
+    let line = |dropped| {
+        format!(
+            "@1 0 event=summary seconds=300 heard=42 damaged=3 dropped={dropped} relayed=12 \
+             relayed_floods=10 came_back=4 sent=13 rx_ms=12345 tx_ms=3210"
+        )
+    };
+    assert_eq!(show(&counters, start), [line(0)]);
+
+    counters.dropped[DropReason::DuplicateFlood as usize] = 20;
+    counters.dropped[DropReason::Malformed as usize] = 1;
+    counters.dropped[DropReason::RadioFailed as usize] = 2;
+    assert_eq!(
+        show(&counters, start),
+        [
+            line(23),
+            "@1 0 event=drops Malformed=1 DuplicateFlood=20".into(),
+            "@1 0 event=drops RadioFailed=2".into(),
+        ]
+    );
+
+    let most = Counters {
+        received_flood: u32::MAX,
+        damaged: u32::MAX,
+        sent_flood: u32::MAX,
+        relayed: u32::MAX,
+        relayed_flood: u32::MAX,
+        came_back: u32::MAX,
+        rx_airtime: ms(300_000),
+        tx_airtime: ms(300_000),
+        dropped: [u32::MAX; DropReason::COUNT],
+        ..Counters::default()
+    };
+    let lines = show(&most, LATE);
+    assert_eq!(lines.len(), 4);
+    for reason in DropReason::ALL {
+        let field = format!(" {reason:?}={}", u32::MAX);
+        assert!(lines.iter().any(|line| line.contains(&field)), "{reason:?}");
+    }
+    assert!(lines.iter().all(|line| line.len() < MAX_LOG_LINE));
 }
