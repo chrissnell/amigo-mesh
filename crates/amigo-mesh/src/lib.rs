@@ -13,6 +13,7 @@ pub mod console;
 pub mod fake;
 pub mod gate;
 pub mod handle;
+mod kv_store;
 pub mod mesh_task;
 pub mod radio_task;
 pub mod rng;

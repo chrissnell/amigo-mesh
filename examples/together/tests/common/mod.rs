@@ -70,7 +70,9 @@ impl Terminal for Device {
         let lines = screen.lines.iter().flatten().map(|line| match line {
             Line::Received { from, text, .. } => format!("{from}: {text}"),
             Line::Sent { to, text, state } => match state {
-                State::Waiting(_) => format!("to {}: {text}", to.name()),
+                State::Held | State::Waiting(_) | State::WaitingForPeer(_) => {
+                    format!("to {}: {text}", to.name())
+                }
                 State::Ended(outcome) => format!("to {}: {text} ({outcome})", to.name()),
             },
             Line::Missed(count) => format!("{count} missed"),

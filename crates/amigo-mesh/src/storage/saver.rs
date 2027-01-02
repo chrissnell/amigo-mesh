@@ -33,6 +33,7 @@ use super::boot::rev_in;
 pub use super::boot::{ChaCha20Rng, Conditions, Report, Restore, SeedableRng, Started};
 use super::decide::Read;
 use super::flash::FlashError;
+use super::gate::Refused;
 use super::names::{MANY_NAMES, NameQueue};
 use super::queue::{Flushed, Outcome, SaveQueue, StorageFault, TRY_PAUSE};
 use super::record::*;
@@ -98,6 +99,8 @@ struct State {
     reset: Option<ResetForm>,
     /// Nothing in the core areas may be written until the next start.
     blocked: bool,
+    /// A factory reset has erased everything, or has begun to and failed.
+    was_reset: bool,
     given_up: u32,
 }
 
@@ -170,6 +173,7 @@ where
                 identity_revs: [0; 2],
                 reset: None,
                 blocked: true,
+                was_reset: false,
                 given_up: 0,
             })),
             stores: Mutex::new(Stores::new(partitions)),
@@ -414,6 +418,18 @@ where
         })
     }
 
+    /// Whether others may change the flash now. Saves and a factory reset go first. An error after
+    /// a factory reset, when nothing may be written until the node starts again.
+    pub(crate) fn leaves_flash(&self, now: Instant) -> Result<bool, Refused> {
+        self.with(|state| {
+            if state.was_reset {
+                return Err(Refused);
+            }
+            let is_due = state.queue.next_due().is_some_and(|due| due <= now);
+            Ok(state.reset.is_none() && !state.queue.is_writing() && !is_due)
+        })
+    }
+
     /// How many records were lost while the node runs, because the page with them could not be read
     /// when it was needed for new ones.
     pub fn given_up(&self) -> u32 {
@@ -516,7 +532,10 @@ where
         let result = stores
             .factory_reset(form, &mut Wiped(&mut *value), &mut pause)
             .await;
-        self.with(|state| state.blocked |= stores.closed);
+        self.with(|state| {
+            state.blocked |= stores.closed;
+            state.was_reset |= stores.closed;
+        });
         result
     }
 

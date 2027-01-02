@@ -7,8 +7,8 @@ use core::time::Duration;
 
 use amigo_radio::Instant;
 
-use super::Mesh;
 use super::shared::{Tables, to_core, wake};
+use super::{Kv, Mesh};
 
 /// Most applications on a node.
 const APPLICATIONS: usize = 8;
@@ -23,6 +23,23 @@ pub struct Applications(Mesh);
 impl Applications {
     pub(crate) const fn new(mesh: Mesh) -> Self {
         Self(mesh)
+    }
+
+    /// The saved values of one application. `name` has up to [`Kv::MAX_APP`] bytes, and is saved
+    /// with each value: after another name, the application finds nothing. Two applications must not
+    /// have the same one. Call this before [`split`](Self::split).
+    ///
+    /// All applications share the `kv` partition. With the usual 64 KB there is room for 128 values
+    /// of any length. A smaller partition has room for 128 short ones, or for fewer long ones.
+    ///
+    /// If that part of the flash is damaged, values can be lost or older than they were. The node
+    /// goes on, and nothing else of it is touched. A factory reset erases all values.
+    ///
+    /// On a [`FakeMesh`](crate::fake::FakeMesh) every call gives [`KvError::Flash`](super::KvError::Flash).
+    /// Use a [`FakeKv`](crate::fake::FakeKv) there.
+    #[must_use]
+    pub fn kv(&self, name: &'static str) -> Kv {
+        Kv::new(self.0.backend(), name)
     }
 
     /// One [`Mesh`] for each application, and the right to put the node to sleep, which the main

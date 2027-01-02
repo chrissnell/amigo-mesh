@@ -50,7 +50,9 @@ impl Terminal for Device {
                 None => format!("{from}: {text}"),
             },
             Line::Sent { to, text, state } => match state {
+                State::Held => format!("to {}: {text} (held)", to.name()),
                 State::Waiting(_) => format!("to {}: {text} (...)", to.name()),
+                State::WaitingForPeer(_) => format!("to {}: {text} (not heard yet)", to.name()),
                 State::Ended(outcome) => format!("to {}: {text} ({outcome})", to.name()),
             },
             Line::Missed(count) => format!("{count} missed"),
@@ -167,6 +169,7 @@ fn text_waits_for_the_other_and_can_be_cancelled() {
     step!(app, fake);
     let sent = fake.take_sent();
     assert_eq!(sent[0].held_for, Some(Duration::from_secs(24 * 3600)));
+    assert_eq!(device.lines(), ["to Ann: later (not heard yet)"]);
     device.press(Input::Cancel);
     step!(app, fake);
     assert!(!fake.is_open(sent[0].id));
@@ -208,28 +211,84 @@ fn full_queue() {
         ["Ann: 5", "Ann: 4", "Ann: 3", "Ann: 2", "2 missed"]
     );
 
-    // No room for the ninth text that has no outcome yet.
-    for _ in 0..9 {
+    // One is on its way, and there is no room for one more than can wait for it.
+    for _ in 0..messenger::MOST_HELD + 2 {
         device.write("x");
         step!(app, fake);
     }
     let full = format!("to Ann: x ({})", FailReason::QueueFull);
-    assert_eq!(device.lines()[..2], [full, "to Ann: x (...)".to_owned()]);
-    for sent in fake.take_sent() {
-        fake.end(sent.id, Outcome::Delivered);
+    assert_eq!(device.lines()[..2], [full, "to Ann: x (held)".to_owned()]);
+    for _ in 0..=messenger::MOST_HELD {
+        let sent = fake.take_sent();
+        assert_eq!(sent.len(), 1);
+        fake.end(sent[0].id, Outcome::Delivered);
+        step!(app, fake);
     }
-    step!(app, fake);
     device.write("y");
     step!(app, fake);
     assert_eq!(device.lines()[0], "to Ann: y (...)");
+
+    // No room in the node.
+    fake.set_queue_full(true);
+    let sent = fake.take_sent();
+    device.write("z");
+    fake.end(sent[0].id, Outcome::Delivered);
+    step!(app, fake);
+    let full = format!("to Ann: z ({})", FailReason::QueueFull);
+    assert_eq!(device.lines()[0], full);
 }
 
-/// A text that scrolls off the screen is still sent.
+/// Two people who get a text at the same moment would confirm at the same moment.
 #[test]
-fn old_line_does_not_stop_its_text() {
+fn a_text_waits_for_the_one_before_it() {
+    let (mut fake, device) = (fake(), Device::default());
+    start!(app, fake, device);
+    device.press(Input::SendWhenHeard(Text::new("later").unwrap()));
+    step!(app, fake);
+    fake.take_sent();
+    device.write("one");
+    device.press(Input::NextPeer);
+    device.write("two");
+    device.write("three");
+    device.write("four");
+    step!(app, fake);
+    let sent = fake.take_sent();
+    assert_eq!(sent.len(), 1, "one that waits to be heard holds up nothing");
+    assert_eq!((sent[0].to, sent[0].text()), (SentTo::Contact(ANN), "one"));
+    let expected = [
+        "to Bob: four (held)",
+        "to Bob: three (held)",
+        "to Bob: two (held)",
+        "to Ann: one (...)",
+        "to Ann: later (not heard yet)",
+    ];
+    assert_eq!(device.lines(), expected);
+
+    device.press(Input::Cancel);
+    step!(app, fake);
+    assert!(fake.take_sent().is_empty());
+    fake.end(sent[0].id, Outcome::Failed(FailReason::NoAck));
+    step!(app, fake);
+    let sent = fake.take_sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0].to, sent[0].text()), (SentTo::Contact(BOB), "two"));
+    let expected = [
+        format!("to Bob: four ({})", FailReason::Cancelled),
+        "to Bob: three (held)".to_owned(),
+        "to Bob: two (...)".to_owned(),
+        format!("to Ann: one ({})", FailReason::NoAck),
+        "to Ann: later (not heard yet)".to_owned(),
+    ];
+    assert_eq!(device.lines(), expected);
+}
+
+/// A text that has not ended stays, however much comes in.
+#[test]
+fn no_text_is_lost_when_lines_scroll() {
     let (mut fake, device) = (fake(), Device::default());
     start!(app, fake, device);
     device.write("slow");
+    device.write("next");
     step!(app, fake);
     let sent = fake.take_sent();
     for _ in 0..messenger::LINES {
@@ -239,8 +298,16 @@ fn old_line_does_not_stop_its_text() {
         );
         step!(app, fake);
     }
-    assert!(device.lines().iter().all(|line| line == "Bob: news"));
+    let lines = device.lines();
+    assert_eq!(
+        lines[messenger::LINES - 2..],
+        ["to Ann: next (held)", "to Ann: slow (...)"]
+    );
+    assert_eq!(lines.iter().filter(|line| *line == "Bob: news").count(), 10);
     assert!(fake.is_open(sent[0].id));
+    fake.end(sent[0].id, Outcome::Delivered);
+    step!(app, fake);
+    assert_eq!(fake.take_sent()[0].text(), "next");
 }
 
 #[test]
