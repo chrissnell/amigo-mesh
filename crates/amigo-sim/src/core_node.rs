@@ -10,9 +10,9 @@ use amigo_core::event::{
 use amigo_core::limits::MAX_ACTIONS;
 use amigo_core::settings::{AccessSettings, RadioValues, Rules as CoreRules};
 use amigo_core::types::{
-    ChannelId, ChannelRow, ClientEntry, ClientRow, ClockMark, ContactEntry, ContactRow, EpochSecs,
-    IdentityKeys, IdentitySlot, Link as CoreLink, PersistToken, RegionId, RegionMeta, RegionRow,
-    SendToken, SignerList, TimeSource, TxToken,
+    ChannelId, ChannelRow, ClientEntry, ClientRow, ClockMark, ContactEntry, ContactRow, EditToken,
+    EpochSecs, IdentityKeys, IdentitySlot, Link as CoreLink, PersistToken, RegionId, RegionMeta,
+    RegionRow, SendToken, SignerList, TimeSource, TxToken,
 };
 use amigo_core::{Action, Actions, BootState, CoreResources, Event, NodeConfig, Settings};
 use amigo_proto::PublicKey;
@@ -91,6 +91,11 @@ pub enum Said {
         outcome: String,
     },
     Reply(String),
+    /// How a change ended.
+    Edited {
+        token: EditToken,
+        result: Result<String, String>,
+    },
 }
 
 /// A copy of a [`RecordRef`].
@@ -274,9 +279,7 @@ impl CoreNode {
                 &self.saved[u64::from_le_bytes(number) as usize]
             })
             .collect();
-        if records.is_empty() {
-            self.fill(resources);
-        }
+        self.fill(resources, &records);
         // The newest times of clients go into rows that are there.
         let replay = |record: &&&Record| matches!(record, Record::Replay(_));
         let (last, first): (Vec<&Record>, Vec<&Record>) =
@@ -296,9 +299,10 @@ impl CoreNode {
         }
     }
 
-    /// What a new node starts with.
-    fn fill(&self, resources: &mut CoreResources) {
+    /// What a new node starts with, as far as no record is newer.
+    fn fill(&self, resources: &mut CoreResources, records: &[&Record]) {
         let options = &self.options;
+        let is_saved = |is_it: &dyn Fn(&Record) -> bool| records.iter().any(|record| is_it(record));
         let Regions {
             table,
             wildcard,
@@ -324,15 +328,23 @@ impl CoreNode {
             ..RegionMeta::EMPTY
         };
         let mut put = |record| resources.restore(record).expect("there is room");
-        put(RecordValue::Regions { meta, rows: &rows });
-        for (id, channel) in (0..).zip(&options.channels) {
-            put(RecordValue::Channel(ChannelId(id), channel));
+        if !is_saved(&|record| matches!(record, Record::Regions(..))) {
+            put(RecordValue::Regions { meta, rows: &rows });
         }
-        for (row, contact) in (0..).zip(&options.contacts) {
-            put(RecordValue::Contact(ContactRow(row), contact));
+        if !is_saved(&|record| matches!(record, Record::Channels(_))) {
+            for (id, channel) in (0..).map(ChannelId).zip(&options.channels) {
+                put(RecordValue::Channel(id, channel));
+            }
         }
-        for (row, client) in (0..).zip(&options.clients) {
-            put(RecordValue::Client(ClientRow(row), client));
+        for (row, contact) in (0..).map(ContactRow).zip(&options.contacts) {
+            if !is_saved(&|record| matches!(record, Record::Contact(saved, _) if *saved == row)) {
+                put(RecordValue::Contact(row, contact));
+            }
+        }
+        for (row, client) in (0..).map(ClientRow).zip(&options.clients) {
+            if !is_saved(&|record| matches!(record, Record::Client(saved, _) if *saved == row)) {
+                put(RecordValue::Client(row, client));
+            }
         }
     }
 
@@ -432,9 +444,12 @@ impl CoreNode {
                 Action::CommandReply(slot) => {
                     say(&Said::Reply(core.reply(slot).text.to_owned()), out);
                 }
-                Action::Changed(_) | Action::Edited { .. } | Action::Note(_) => {
-                    out.say(format!("{action:?}"));
+                Action::Edited { token, result } => {
+                    let result = result.map(|done| format!("{done:?}"));
+                    let result = result.map_err(|error| format!("{error:?}"));
+                    say(&Said::Edited { token, result }, out);
                 }
+                Action::Changed(_) | Action::Note(_) => out.say(format!("{action:?}")),
                 Action::System(_) | Action::Ask { .. } => {
                     panic!("the simulated node cannot do this yet: {action:?}")
                 }
@@ -792,5 +807,204 @@ impl SimNode for CoreNode {
         };
         self.handle(now, set, out);
         Player::Node
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use amigo_core::event::{ChannelEdit, Edit};
+    use amigo_core::types::ChannelKeyLen;
+    use amigo_core::{Setting, SettingsChange};
+    use amigo_proto::{NodeType, SharedSecret};
+
+    use super::*;
+    use crate::{check_repeatable, secs};
+
+    const NODE: &str = "Node";
+
+    fn add(w: &mut World, node: CoreNode) -> NodeId {
+        let node = w.add(NODE, (0, 0), node);
+        w.run_for(secs(5));
+        node
+    }
+
+    fn set_channel(w: &mut World, node: NodeId, token: u32, name: &str) {
+        let edit = Edit::Channel(ChannelEdit::Set {
+            row: None,
+            name,
+            secret: &SharedSecret([9; 32]),
+            key_len: ChannelKeyLen::Bytes32,
+        });
+        let token = EditToken(token);
+        CoreNode::give(w, node, Event::Edit { token, edit });
+    }
+
+    fn set_flood_max(w: &mut World, node: NodeId, token: u32, hops: i32) {
+        let change = [Setting::FloodMax(hops)];
+        let edit = Edit::Settings(SettingsChange(&change));
+        let token = EditToken(token);
+        CoreNode::give(w, node, Event::Edit { token, edit });
+    }
+
+    fn channels(w: &mut World, node: NodeId) -> Vec<String> {
+        let core = w.node::<CoreNode>(node).core();
+        let rows = (0..16).filter_map(|id| core.channel(ChannelId(id)));
+        rows.map(|row| row.name.as_str().to_owned()).collect()
+    }
+
+    fn flood_max(w: &mut World, node: NodeId) -> u8 {
+        w.node::<CoreNode>(node).core().settings().flood_max
+    }
+
+    fn edited(w: &mut World, node: NodeId) -> Vec<(u32, bool)> {
+        let said = CoreNode::said(w, node).into_iter();
+        said.filter_map(|(_, said)| match said {
+            Said::Edited { token, result } => Some((token.0, result.is_ok())),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// A node that starts with something in each table.
+    fn full() -> CoreNode {
+        let key = IdentityKeys::from_private(&[0x40; 64]).unwrap();
+        let contact = ContactEntry::new(*key.public(), NodeType::CHAT, EpochSecs(7));
+        let north = Region {
+            name: "north".to_owned(),
+            floods: true,
+        };
+        CoreNode::combined().contact(contact).regions(Regions {
+            table: vec![north],
+            wildcard: false,
+            default: None,
+        })
+    }
+
+    /// Only the saved parts change. What the node was made with stays too.
+    #[test]
+    fn changes_and_everything_else_survive_a_reboot() {
+        let w = &mut World::new(1);
+        let node = add(w, full());
+        set_channel(w, node, 1, "one");
+        w.run_for(secs(1));
+        set_flood_max(w, node, 2, 5);
+        w.run_for(secs(1));
+        assert_eq!(edited(w, node), [(1, true), (2, true)]);
+        for fault in [Fault::Reboot, Fault::PowerCut, Fault::Reboot] {
+            let key = w.node::<CoreNode>(node).public_key(IdentitySlot::Relay);
+            w.fault(node, fault);
+            w.run_for(secs(5));
+            assert_eq!(channels(w, node), ["one"]);
+            assert_eq!(flood_max(w, node), 5);
+            let core = w.node::<CoreNode>(node);
+            assert_eq!(core.public_key(IdentitySlot::Relay), key);
+            let core = core.core();
+            assert!(core.region("north").is_some());
+            assert!(!core.regions().meta().wildcard_floods);
+            assert!(core.contact(ContactRow(0)).is_some());
+        }
+        w.finish();
+    }
+
+    #[test]
+    fn failed_save_changes_nothing() {
+        let w = &mut World::new(2);
+        let node = add(w, full());
+        w.fault(node, Fault::SavesFail(true));
+        set_flood_max(w, node, 1, 5);
+        w.run_for(secs(1));
+        set_channel(w, node, 2, "one");
+        w.run_for(secs(1));
+        assert_eq!(edited(w, node), [(1, false), (2, false)]);
+        assert_eq!(flood_max(w, node), 64);
+        assert_eq!(channels(w, node), [""; 0]);
+
+        w.fault(node, Fault::SavesFail(false));
+        set_flood_max(w, node, 3, 6);
+        w.run_for(secs(1));
+        assert_eq!(edited(w, node), [(3, true)]);
+        assert_eq!(flood_max(w, node), 6);
+        w.finish();
+    }
+
+    /// The change is there afterwards or it is not, and the node goes on.
+    #[test]
+    fn restart_during_a_save_leaves_the_old_or_the_new() {
+        let mut seen = [0, 0];
+        for seed in 0..20 {
+            let w = &mut World::new(seed);
+            w.save_time(millis(50));
+            let node = add(w, full());
+            set_flood_max(w, node, 1, 5);
+            w.run_for(millis(10));
+            assert_eq!(flood_max(w, node), 64, "it is not saved yet");
+            w.fault(node, Fault::PowerCut);
+            w.run_for(secs(5));
+            assert_eq!(edited(w, node), []);
+            let found = flood_max(w, node);
+            assert!([5, 64].contains(&found));
+            seen[usize::from(found == 5)] += 1;
+
+            set_flood_max(w, node, 2, 7);
+            w.run_for(secs(1));
+            assert_eq!(edited(w, node), [(2, true)]);
+            assert_eq!(flood_max(w, node), 7);
+            w.finish();
+        }
+        assert!(seen.iter().all(|times| *times > 3), "{seen:?}");
+    }
+
+    /// Without a clock, its time never goes back.
+    #[test]
+    fn time_goes_on_from_the_saved_mark() {
+        let w = &mut World::new(3);
+        let node = add(w, CoreNode::companion().no_clock());
+        let mut last = EpochSecs(0);
+        for fault in [Fault::Reboot, Fault::PowerCut, Fault::Reboot] {
+            w.run_for(secs(1500));
+            let (time, _) = w.node::<CoreNode>(node).core().status().time;
+            assert!(time > last);
+            last = time;
+            w.fault(node, fault);
+            w.run_for(secs(1));
+            let (time, source) = w.node::<CoreNode>(node).core().status().time;
+            assert!(time > last, "{time:?} {last:?}");
+            assert_eq!(source, TimeSource::Unknown);
+        }
+        let (before, _) = w.node::<CoreNode>(node).core().status().time;
+        w.fault(node, Fault::ClockStep(-500));
+        w.run_for(secs(1));
+        let (time, source) = w.node::<CoreNode>(node).core().status().time;
+        assert!(time < before && source == TimeSource::Gps);
+        w.finish();
+    }
+
+    /// With all of this, the same seed gives the same run, and a recording of it can be replayed.
+    #[test]
+    fn recording_with_saves_and_reboots_gives_the_same_again() {
+        let run = |w: &mut World| {
+            w.record(NODE);
+            let node = add(w, CoreNode::combined());
+            set_channel(w, node, 1, "one");
+            w.run_for(secs(1));
+            w.fault(node, Fault::PowerCut);
+            w.run_for(secs(1000));
+            w.fault(node, Fault::SavesFail(true));
+            set_flood_max(w, node, 2, 5);
+            w.run_for(secs(1));
+            w.fault(node, Fault::ClockStep(100));
+            w.fault(node, Fault::Reboot);
+            w.run_for(secs(700));
+        };
+        check_repeatable(4, run);
+        let w = &mut World::new(4);
+        run(w);
+        w.finish();
+        let recording = w.recording(NodeId(0)).unwrap();
+        assert!(recording.steps.len() > 20);
+        let again = recording.replay(&mut CoreNode::combined());
+        assert_eq!(recording.first_difference(&again), None);
+        let other = recording.replay(&mut CoreNode::repeater());
+        assert!(recording.first_difference(&other).is_some());
     }
 }
