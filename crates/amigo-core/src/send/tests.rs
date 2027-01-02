@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::vec;
 use std::vec::Vec;
 
-use amigo_proto::{AckCode, Group, PathHashSize, PathReturn, TextKind, hash_input};
+use amigo_proto::{AckCode, Group, PathHashSize, PathReturn, TextKind, TraceHashSize, hash_input};
 use amigo_radio::{Db, Dbm};
 use proptest::prelude::*;
 
@@ -13,7 +13,7 @@ use crate::config::CodeChannel;
 use crate::core::tests::{Node, add_contact, boot, relaying};
 use crate::crypto::seal;
 use crate::event::{Action, Event, RegionEdit};
-use crate::settings::LegalLimit;
+use crate::settings::{LegalLimit, RelayMode};
 use crate::types::{
     ChannelKeyLen, ContactEntry, ContactId, EpochSecs, Link, PersistOwner, PersistToken, RegionId,
     ShortStr, TxToken,
@@ -806,7 +806,7 @@ fn half_of_table_stays_free() {
 
 #[test]
 fn own_other_identity_is_reached_without_path() {
-    let (mut node, _) = node();
+    let (mut node, _) = node_from(relaying());
     let relay = IdentitySlot::Relay;
     let key = node
         .with(|ctx| *ctx.cfg.ids().get(relay).unwrap().public())
@@ -817,6 +817,72 @@ fn own_other_identity_is_reached_without_path() {
     let row = row(&mut node).1;
     assert_eq!(row.peer, Some(PeerId::Own(relay)));
     assert_eq!(direct(&row), Some(vec![]));
+}
+
+const TRACE: Body<'static> = Body::Trace {
+    route: &[1],
+    hash_size: TraceHashSize::One,
+};
+const SEARCH: Body<'static> = Body::Discover { types: 4 };
+
+/// Whichever module sends it.
+fn give(node: &mut Node, from: IdentitySlot, body: Body<'_>) -> Vec<Outcome> {
+    let request = SendRequest {
+        from,
+        to: match body {
+            Body::Text(_) => Destination::Contact(CONTACT),
+            _ => Destination::Neighbours,
+        },
+        ..request(body)
+    };
+    outcomes(&node.handle(Event::Send(request)))
+}
+
+#[test]
+fn token_is_refused_while_it_is_in_use() {
+    let all = [HELLO, TRACE, SEARCH, Body::Advert];
+    for first in all {
+        for second in all {
+            let mut node = node_from(relaying()).0;
+            assert!(give(&mut node, ENDPOINT, first).is_empty(), "{first:?}");
+            let before = rows(&mut node).len();
+            let refused = give(&mut node, ENDPOINT, second);
+            assert_eq!(refused, failed(FailReason::Duplicate), "{second:?}");
+            assert_eq!(rows(&mut node).len(), before);
+            node.handle(Event::Cancel(TOKEN));
+            assert!(give(&mut node, ENDPOINT, second).is_empty(), "{second:?}");
+        }
+    }
+}
+
+/// It would not get the answers. The endpoint goes on, but not to that identity.
+#[test]
+fn disabled_relay_identity_sends_nothing() {
+    let relay = IdentitySlot::Relay;
+    let refused = failed(FailReason::NotAllowed);
+    for (mode, sends) in [(RelayMode::Paused, true), (RelayMode::Disabled, false)] {
+        let mut state = relaying();
+        state.settings.relay = mode;
+        let mut node = node_from(state).0;
+        let key = |slot| *node.core.public_key(slot).unwrap();
+        let (ours, theirs) = (key(ENDPOINT), key(relay));
+        let (mut out, mut back) = (request(HELLO), request(HELLO));
+        (out.from, out.to) = (relay, Destination::Contact(ours));
+        back.to = Destination::Contact(theirs);
+        for request in [out, back] {
+            let result = send(&mut node, &request);
+            assert_eq!(result.is_empty(), sends, "{mode:?}");
+            assert!(sends || result == refused);
+            node.with(|ctx| on_cancel(ctx, TOKEN));
+        }
+        for body in [TRACE, SEARCH, Body::Advert] {
+            let result = give(&mut node, relay, body);
+            assert_eq!(result.is_empty(), sends, "{mode:?} {body:?}");
+            assert!(sends || result == refused);
+            node.handle(Event::Cancel(TOKEN));
+        }
+        assert!(give(&mut node, ENDPOINT, HELLO).is_empty());
+    }
 }
 
 // ---- The end ----

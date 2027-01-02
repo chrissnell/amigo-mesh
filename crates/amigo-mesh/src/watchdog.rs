@@ -11,6 +11,9 @@ use amigo_radio::Duration;
 /// Longer than any repair of the radio, change of the flash or calculation with keys.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// For printing why a program has failed.
+pub const PANIC_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Parts of the application that report too.
 #[derive(Debug, Default)]
 pub struct Beats {
@@ -106,10 +109,12 @@ impl Keeper {
 
 /// Starts the chip's watchdog. It restarts everything but the part that keeps memory.
 #[cfg(feature = "esp32s3")]
-pub(crate) fn arm(rwdt: &mut esp_hal::rtc_cntl::Rwdt) {
+pub(crate) fn arm(rwdt: &mut esp_hal::rtc_cntl::Rwdt, timeout: Duration) {
     use esp_hal::rtc_cntl::{RwdtStage, RwdtStageAction};
 
-    let timeout = esp_hal::time::Duration::from_micros(TIMEOUT.as_micros());
+    let timeout = esp_hal::time::Duration::from_micros(timeout.as_micros());
+    // It may be running already, and for longer than the new time.
+    rwdt.feed();
     rwdt.set_timeout(RwdtStage::Stage0, timeout);
     rwdt.enable();
     // `enable` has chosen a reset that could also lose the memory kept over a restart.

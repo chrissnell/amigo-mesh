@@ -765,9 +765,7 @@ dependencies = [
  "esp-metadata-generated",
  "esp-println",
  "heapless",
- "riscv",
  "semihosting",
- "xtensa-lx",
 ]
 
 [[package]]
