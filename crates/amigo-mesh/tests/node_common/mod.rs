@@ -16,7 +16,7 @@ use amigo_core::event::{
     Area, ChangeError, CommandReply, Delivery, EditDone, Outcome, RebootReason,
 };
 use amigo_core::settings::SettingOf;
-use amigo_core::{EditToken, Event, NodeConfig, QuestionId, SendToken, TxToken};
+use amigo_core::{ContactRow, EditToken, Event, NodeConfig, QuestionId, SendToken, TxToken};
 use amigo_flash_mock::MockFlash;
 use amigo_mesh::mesh_task::{Apps, Facts, LogLine};
 use amigo_mesh::radio_task::Time;
@@ -28,6 +28,7 @@ use amigo_mesh::start::{
 use amigo_mesh::storage::driver::Simulated;
 use amigo_mesh::storage::saver::{Partitions, SeedableRng};
 use amigo_mesh::watchdog::TIMEOUT;
+use amigo_proto::PublicKey;
 use amigo_radio::mock::{Call, CallKind, ManualClock, MockControl, MockRadio};
 use amigo_radio::{Clock, Dbm, Duration, Frame, Hertz, Instant, LoraParams, RadioConfig};
 
@@ -409,6 +410,12 @@ impl<L> Apps<L> for TestApps {
         let reply = if reply.is_some() { " with reply" } else { "" };
         self.see(format!("outcome {} {outcome:?}{reply}", token.0));
     }
+
+    fn wanted_name(&self) -> Option<(ContactRow, PublicKey)> {
+        None
+    }
+
+    fn name(&mut self, _: Option<&[u8]>) {}
 
     fn edited(&mut self, _: EditToken, result: Result<EditDone, ChangeError>) {
         self.see(format!("edited {}", result.is_ok()));

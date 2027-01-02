@@ -16,12 +16,13 @@ use amigo_core::event::{
 };
 use amigo_core::limits::MAX_ACTIONS;
 use amigo_core::{
-    Action, Actions, EditToken, Event, Link, LocalOrigin, Origin, PersistToken, QuestionId,
-    ReplySlot, RxSlot, SendToken, TxSlot, TxToken,
+    Action, Actions, ContactRow, EditToken, Event, Link, LocalOrigin, Origin, PersistToken,
+    QuestionId, ReplySlot, RxSlot, SendToken, ShortBytes, TxSlot, TxToken,
 };
+use amigo_proto::PublicKey;
 use amigo_radio::airtime::time_on_air;
 use amigo_radio::{Access, Duration, Frame, Instant, LoraParams};
-use embassy_futures::select::{Either3, select, select3};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_futures::yield_now;
 use embedded_storage_async::nor_flash::MultiwriteNorFlash;
 use heapless::Deque;
@@ -30,7 +31,7 @@ use crate::radio_task::{HEARTBEAT, Missed, RadioLink, Report as RadioReport, Tim
 use crate::start::{BoardCell, ConsoleCell, Kept, Platform, RadioReboots, Raw, StartReport};
 use crate::storage::flash::FlashError;
 use crate::storage::queue::{Flushed, StorageFault};
-use crate::storage::record::{BootRecord, Key};
+use crate::storage::record::{BootRecord, Key, MAX_CONTACT_NAME};
 use crate::storage::saver::{Notice, ResetError, ResetForm, Saver, Value};
 use crate::watchdog::{Beats, Keeper};
 
@@ -118,6 +119,14 @@ pub trait Apps<L: ?Sized> {
     /// How a send ended. `reply` is there for [`Outcome::Replied`].
     fn outcome(&mut self, token: SendToken, outcome: Outcome, reply: Option<Delivery<'_>>);
 
+    /// A contact whose name is asked for, until [`name`](Self::name) brings it. The core does not
+    /// keep names, so it is read from flash beside [`wait`](Self::wait).
+    fn wanted_name(&self) -> Option<(ContactRow, PublicKey)>;
+
+    /// The answer. Names can be any bytes. `None` if there is none that can be read. Meanwhile the
+    /// row can have got another contact.
+    fn name(&mut self, name: Option<&[u8]>);
+
     fn edited(&mut self, token: EditToken, result: Result<EditDone, ChangeError>);
 
     fn changed(&mut self, area: Area);
@@ -158,6 +167,12 @@ impl<L: ?Sized> Apps<L> for NoApps {
     fn deliver(&mut self, _: Delivery<'_>) {}
 
     fn outcome(&mut self, _: SendToken, _: Outcome, _: Option<Delivery<'_>>) {}
+
+    fn wanted_name(&self) -> Option<(ContactRow, PublicKey)> {
+        None
+    }
+
+    fn name(&mut self, _: Option<&[u8]>) {}
 
     fn edited(&mut self, _: EditToken, _: Result<EditDone, ChangeError>) {}
 
@@ -388,10 +403,26 @@ where
                 None => leaving.at,
             });
         }
+        let is_open = self.clock_mark.is_none();
         let apps = async {
-            match apps {
-                Some(apps) if self.clock_mark.is_none() => apps.wait().await,
-                _ => pending().await,
+            let Some(apps) = apps else {
+                return pending().await;
+            };
+            let wanted = apps.wanted_name();
+            let requests = async {
+                if is_open {
+                    apps.wait().await;
+                } else {
+                    pending().await
+                }
+            };
+            let Some((row, key)) = wanted else {
+                return requests.await;
+            };
+            // Anything else that happens drops the reading. It begins again in the next pause.
+            let name = read_name(saver, time, row, &key);
+            if let Either::Second(name) = select(requests, name).await {
+                apps.name(name.as_ref().map(ShortBytes::as_slice));
             }
         };
         let others = select3(apps, console.called(), time.wait_until(until));
@@ -855,6 +886,32 @@ where
             }
         }
     }
+}
+
+/// Reads the name of a contact, once no save waits for the flash.
+async fn read_name<F, E, const CONTACTS: usize, const CONTACT_KEYS: usize>(
+    saver: &Saver<Raw, F, CONTACTS, CONTACT_KEYS>,
+    time: &impl Time,
+    row: ContactRow,
+    key: &PublicKey,
+) -> Option<ShortBytes<MAX_CONTACT_NAME>>
+where
+    F: MultiwriteNorFlash<Error = FlashError<E>>,
+{
+    loop {
+        let now = time.now();
+        let save_waits = match saver.next_due() {
+            Some(due) => due <= now,
+            // One is being written, and there can be others behind it.
+            None => saver.flushed() == Flushed::NotYet,
+        };
+        if !save_waits {
+            break;
+        }
+        time.wait_until(now + FLUSH_LOOK).await;
+    }
+    let name = saver.name(row, key, |meta| ShortBytes::new(meta.name));
+    name.await.flatten()
 }
 
 /// Runs the loop, and beside it the task that writes to flash.
