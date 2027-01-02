@@ -57,7 +57,9 @@ fn first_boot_completes_before_runners() {
     // Nothing has run yet, and both copies of everything are there.
     let flash = started.flash.borrow().clone();
     assert!(started.radio.calls().is_empty());
-    assert!(identity(&flash).is_some());
+    let [endpoint, _] = report.public_keys;
+    assert_eq!(endpoint.map(|key| key.0), identity(&flash));
+    assert!(endpoint.is_some());
     for area in CORES {
         for key in [ENDPOINT, RecordKey::Settings] {
             let found = node::read_raw(&mut flash.clone(), area.clone(), Key::Core(key));
@@ -114,6 +116,7 @@ fn unreadable_storage_is_safe_mode() {
     let started = Begin::on(flash).start();
     assert!(!is_normal(&started));
     assert!(report(&started).storage.safe_mode);
+    assert_eq!(report(&started).public_keys, [None; 2]);
     assert!(started.time.now() > Instant::from_micros(1_000_000));
 
     let mut node = started.run();
@@ -124,6 +127,20 @@ fn unreadable_storage_is_safe_mode() {
     assert_eq!(node.flash.borrow().bytes(), before);
     assert!(node.frames_sent().is_empty());
     assert!(!node.chip.watchdog_bites());
+}
+
+#[test]
+fn safe_mode_reports_the_public_keys_that_can_be_read() {
+    let mut flash = lived_in();
+    let keys = restart(&mut flash.clone(), |node| {
+        let keys = node.boot.keys.each_ref();
+        keys.map(|keys| keys.as_ref().map(|keys| *keys.public()))
+    });
+    assert!(keys[0].is_some());
+    fail(&mut flash, Operation::Read, CORE_A);
+    let started = Begin::on(flash).start();
+    assert!(!is_normal(&started));
+    assert_eq!(report(&started).public_keys, keys);
 }
 
 #[test]
@@ -160,6 +177,7 @@ fn no_noise_no_keys_no_tx() {
     .start();
     let report = report(&started);
     assert!(!report.random && !report.has_keys);
+    assert_eq!(report.public_keys, [None; 2]);
     assert_eq!(identity_record(&started.flash.borrow()), None);
 
     let mut node = started.run();

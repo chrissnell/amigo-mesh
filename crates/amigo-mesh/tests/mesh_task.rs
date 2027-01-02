@@ -3,7 +3,7 @@
 mod node_common;
 mod storage_common;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -12,6 +12,7 @@ use amigo_core::event::{
     Area, BoardState, CommandReply, Delivery, Outcome, PersistClass, PersistError, Question,
     RebootReason, RecordKey, RecordRef, SystemRequest,
 };
+use amigo_core::settings::{Rules, Settings, UsbLog};
 use amigo_core::{
     Action, Actions, ClockMark, CoreResources, EpochSecs, Event, Link, LocalOrigin, Origin,
     PersistOwner, PersistToken, QuestionId, ReplySlot, RxSlot, SendToken, TxSlot, TxToken,
@@ -55,6 +56,7 @@ struct Script {
     deadline: Option<Instant>,
     /// The deadline is still there after a tick.
     always_due: bool,
+    usb_log: Rc<Cell<UsbLog>>,
 }
 
 struct StandIn {
@@ -135,6 +137,11 @@ impl Logic for StandIn {
     }
 
     fn record(&self, key: RecordKey) -> RecordRef<'_> {
+        if key == RecordKey::Settings {
+            let mut settings = Settings::new(Rules::new(&CONFIG, true));
+            settings.usb_log = self.script.borrow().usb_log.get();
+            return RecordRef::Settings(Box::leak(Box::new(settings)));
+        }
         assert_eq!(key, RecordKey::ClockMark);
         RecordRef::ClockMark(ClockMark {
             time: EpochSecs(1_900_000_000),
@@ -232,6 +239,7 @@ impl Bench {
             on_work: Box::new(|_| false),
             deadline: None,
             always_due: false,
+            usb_log: Rc::new(Cell::new(UsbLog::Warnings)),
         }));
         let logic = StandIn {
             script: Rc::clone(&script),
@@ -881,6 +889,113 @@ fn board_state_reaches_the_core() {
     let last = *seen.borrow().last().unwrap();
     assert_eq!(last.battery_millivolts, Some(3900));
     assert!(last.radio_faults > 0);
+}
+
+// ---- Log ----
+
+fn logged(bench: &Bench, kind: &str) -> Vec<String> {
+    let log = &bench.chip.state.borrow().log;
+    let lines = log.iter().filter(|line| line.starts_with(kind));
+    lines.cloned().collect()
+}
+
+/// Each command changes the level to its text, and says that the settings have changed.
+fn sets_the_level(level: &Rc<Cell<UsbLog>>) -> OnEvent {
+    let level = Rc::clone(level);
+    Box::new(move |event, out, _| {
+        if let Event::Command { line, .. } = event {
+            level.set(match *line {
+                "packets" => UsbLog::Packets,
+                "info" => UsbLog::Info,
+                _ => UsbLog::Warnings,
+            });
+            out.push(Action::Changed(Area::Settings));
+        }
+    })
+}
+
+#[test]
+fn the_level_is_logged_at_the_start_and_when_it_changes() {
+    for safe in [false, true] {
+        let mut bench = Bench::new(Like { safe, ..ORDINARY }, nothing());
+        let level = Rc::clone(&bench.script.borrow().usb_log);
+        level.set(UsbLog::Info);
+        bench.script.borrow_mut().on_event = sets_the_level(&level);
+        bench.executor.settle();
+        assert_eq!(logged(&bench, "Level"), ["Level(Info)"]);
+        for line in ["info", "packets", "packets", "warnings"] {
+            bench.command(line);
+            bench.executor.settle();
+        }
+        assert_eq!(
+            logged(&bench, "Level"),
+            ["Level(Info)", "Level(Packets)", "Level(Warnings)"]
+        );
+    }
+}
+
+#[test]
+fn the_status_is_logged_once_a_minute_at_the_highest_level() {
+    let mut bench = Bench::ready(ORDINARY, nothing());
+    let level = Rc::clone(&bench.script.borrow().usb_log);
+    bench.script.borrow_mut().on_event = sets_the_level(&level);
+    bench.board.set_state(BoardState {
+        battery_millivolts: Some(3900),
+        ..BoardState::default()
+    });
+    bench.radio.set_health(Some(Dbm::from_whole(-112)), 0);
+    for line in ["warnings", "info"] {
+        bench.command(line);
+        bench.executor.advance(secs(300));
+        assert!(logged(&bench, "Status").is_empty());
+    }
+
+    bench.command("packets");
+    bench.executor.advance(secs(59));
+    assert!(logged(&bench, "Status").is_empty());
+    bench.executor.advance(secs(2));
+    let lines = logged(&bench, "Status");
+    assert_eq!(lines.len(), 1);
+    for part in [
+        "battery_millivolts: Some(3900)",
+        &format!("noise_floor: {:?}", Some(Dbm::from_whole(-112))),
+        "radio_faults: 0",
+        "storage_fault: None",
+        "records_given_up: 0",
+    ] {
+        assert!(lines[0].contains(part), "{part}: {}", lines[0]);
+    }
+    bench.executor.advance(secs(300));
+    assert!((5..=6).contains(&logged(&bench, "Status").len()));
+
+    bench.command("info");
+    let before = logged(&bench, "Status").len();
+    bench.executor.advance(secs(300));
+    assert_eq!(logged(&bench, "Status").len(), before);
+}
+
+/// Times at which the loop ran while nothing happened.
+fn idle_runs(level: UsbLog) -> usize {
+    let mut bench = Bench::new(ORDINARY, nothing());
+    bench.script.borrow().usb_log.set(level);
+    bench.executor.advance(secs(10));
+    let runs = Rc::new(Cell::new(0));
+    let counter = Rc::clone(&runs);
+    // It is asked for work each time.
+    bench.script.borrow_mut().on_work = Box::new(move |_| {
+        counter.set(counter.get() + 1);
+        false
+    });
+    bench.executor.advance(secs(300));
+    runs.get()
+}
+
+#[test]
+fn the_log_does_not_wake_the_loop() {
+    let runs = idle_runs(UsbLog::Warnings);
+    assert!(runs > 0);
+    assert_eq!(idle_runs(UsbLog::Info), runs);
+    assert_eq!(idle_runs(UsbLog::Packets), runs);
 }
 
 // ---- Console ----
