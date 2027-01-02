@@ -386,6 +386,16 @@ impl Kept {
         }
     }
 
+    /// After a panic. A restart that was planned before it, and whose mark no start has used up
+    /// yet, must not hide the crash.
+    #[must_use]
+    pub const fn crashed(self) -> Self {
+        Self {
+            planned: None,
+            ..self
+        }
+    }
+
     fn check(value: u32) -> u32 {
         const CRC: crc::Crc<u32, crc::NoTable> = crc::Crc::<u32, _>::new(&crc::CRC_32_ISO_HDLC);
         let mut digest = CRC.digest();
@@ -1055,13 +1065,14 @@ impl LoadingSpace {
 #[cfg(feature = "esp32s3")]
 use chip::LoadingSpace;
 #[cfg(feature = "esp32s3")]
-pub use chip::{Esp32S3, Logger};
+pub use chip::{Esp32S3, Logger, after_panic};
 
 #[cfg(feature = "esp32s3")]
 mod chip {
     use core::future::Future;
     use core::mem::MaybeUninit;
     use core::pin::Pin;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     use amigo_radio::{Duration, Instant};
     use esp_hal::peripherals::{LPWR, RTC_TIMER};
@@ -1144,7 +1155,7 @@ mod chip {
         /// bootloader had started.
         pub fn new(timer: RTC_TIMER<'static>, power: LPWR<'static>, logger: Logger) -> Self {
             let mut rtc = Rtc::new(timer);
-            watchdog::arm(&mut rtc.rwdt);
+            watchdog::arm(&mut rtc.rwdt, watchdog::TIMEOUT);
             Self {
                 rtc,
                 sleep: LowPower::new(power),
@@ -1208,6 +1219,39 @@ mod chip {
         fn log(&mut self, now: Instant, line: LogLine<'_>) {
             (self.logger)(now, line);
         }
+    }
+
+    /// For the message of a panic to reach the computer.
+    const LAST_WORDS: esp_hal::time::Duration = esp_hal::time::Duration::from_millis(200);
+
+    /// For the panic handler of a program: lets `report` print, and restarts the chip. The next
+    /// start counts as a crash.
+    ///
+    /// Nothing else runs on this processor core meanwhile. A panic in `report` restarts the chip
+    /// at once, and if `report` hangs, the watchdog does it after
+    /// [`PANIC_TIMEOUT`](watchdog::PANIC_TIMEOUT), also if it was not running before.
+    pub fn after_panic(report: impl FnOnce()) -> ! {
+        static HAS_BEGUN: AtomicBool = AtomicBool::new(false);
+
+        esp_hal::xtensa_lx::interrupt::disable();
+        if HAS_BEGUN.swap(true, Ordering::AcqRel) {
+            software_reset()
+        }
+        // SAFETY: nothing else on this core uses it any more, and others only feed the watchdog.
+        let timer = unsafe { RTC_TIMER::steal() };
+        watchdog::arm(&mut Rtc::new(timer).rwdt, watchdog::PANIC_TIMEOUT);
+
+        let memory = &raw mut KEPT;
+        // SAFETY: as in `Platform::keep`. If this has interrupted it, the check is wrong, and the
+        // memory counts as empty.
+        unsafe {
+            let kept = Kept::decode(memory.read_volatile());
+            memory.write_volatile(kept.crashed().encode());
+        }
+
+        report();
+        esp_hal::delay::Delay::new().delay(LAST_WORDS);
+        software_reset()
     }
 
     // The runners are made in one thread and run in others.
