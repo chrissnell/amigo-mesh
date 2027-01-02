@@ -633,7 +633,7 @@ fn heard(fate: Fate) -> LogLine<'static> {
 }
 
 #[test]
-fn packet_log() {
+fn packet_log_has_no_contents() {
     let mut bench = Bench::new();
     bench.log.set_level(UsbLog::Packets);
     bench.advance(ms(1234));
