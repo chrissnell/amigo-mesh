@@ -1,1 +1,846 @@
 //! The loop that runs the core.
+//!
+//! [`MeshTask`] passes everything that happens to the [`Logic`] of the node, and carries out what
+//! that asks for. Inputs go in this order: how a transmission ended, received frames, results of
+//! saves, the state of the radio, commands from the console, requests of applications, and the
+//! time. Slow work with keys is done only when nothing waits, one piece at a time.
+//!
+//! Applications connect through [`Apps`].
+
+use core::future::pending;
+
+use amigo_core::core::Core;
+use amigo_core::event::{
+    Area, BoardState, ChangeError, CommandReply, Delivery, EditDone, Note, Outcome, PersistError,
+    Question, RebootReason, RecordKey, RecordRef, SystemRequest,
+};
+use amigo_core::limits::MAX_ACTIONS;
+use amigo_core::{
+    Action, Actions, EditToken, Event, Link, LocalOrigin, Origin, PersistToken, QuestionId,
+    ReplySlot, RxSlot, SendToken, TxSlot, TxToken,
+};
+use amigo_radio::{Access, Duration, Instant};
+use embassy_futures::select::{Either3, select, select3};
+use embassy_futures::yield_now;
+use embedded_storage_async::nor_flash::MultiwriteNorFlash;
+use heapless::Deque;
+
+use crate::radio_task::{HEARTBEAT, Missed, RadioLink, Report as RadioReport, Time, TxResult};
+use crate::start::{BoardCell, ConsoleCell, Kept, Platform, RadioReboots, Raw, StartReport};
+use crate::storage::flash::FlashError;
+use crate::storage::queue::{Flushed, StorageFault};
+use crate::storage::record::{BootRecord, Key};
+use crate::storage::saver::{Notice, ResetError, ResetForm, Saver, Value};
+use crate::watchdog::{Beats, Keeper};
+
+/// How long a restart waits for the last transmission and for saves.
+pub const RESTART_LIMIT: Duration = Duration::from_secs(5);
+/// After a factory reset, so that its reply can still be read.
+const RESET_PAUSE: Duration = Duration::from_secs(1);
+/// How often to look whether all is saved before a restart.
+const FLUSH_LOOK: Duration = Duration::from_millis(20);
+/// Calls for a deadline that has passed, before other work gets a turn.
+const MOST_TICKS: u32 = 16;
+/// Inputs, before the tasks beside this one get a turn.
+const MOST_INPUTS: u32 = 64;
+
+/// The logic of a node: events in, actions out. It is [`Core`], or a stand-in in a test.
+///
+/// Each function does what the function of [`Core`] with the same name does.
+pub trait Logic {
+    fn handle(&mut self, now: Instant, event: Event<'_>, out: &mut Actions);
+    fn work(&mut self, now: Instant, out: &mut Actions) -> bool;
+    fn next_deadline(&self) -> Option<Instant>;
+    fn frame(&self, slot: TxSlot) -> &[u8];
+    fn delivery(&self, slot: RxSlot) -> Delivery<'_>;
+    fn reply(&self, slot: ReplySlot) -> CommandReply<'_>;
+    fn record(&self, key: RecordKey) -> RecordRef<'_>;
+}
+
+impl Logic for Core<'_> {
+    fn handle(&mut self, now: Instant, event: Event<'_>, out: &mut Actions) {
+        self.handle(now, event, out);
+    }
+
+    fn work(&mut self, now: Instant, out: &mut Actions) -> bool {
+        self.work(now, out)
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.next_deadline()
+    }
+
+    fn frame(&self, slot: TxSlot) -> &[u8] {
+        self.frame(slot)
+    }
+
+    fn delivery(&self, slot: RxSlot) -> Delivery<'_> {
+        self.delivery(slot)
+    }
+
+    fn reply(&self, slot: ReplySlot) -> CommandReply<'_> {
+        self.reply(slot)
+    }
+
+    fn record(&self, key: RecordKey) -> RecordRef<'_> {
+        self.record(key)
+    }
+}
+
+/// The applications, as the mesh task sees them. `L` is the [`Logic`].
+///
+/// Only [`wait`](Self::wait) may wait. Everything else is called from the loop and returns at
+/// once. It copies what it keeps, and runs no code of an application.
+#[allow(
+    async_fn_in_trait,
+    reason = "used with a known type, so callers can see whether its futures are Send"
+)]
+pub trait Apps<L: ?Sized> {
+    /// Waits until [`next`](Self::next) has something, or [`look`](Self::look) is wanted. May be
+    /// dropped at any time.
+    async fn wait(&mut self);
+
+    /// The next request, as an event for the core. It is handled before this is called again.
+    ///
+    /// Nothing is taken before the first save of the clock mark has ended, because the core
+    /// refuses to send until then.
+    fn next(&mut self) -> Option<Event<'_>>;
+
+    fn deliver(&mut self, message: Delivery<'_>);
+
+    /// How a send ended. `reply` is there for [`Outcome::Replied`].
+    fn outcome(&mut self, token: SendToken, outcome: Outcome, reply: Option<Delivery<'_>>);
+
+    fn edited(&mut self, token: EditToken, result: Result<EditDone, ChangeError>);
+
+    fn changed(&mut self, area: Area);
+
+    /// The reply to a command that came from [`next`](Self::next).
+    fn reply(&mut self, reply: CommandReply<'_>);
+
+    /// Somebody wants to change a setting of a sensor: its name, a space, and the value. Answer
+    /// with [`Event::Answer`] within [`ANSWER_TIME`](amigo_core::limits::ANSWER_TIME). False if
+    /// nobody takes it.
+    fn set_sensor(&mut self, question: QuestionId, text: &str) -> bool;
+
+    /// The moment to copy state for display, and to answer questions about it. Called after
+    /// everything that has happened.
+    fn look(&mut self, now: Instant, logic: &L, facts: &Facts);
+
+    /// The node restarts or goes off within [`RESTART_LIMIT`]. Ends all sends that are open.
+    fn closing(&mut self);
+}
+
+/// For a node without applications.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoApps;
+
+impl<L: ?Sized> Apps<L> for NoApps {
+    async fn wait(&mut self) {
+        pending().await
+    }
+
+    fn next(&mut self) -> Option<Event<'_>> {
+        None
+    }
+
+    fn deliver(&mut self, _: Delivery<'_>) {}
+
+    fn outcome(&mut self, _: SendToken, _: Outcome, _: Option<Delivery<'_>>) {}
+
+    fn edited(&mut self, _: EditToken, _: Result<EditDone, ChangeError>) {}
+
+    fn changed(&mut self, _: Area) {}
+
+    fn reply(&mut self, _: CommandReply<'_>) {}
+
+    fn set_sensor(&mut self, _: QuestionId, _: &str) -> bool {
+        false
+    }
+
+    fn look(&mut self, _: Instant, _: &L, _: &Facts) {}
+
+    fn closing(&mut self) {}
+}
+
+/// State of the node that the core does not know, for display. At most a second old.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Facts {
+    pub radio: RadioReport,
+    pub storage_fault: Option<StorageFault>,
+    /// See [`Saver::given_up`].
+    pub given_up: u32,
+    /// Restarts in a row because of the radio.
+    pub radio_reboots: u8,
+}
+
+/// Something for the log.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum LogLine<'a> {
+    Started(&'a StartReport),
+    Note(Note),
+    /// The radio cannot be repaired. `reboot` is false if that did not help before.
+    RadioGaveUp {
+        reboot: bool,
+    },
+    StorageFault(Option<StorageFault>),
+    /// See [`Saver::given_up`].
+    RecordsGivenUp(u32),
+    /// A fault in the core: see [`Actions::lost`].
+    ActionsLost(u32),
+    FactoryReset(Result<(), ResetError>),
+    Restarting(RebootReason),
+    PoweringOff,
+}
+
+/// What the loop has to tell the core after the actions of this call.
+#[derive(Clone, Copy)]
+enum Later {
+    TxFailed(TxToken),
+    TxBusy(TxToken),
+    NotSaved(PersistToken, PersistError),
+    Answer(QuestionId, Result<&'static str, ()>),
+}
+
+#[derive(Clone, Copy)]
+enum Way {
+    Restart(RebootReason),
+    PowerOff,
+}
+
+struct Leaving {
+    way: Way,
+    at: Instant,
+    /// Set once the saves have been asked for.
+    until: Option<Instant>,
+}
+
+/// What the loop is made of. All but the first two are shared with other parts of the node.
+pub struct Parts<'a, L, A, F, T, P, const CONTACTS: usize, const CONTACT_KEYS: usize> {
+    pub logic: L,
+    /// `None` in safe mode.
+    pub apps: Option<A>,
+    pub radio: RadioLink<'a, Raw, TxToken>,
+    pub saver: &'a Saver<Raw, F, CONTACTS, CONTACT_KEYS>,
+    pub console: &'a ConsoleCell,
+    pub board: &'a BoardCell,
+    pub beats: &'a Beats,
+    pub time: T,
+    pub platform: P,
+    /// Restarts in a row because of the radio.
+    pub radio_reboots: u8,
+    /// False if the node has no keys or no random numbers. Then nothing is ever sent.
+    pub may_transmit: bool,
+    /// What storage has as the record of starts.
+    pub starts: BootRecord,
+}
+
+/// Runs the core.
+pub struct MeshTask<'a, L, A, F, T, P, const CONTACTS: usize, const CONTACT_KEYS: usize> {
+    parts: Parts<'a, L, A, F, T, P, CONTACTS, CONTACT_KEYS>,
+    out: Actions,
+    /// Empty whenever the core is called with something else, so one call always has room.
+    later: Deque<Later, MAX_ACTIONS>,
+    missed: Missed,
+    /// A frame is with the radio.
+    sending: bool,
+
+    opening: bool,
+    /// The first save of the clock mark. Applications wait for it.
+    clock_mark: Option<PersistToken>,
+
+    keeper: Keeper,
+    reboots: RadioReboots,
+    look_at: Instant,
+    board: BoardState,
+    board_changed: bool,
+    facts: Facts,
+    actions_lost: u32,
+
+    erasing: Option<QuestionId>,
+    leaving: Option<Leaving>,
+    gone: bool,
+}
+
+impl<'a, L, A, F, E, T, P, const CONTACTS: usize, const CONTACT_KEYS: usize>
+    MeshTask<'a, L, A, F, T, P, CONTACTS, CONTACT_KEYS>
+where
+    L: Logic,
+    A: Apps<L>,
+    F: MultiwriteNorFlash<Error = FlashError<E>>,
+    T: Time,
+    P: Platform,
+{
+    pub fn new(parts: Parts<'a, L, A, F, T, P, CONTACTS, CONTACT_KEYS>) -> Self {
+        let now = parts.time.now();
+        Self {
+            reboots: RadioReboots::new(parts.radio_reboots),
+            parts,
+            out: Actions::new(),
+            later: Deque::new(),
+            missed: Missed::default(),
+            sending: false,
+            opening: false,
+            clock_mark: None,
+            keeper: Keeper::default(),
+            look_at: now,
+            board: BoardState::default(),
+            board_changed: false,
+            facts: Facts::default(),
+            actions_lost: 0,
+            erasing: None,
+            leaving: None,
+            gone: false,
+        }
+    }
+
+    /// Runs for ever. [`Saver::run`] must run beside it.
+    pub async fn run(&mut self) -> ! {
+        // The core begins with what it has to say: the first settings of the radio, and the clock
+        // mark that must be saved before anything is sent.
+        self.opening = true;
+        self.tell(Event::Tick);
+        self.opening = false;
+        loop {
+            if self.gone {
+                pending::<()>().await;
+            }
+            if self.turn() {
+                yield_now().await;
+            } else {
+                self.wait().await;
+            }
+        }
+    }
+
+    /// Takes all that waits, and then does one piece of slow work. False if there was nothing.
+    fn turn(&mut self) -> bool {
+        let (mut inputs, mut ticks) = (0, 0);
+        loop {
+            self.look_around();
+            if inputs < MOST_INPUTS && self.input() {
+                inputs += 1;
+                continue;
+            }
+            let now = self.parts.time.now();
+            let is_due = self
+                .parts
+                .logic
+                .next_deadline()
+                .is_some_and(|due| due <= now);
+            if !is_due || ticks == MOST_TICKS || inputs == MOST_INPUTS {
+                break;
+            }
+            ticks += 1;
+            self.tell(Event::Tick);
+        }
+        let worked = inputs < MOST_INPUTS && {
+            let now = self.parts.time.now();
+            let worked = self.parts.logic.work(now, &mut self.out);
+            self.carry_out();
+            worked
+        };
+        self.leave_if_ready();
+        let Parts {
+            logic, apps, time, ..
+        } = &mut self.parts;
+        if let Some(apps) = apps {
+            apps.look(time.now(), logic, &self.facts);
+        }
+        worked || inputs > 0 || ticks > 0
+    }
+
+    async fn wait(&mut self) {
+        let Parts {
+            logic,
+            apps,
+            radio,
+            saver,
+            console,
+            time,
+            ..
+        } = &mut self.parts;
+        let mut until = self.look_at;
+        if let Some(due) = logic.next_deadline() {
+            until = until.min(due);
+        }
+        if let Some(leaving) = &self.leaving {
+            until = until.min(match leaving.until {
+                Some(limit) => limit.min(time.now() + FLUSH_LOOK),
+                None => leaving.at,
+            });
+        }
+        let apps = async {
+            match apps {
+                Some(apps) if self.clock_mark.is_none() => apps.wait().await,
+                _ => pending().await,
+            }
+        };
+        let others = select3(apps, console.called(), time.wait_until(until));
+        let first = select3(radio.wait(), saver.next_notice(), others).await;
+        if let Either3::Second(notice) = first {
+            self.notice(notice);
+        }
+    }
+
+    /// Handles the most urgent input. False if none waits.
+    fn input(&mut self) -> bool {
+        if let Some(later) = self.later.pop_front() {
+            self.tell(match later {
+                Later::TxFailed(token) => Event::TxFailed(token),
+                Later::TxBusy(token) => Event::ChannelBusy(token),
+                Later::NotSaved(token, error) => Event::Persisted {
+                    token,
+                    result: Err(error),
+                },
+                Later::Answer(question, text) => Event::Answer { question, text },
+            });
+            if let Later::NotSaved(token, _) = later {
+                self.open_for_apps(token);
+            }
+            return true;
+        }
+        if let Some((token, result)) = self.parts.radio.take_result() {
+            self.sending = false;
+            self.tell(match result {
+                TxResult::Sent => Event::TxDone(token),
+                TxResult::Failed => Event::TxFailed(token),
+                TxResult::Busy => Event::ChannelBusy(token),
+            });
+            return true;
+        }
+        if let Some(heard) = self.parts.radio.take_frame() {
+            self.tell(Event::Received {
+                link: Link::LORA,
+                bytes: heard.frame.bytes(),
+                snr: heard.frame.snr,
+                rssi: heard.frame.rssi,
+                airtime: heard.airtime,
+            });
+            return true;
+        }
+        if self.tell_missed() {
+            return true;
+        }
+        if let Some(notice) = self.parts.saver.try_notice() {
+            self.notice(notice);
+            return true;
+        }
+        if self.parts.radio.take_reboot_request() {
+            self.radio_gave_up();
+            return true;
+        }
+        if let Some(state) = self.parts.radio.take_state() {
+            self.watch_radio(state);
+            self.tell(Event::RadioState(state));
+            return true;
+        }
+        if core::mem::take(&mut self.board_changed) {
+            self.tell(Event::Board(self.board));
+            return true;
+        }
+        self.tell_request()
+    }
+
+    /// One event for each frame that the core did not get, as it counts them. The first has the
+    /// time of all.
+    fn tell_missed(&mut self) -> bool {
+        if let Some(missed) = self.parts.radio.take_missed() {
+            self.missed.damaged = self
+                .missed
+                .damaged
+                .saturating_add(missed.damaged)
+                .saturating_add(missed.dropped);
+            self.missed.damaged_airtime += missed.damaged_airtime + missed.dropped_airtime;
+        }
+        if self.missed.damaged == 0 {
+            return false;
+        }
+        self.missed.damaged -= 1;
+        let airtime = core::mem::replace(&mut self.missed.damaged_airtime, Duration::ZERO);
+        self.tell(Event::Damaged {
+            link: Link::LORA,
+            airtime,
+        });
+        true
+    }
+
+    /// Something from the console or an application.
+    fn tell_request(&mut self) -> bool {
+        let from = LocalOrigin::Usb;
+        if self.parts.console.take_more() {
+            self.tell(Event::CommandMore(from));
+            return true;
+        }
+        if let Some(line) = self.parts.console.take_line() {
+            self.tell(Event::Command { from, line: &line });
+            return true;
+        }
+        if self.clock_mark.is_some() {
+            return false;
+        }
+        let Parts {
+            logic, apps, time, ..
+        } = &mut self.parts;
+        let Some(event) = apps.as_mut().and_then(Apps::next) else {
+            return false;
+        };
+        logic.handle(time.now(), event, &mut self.out);
+        self.carry_out();
+        true
+    }
+
+    fn tell(&mut self, event: Event<'_>) {
+        let now = self.parts.time.now();
+        self.parts.logic.handle(now, event, &mut self.out);
+        self.carry_out();
+    }
+
+    // ---- Actions ----
+
+    /// Carries out all actions of the last call, in order. What their slots name is gone at the
+    /// next call, so everything is copied out here.
+    fn carry_out(&mut self) {
+        for at in 0..MAX_ACTIONS {
+            let Some(action) = self.out.iter().nth(at) else {
+                break;
+            };
+            self.act(action);
+        }
+        self.out.clear();
+        let lost = self.out.lost();
+        if lost != self.actions_lost {
+            self.actions_lost = lost;
+            self.log(LogLine::ActionsLost(lost));
+        }
+    }
+
+    fn act(&mut self, action: Action) {
+        let now = self.parts.time.now();
+        let Parts {
+            logic,
+            apps,
+            radio,
+            saver,
+            console,
+            ..
+        } = &mut self.parts;
+        match action {
+            Action::Transmit {
+                token,
+                slot,
+                access,
+                ..
+            } => self.transmit(token, slot, access),
+            Action::Configure { config, .. } => radio.configure(config),
+            Action::Persist { token, key, class } => {
+                if self.opening && key == RecordKey::ClockMark {
+                    self.clock_mark = Some(token);
+                }
+                let meta = match key {
+                    RecordKey::ContactMeta(_) => match logic.record(key) {
+                        RecordRef::ContactMeta(meta) => meta,
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Err(error) = saver.request(now, token, key, class, meta.as_ref()) {
+                    self.add_later(Later::NotSaved(token, error));
+                }
+            }
+            Action::CommandReply(slot) => {
+                let reply = logic.reply(slot);
+                match (reply.to, apps) {
+                    (Origin::Application, Some(apps)) => apps.reply(reply),
+                    (Origin::Application, None) => {}
+                    // Replies to the mesh are packets, and do not come here.
+                    _ => console.put_reply(&reply),
+                }
+            }
+            Action::System(request) => match request {
+                SystemRequest::Reboot { reason, after } => self.leave(Way::Restart(reason), after),
+                SystemRequest::PowerOff => self.leave(Way::PowerOff, Duration::ZERO),
+                // The core has lowered its mark, and has asked for the save.
+                SystemRequest::ClockReset => {}
+            },
+            Action::Note(note) => self.log(LogLine::Note(note)),
+            Action::Ask { question, about } => self.ask(question, about),
+            Action::Deliver(slot) => {
+                if let Some(apps) = apps {
+                    apps.deliver(logic.delivery(slot));
+                }
+            }
+            Action::Outcome { token, outcome } => {
+                if let Some(apps) = apps {
+                    let reply = match outcome {
+                        Outcome::Replied(slot) => Some(logic.delivery(slot)),
+                        _ => None,
+                    };
+                    apps.outcome(token, outcome, reply);
+                }
+            }
+            Action::Changed(area) => {
+                if let Some(apps) = apps {
+                    apps.changed(area);
+                }
+            }
+            Action::Edited { token, result } => {
+                if let Some(apps) = apps {
+                    apps.edited(token, result);
+                }
+            }
+        }
+    }
+
+    fn transmit(&mut self, token: TxToken, slot: TxSlot, access: Access) {
+        let is_leaving = self
+            .leaving
+            .as_ref()
+            .is_some_and(|leaving| leaving.until.is_some());
+        if !self.parts.may_transmit {
+            self.add_later(Later::TxFailed(token));
+        } else if is_leaving {
+            self.add_later(Later::TxBusy(token));
+        } else {
+            let frame = self.parts.logic.frame(slot);
+            if self.parts.radio.transmit(token, frame, access).is_ok() {
+                self.sending = true;
+            } else {
+                self.add_later(Later::TxFailed(token));
+            }
+        }
+    }
+
+    fn ask(&mut self, question: QuestionId, about: Question) {
+        let is_taken = match about {
+            Question::FactoryReset if self.erasing.is_none() => {
+                self.parts.saver.request_reset(ResetForm::Everything);
+                self.erasing = Some(question);
+                true
+            }
+            Question::SetSensor(slot) => {
+                let Parts { logic, apps, .. } = &mut self.parts;
+                let text = logic.reply(slot).text;
+                apps.as_mut()
+                    .is_some_and(|apps| apps.set_sensor(question, text))
+            }
+            // Crashes and events are not written down yet.
+            Question::FactoryReset | Question::Crash | Question::ClearCrash | Question::Events => {
+                false
+            }
+        };
+        if !is_taken {
+            self.add_later(Later::Answer(question, Err(())));
+        }
+    }
+
+    fn add_later(&mut self, later: Later) {
+        // It has room for everything that one call can ask for, and is empty before each call.
+        let added = self.later.push_back(later);
+        debug_assert!(added.is_ok(), "more answers than actions");
+    }
+
+    // ---- Storage ----
+
+    fn notice(&mut self, notice: Notice) {
+        match notice {
+            Notice::Persisted { token, result } => {
+                self.tell(Event::Persisted { token, result });
+                self.open_for_apps(token);
+            }
+            Notice::Wanted(key) => {
+                let Parts {
+                    logic,
+                    saver,
+                    starts,
+                    ..
+                } = &self.parts;
+                match key {
+                    Key::Core(record) => saver.supply(key, Value::Core(logic.record(record))),
+                    Key::Boot => saver.supply(key, Value::Boot(starts)),
+                    // Nothing asks for these to be saved yet.
+                    _ => {}
+                }
+            }
+            Notice::Reset(result) => {
+                self.log(LogLine::FactoryReset(result));
+                if let Some(question) = self.erasing.take() {
+                    let text = result.map(|()| "File system erase: OK").map_err(|_| ());
+                    self.add_later(Later::Answer(question, text));
+                }
+                if result != Err(ResetError::Unreadable) {
+                    self.leave(Way::Restart(RebootReason::Command), RESET_PAUSE);
+                }
+            }
+        }
+    }
+
+    fn open_for_apps(&mut self, saved: PersistToken) {
+        if self.clock_mark == Some(saved) {
+            self.clock_mark = None;
+        }
+    }
+
+    // ---- Regular checks ----
+
+    /// Once a second: reports to the watchdog, and looks at what nobody announces.
+    fn look_around(&mut self) {
+        let now = self.parts.time.now();
+        if now < self.look_at {
+            return;
+        }
+        self.look_at = now + HEARTBEAT;
+        self.keeper.mesh_runs();
+        if self.parts.radio.take_heartbeat() {
+            self.keeper.radio_runs();
+        }
+        if self.keeper.is_due(self.parts.beats) {
+            self.parts.platform.feed_watchdog();
+        }
+
+        let radio = self.parts.radio.report();
+        let repairs = radio
+            .counters
+            .restarts
+            .saturating_add(radio.counters.resets);
+        if self.reboots.repairs(now, repairs) {
+            self.keep_reboots(None);
+        }
+
+        let facts = Facts {
+            radio,
+            storage_fault: self.parts.saver.fault(),
+            given_up: self.parts.saver.given_up(),
+            radio_reboots: self.reboots.count(),
+        };
+        let before = core::mem::replace(&mut self.facts, facts);
+        if facts.storage_fault != before.storage_fault {
+            self.log(LogLine::StorageFault(facts.storage_fault));
+        }
+        if facts.given_up != before.given_up {
+            self.log(LogLine::RecordsGivenUp(facts.given_up));
+        }
+        let board = BoardState {
+            radio_faults: radio.counters.faults,
+            radio_resets: radio.counters.resets,
+            storage_fault: facts.storage_fault.is_some(),
+            ..self.parts.board.state()
+        };
+        if board != self.board {
+            self.board = board;
+            self.board_changed = true;
+        }
+    }
+
+    fn watch_radio(&mut self, state: amigo_radio::RadioState) {
+        let now = self.parts.time.now();
+        if self.reboots.state(now, state) {
+            self.keep_reboots(None);
+        }
+    }
+
+    fn radio_gave_up(&mut self) {
+        let reboot = self.reboots.ask();
+        self.log(LogLine::RadioGaveUp { reboot });
+        if reboot {
+            self.keep_reboots(None);
+            self.leave(Way::Restart(RebootReason::Radio), Duration::ZERO);
+        } else {
+            self.parts.radio.refuse_reboot();
+        }
+    }
+
+    fn keep_reboots(&mut self, planned: Option<RebootReason>) {
+        self.parts.platform.keep(Kept {
+            radio_reboots: self.reboots.count(),
+            planned,
+        });
+    }
+
+    fn log(&mut self, line: LogLine<'_>) {
+        let now = self.parts.time.now();
+        self.parts.platform.log(now, line);
+    }
+
+    // ---- Restarting ----
+
+    /// Plans to restart or to go off. The earliest plan counts.
+    fn leave(&mut self, way: Way, after: Duration) {
+        let at = self.parts.time.now() + after;
+        let is_first = self
+            .leaving
+            .as_ref()
+            .is_none_or(|leaving| leaving.until.is_none() && at < leaving.at);
+        if is_first {
+            self.leaving = Some(Leaving {
+                way,
+                at,
+                until: None,
+            });
+        }
+    }
+
+    /// Once it is time: lets the last transmission end, saves everything, and goes.
+    fn leave_if_ready(&mut self) {
+        let now = self.parts.time.now();
+        let Some(leaving) = &mut self.leaving else {
+            return;
+        };
+        if now < leaving.at {
+            return;
+        }
+        let Some(until) = leaving.until else {
+            leaving.until = Some(now + RESTART_LIMIT);
+            self.parts.saver.flush(now);
+            if let Some(apps) = &mut self.parts.apps {
+                apps.closing();
+            }
+            return;
+        };
+        let way = leaving.way;
+        let is_done = !self.sending && self.parts.saver.flushed() != Flushed::NotYet;
+        if self.gone || (!is_done && now < until) {
+            return;
+        }
+        self.gone = true;
+        match way {
+            Way::Restart(reason) => {
+                self.log(LogLine::Restarting(reason));
+                self.keep_reboots(Some(reason));
+                self.parts.platform.restart();
+            }
+            Way::PowerOff => {
+                self.log(LogLine::PoweringOff);
+                self.parts.platform.power_off();
+            }
+        }
+    }
+}
+
+/// Runs the loop, and beside it the task that writes to flash.
+pub(crate) async fn run_with_storage<
+    L,
+    A,
+    F,
+    E,
+    T,
+    P,
+    const CONTACTS: usize,
+    const CONTACT_KEYS: usize,
+>(
+    mut task: MeshTask<'_, L, A, F, T, P, CONTACTS, CONTACT_KEYS>,
+) -> !
+where
+    L: Logic,
+    A: Apps<L>,
+    F: MultiwriteNorFlash<Error = FlashError<E>>,
+    T: Time + Clone,
+    P: Platform,
+{
+    let (saver, time) = (task.parts.saver, task.parts.time.clone());
+    match select(task.run(), saver.run(&time)).await {
+        embassy_futures::select::Either::First(never) => never,
+        embassy_futures::select::Either::Second(never) => never,
+    }
+}
