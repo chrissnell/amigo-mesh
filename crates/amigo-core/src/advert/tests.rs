@@ -19,8 +19,6 @@ use crate::types::{
 };
 use crate::{advert, change, sched};
 
-pub(crate) mod send;
-
 const SECOND: Duration = Duration::from_secs(1);
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -343,6 +341,22 @@ fn first_advert_sixteen_seconds_after_start() {
         let mut node = profile(kind);
         assert_eq!(run(&mut node, MINUTE), expected, "{kind:?}");
     }
+}
+
+/// It is made when it is sent, so a name that is set in time is in it.
+#[test]
+fn first_advert_has_the_newest_name() {
+    let mut node = profile(Profile::Repeater);
+    node.now += SECOND * 5;
+    set(&mut node, SettingOf::Name(IdentitySlot::Relay, "Hill"));
+    node.now += START_DELAY;
+    node.with(on_timer);
+    let (slot, scope) = queued(&mut node)[0];
+    assert_eq!(scope, Scope::ZeroHop);
+    let bytes = bytes_in(&mut node, slot);
+    let packet = Packet::parse(&bytes).unwrap();
+    let advert = Advert::parse(packet.payload).unwrap();
+    assert_eq!(advert.data().unwrap().name_str(), Some("Hill"));
 }
 
 /// `simple_repeater/MyMesh.cpp:1432-1444`

@@ -16,7 +16,7 @@ use crate::types::{
     EpochSecs, IdentitySlot, InboxKind, InboxRow, InboxSender, InboxState, RxSlot, SendToken,
     ShortBytes, Trust, TxExpects, TxOwner, TxSlot, Uptime,
 };
-use crate::{reply, roles, timing};
+use crate::{reply, roles, send, timing};
 
 /// How long answers to a search are accepted (`simple_repeater/MyMesh.cpp:988`).
 const SEARCH_TIME: Duration = Duration::from_secs(60);
@@ -240,6 +240,9 @@ fn try_send(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>) -> Result<(), Fail
     let Body::Discover { types } = request.body else {
         return Err(FailReason::NotAllowed);
     };
+    if send::in_use(ctx, request.token) {
+        return Err(FailReason::Duplicate);
+    }
     let is_near = matches!(
         request.options.route,
         RouteChoice::Auto | RouteChoice::ZeroHop
