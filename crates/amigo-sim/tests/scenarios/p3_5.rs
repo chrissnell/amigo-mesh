@@ -576,3 +576,84 @@ fn invented_nodes() {
     );
     w.finish();
 }
+
+// ---- With the contents of deliveries ----
+
+/// Five answers to one search are five deliveries, and so are those to the next one.
+#[test]
+fn our_search_with_many_answers() {
+    for mix in MIXES {
+        let w = &mut World::new(10);
+        add_relays(w, mix, 5);
+        let ours = w.add("Ours", (0, 0), CoreNode::companion());
+        w.run_for(secs(60));
+        results(w, ours);
+        let mut all = 0;
+        // Before the repeaters send their next adverts.
+        for token in 1..=3 {
+            w.take_sent();
+            let types = 1 << NodeType::REPEATER.bits();
+            ask(
+                w,
+                ours,
+                token,
+                IdentitySlot::Endpoint,
+                Body::Discover { types },
+            );
+            w.run_for(secs(18));
+            assert_eq!(answers_sent(w).len(), 5, "{mix}");
+            let (delivered, ended) = results(w, ours);
+            assert_eq!(ended, [(token, "Sent".to_owned())]);
+            all += delivered.len();
+        }
+        // Some collide.
+        assert!((10..=15).contains(&all), "{mix}: {all} of 15");
+        w.finish();
+    }
+}
+
+/// The signal at each hop is delivered, for each of two traces.
+#[test]
+fn our_trace_delivers_the_signals() {
+    for mix in MIXES {
+        let w = &mut World::new(11);
+        let ours = w.add("Ours", (0, 0), CoreNode::companion());
+        let line = TraceLine::new(w, mix, ours);
+        w.run_for(secs(40));
+        let route = line.route(w, mix);
+        results(w, ours);
+        for token in 1..=2 {
+            w.take_sent();
+            let hash_size = TraceHashSize::One;
+            let trace = Body::Trace {
+                route: &route,
+                hash_size,
+            };
+            ask(w, ours, token, IdentitySlot::Endpoint, trace);
+            w.run_for(secs(20));
+            let signals = line.signals(w);
+            let (delivered, ended) = results(w, ours);
+            let [Said::Delivered { text, .. }] = &delivered[..] else {
+                panic!("{delivered:?}");
+            };
+            assert_eq!(*text, signals, "{mix}");
+            assert_eq!(ended, [(token, "Replied".to_owned())]);
+        }
+        w.finish();
+    }
+}
+
+/// A sensor keeps no new contacts by default, and tells its application of each advert.
+#[test]
+fn adverts_reach_the_application() {
+    for mix in [MIXES[0], MIXES[2]] {
+        let w = &mut World::new(12);
+        add_relays(w, mix, 3);
+        // Its own first advert must not hide one of theirs.
+        let ours = w.add_later(secs(2), "Ours", (0, 0), CoreNode::new(Profile::Sensor));
+        w.run_for(secs(60));
+        assert!(our_contacts(w, ours).is_empty());
+        assert_eq!(results(w, ours).0.len(), 3, "{mix}");
+        w.finish();
+    }
+}
