@@ -537,7 +537,7 @@ fn retry_repeats_reply() {
     pair.reply(to, b"42");
     pair.run_secs(1);
     let answer = (T, Status::Reply, b"42".to_vec(), false);
-    assert_eq!(pair.answers(1), [answer.clone()]);
+    assert_eq!(pair.answers(1), core::slice::from_ref(&answer));
     again(&mut pair, 2);
     assert_eq!(pair.answers(1), [answer]);
     assert_eq!(pair.got(), []);

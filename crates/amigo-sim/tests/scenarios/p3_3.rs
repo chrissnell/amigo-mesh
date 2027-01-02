@@ -269,16 +269,16 @@ fn unknown_type_stock_silent() {
     const LOGIN: u8 = 7;
     const REQUEST: u8 = 0;
     const TELEMETRY: u8 = 3;
-    let programs: [(&str, fn(Version) -> Stock); 3] = [
-        ("Repeater", Stock::repeater),
-        ("Sensor", Stock::sensor),
-        ("Companion", Stock::companion),
+    let programs = [
+        ("Repeater", Stock::repeater(V)),
+        ("Sensor", Stock::sensor(V)),
+        ("Companion", Stock::companion(V)),
     ];
     let functions = Functions::open(V).unwrap();
     let ours = functions.key_pair(&[9; 32]);
     for (name, program) in programs {
         let w = &mut World::new(1);
-        let stock = w.add(name, (0, 0), program(V));
+        let stock = w.add(name, (0, 0), program);
         let us = w.add("Ours", (0, 0), Raw(0));
         let key = key_of(w, stock);
         w.run_for(secs(60));

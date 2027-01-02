@@ -314,7 +314,7 @@ fn old_numbers_are_not_carried_out() {
         let mut plain = signed(&pair, &old);
         if tag == T {
             // Otherwise it would be a repeat of the first.
-            pair.nodes[1].with(|ctx| crate::app::tests::forget_answers(ctx));
+            pair.nodes[1].with(crate::app::tests::forget_answers);
         }
         envelope::set_attempt(&mut plain, 1);
         pair.forge(PayloadType::Req, &plain);
