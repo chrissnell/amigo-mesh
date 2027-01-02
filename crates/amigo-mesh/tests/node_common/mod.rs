@@ -27,7 +27,7 @@ use amigo_mesh::storage::driver::Simulated;
 use amigo_mesh::storage::saver::{Partitions, SeedableRng};
 use amigo_mesh::watchdog::TIMEOUT;
 use amigo_radio::mock::{Call, CallKind, ManualClock, MockControl, MockRadio};
-use amigo_radio::{Clock, Dbm, Duration, Hertz, Instant, LoraParams, RadioConfig};
+use amigo_radio::{Clock, Dbm, Duration, Frame, Hertz, Instant, LoraParams, RadioConfig};
 
 use crate::storage_common::Shared;
 use crate::storage_common::node::{
@@ -320,6 +320,8 @@ pub struct AppState {
     pub requests: Vec<Event<'static>>,
     pub seen: Vec<String>,
     pub looks: u32,
+    /// The raw feed: `heard` or `sent`, the bytes, and the time on air.
+    pub frames: Vec<(String, Vec<u8>, Duration)>,
     pub facts: Facts,
     waker: Option<Waker>,
 }
@@ -341,6 +343,11 @@ impl TestApps {
 
     pub fn take_seen(&self) -> Vec<String> {
         std::mem::take(&mut self.0.borrow_mut().seen)
+    }
+
+    fn see_frame(&self, what: &str, frame: &[u8], airtime: Duration) {
+        let mut state = self.0.borrow_mut();
+        state.frames.push((what.into(), frame.into(), airtime));
     }
 
     fn see(&self, what: String) {
@@ -379,6 +386,14 @@ impl<L> Apps<L> for TestApps {
     fn next(&mut self) -> Option<Event<'_>> {
         let mut state = self.0.borrow_mut();
         (!state.requests.is_empty()).then(|| state.requests.remove(0))
+    }
+
+    fn heard(&mut self, frame: &Frame, airtime: Duration, _: Instant) {
+        self.see_frame("heard", frame.bytes(), airtime);
+    }
+
+    fn sent(&mut self, frame: &[u8], airtime: Duration, _: Instant) {
+        self.see_frame("sent", frame, airtime);
     }
 
     fn deliver(&mut self, message: Delivery<'_>) {
