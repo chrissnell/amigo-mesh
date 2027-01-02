@@ -11,11 +11,8 @@ use crate::core::{Ctx, Handled, Peer, Rx};
 use crate::crypto::ack_code;
 use crate::event::Area;
 use crate::path;
-#[cfg(not(test))]
 use crate::reply;
 use crate::send;
-#[cfg(test)]
-use crate::send::tests::reply;
 use crate::timing::ack_copies;
 use crate::types::{PeerId, TxExpects, TxOwner};
 

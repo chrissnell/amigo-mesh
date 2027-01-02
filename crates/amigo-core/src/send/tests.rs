@@ -10,15 +10,15 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::config::CodeChannel;
-use crate::core::tests::{Node, boot};
+use crate::core::tests::{Node, add_contact, boot, relaying};
+use crate::crypto::seal;
 use crate::event::{Action, Event, RegionEdit};
+use crate::settings::LegalLimit;
 use crate::types::{
     ChannelKeyLen, ContactEntry, ContactId, EpochSecs, Link, PersistOwner, PersistToken, RegionId,
     ShortStr, TxToken,
 };
 use crate::{IdentityKeys, ack};
-
-pub(crate) mod reply;
 
 pub(crate) const TOKEN: SendToken = SendToken(1);
 pub(crate) const CONTACT: PublicKey = PublicKey([0xC0; 32]);
@@ -141,24 +141,27 @@ fn row(node: &mut Node) -> (TxSlot, TxRow) {
     (*slot, row.clone())
 }
 
-fn on_air(node: &mut Node, slot: TxSlot) {
-    let give_up = node.now + Duration::from_secs(10);
-    let state = TxState::Transmitting {
-        token: TxToken(1),
-        give_up,
-    };
-    node.with(|ctx| ctx.tx.rows.get_mut(slot).unwrap().state = state);
+/// Waits until a packet goes on air.
+fn start(node: &mut Node) -> TxToken {
+    for _ in 0..100 {
+        let actions = node.handle(Event::Tick);
+        if let Some((token, _)) = node.transmitted(&actions) {
+            return token;
+        }
+        node.now = node.now.max(node.core.next_deadline().unwrap());
+    }
+    panic!("nothing is sent");
 }
 
-fn result(node: &mut Node, slot: TxSlot, result: TxResult) -> Vec<Outcome> {
-    outcomes(&node.with(|ctx| on_tx_result(ctx, slot, result)).1)
+fn result(node: &mut Node, result: Event<'_>) -> Vec<Outcome> {
+    node.now += Duration::from_millis(100);
+    outcomes(&node.handle(result))
 }
 
-/// Sends the packet of the only row.
+/// Sends the only packet.
 fn transmit(node: &mut Node) -> Vec<Outcome> {
-    let slot = row(node).0;
-    on_air(node, slot);
-    result(node, slot, TxResult::Done)
+    let token = start(node);
+    result(node, Event::TxDone(token))
 }
 
 fn deadline(node: &mut Node) -> Option<Instant> {
@@ -357,15 +360,14 @@ fn failure_of_radio_counts_as_attempt() {
     let (mut node, _) = node();
     send(&mut node, &request(HELLO));
     for left in [2, 1] {
-        let (slot, before) = row(&mut node);
+        let before = row(&mut node).1;
         assert_eq!(before.attempts_left, left);
-        on_air(&mut node, slot);
-        assert!(result(&mut node, slot, TxResult::Failed).is_empty());
+        let token = start(&mut node);
+        assert!(result(&mut node, Event::TxFailed(token)).is_empty());
         wait(&mut node);
     }
-    let slot = row(&mut node).0;
-    on_air(&mut node, slot);
-    let outcome = result(&mut node, slot, TxResult::Failed);
+    let token = start(&mut node);
+    let outcome = result(&mut node, Event::TxFailed(token));
     assert_eq!(outcome, failed(FailReason::RadioFailed));
 }
 
@@ -413,8 +415,8 @@ fn ack_while_retry_on_air() {
     send(&mut node, &request(HELLO));
     transmit(&mut node);
     wait(&mut node);
-    let (slot, on_its_way) = row(&mut node);
-    on_air(&mut node, slot);
+    let on_its_way = row(&mut node).1;
+    let token = start(&mut node);
     let (handled, outcome) = confirmed(&mut node, &rx(false, path(&[])), on_its_way.acks[0]);
     assert_eq!((handled, outcome), (Handled::Yes, vec![Outcome::Delivered]));
     // The radio still has the packet, so its result has to find the row.
@@ -422,7 +424,7 @@ fn ack_while_retry_on_air() {
     assert_eq!(row.owner, TxOwner::Reply);
     assert!(matches!(row.state, TxState::Transmitting { .. }));
     assert_eq!(deadline(&mut node), None);
-    assert!(result(&mut node, slot, TxResult::Done).is_empty());
+    assert!(result(&mut node, Event::TxDone(token)).is_empty());
 }
 
 #[test]
@@ -833,10 +835,11 @@ fn cancel_every_state() {
         }
         request.options.confirm = state != 4;
         send(&mut node, &request);
-        let slot = row(&mut node).0;
         match state {
             0 | 1 => {}
-            2 => on_air(&mut node, slot),
+            2 => {
+                start(&mut node);
+            }
             _ => assert!(transmit(&mut node).is_empty()),
         }
         let actions = node.with(|ctx| on_cancel(ctx, TOKEN)).1;
@@ -936,98 +939,284 @@ enum Step {
         confirm: bool,
         deadline: Option<u8>,
     },
-    /// The packet of this row goes on air.
-    Start(u8),
-    /// The radio is done with the one on air: sent, failed, or thrown out.
-    Result(u8, u8),
-    /// An acknowledgement or answer for this row, to one of its attempts.
-    Answer(u8, u8, bool),
+    /// What the radio says about the packet on air.
+    Radio(Said),
+    /// The contact answers one of our packets, one of its attempts, by a flood or not, and with a
+    /// path or not.
+    Answer(u8, u8, bool, bool),
+    /// A relay repeats a packet that we have sent.
     Echo(u8),
     Cancel(u8),
     Wait(u16),
+    Work,
     Path(Option<u8>),
-    Radio(bool),
+    RadioWorks(bool),
     Power(bool),
     /// The contact goes, or comes back.
     Contact(bool),
     Secret(bool),
-    /// A row for somebody else, which takes room.
-    Other,
-    Free(u8),
+    /// A packet to relay, which takes room.
+    Foreign,
+    /// The inbox is full, or empty.
+    Inbox(bool),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Said {
+    Done,
+    Failed,
+    Busy,
+    Nothing,
 }
 
 fn step() -> impl Strategy<Value = Step> {
     let any8 = any::<u8>;
+    let yes = any::<bool>;
     let deadline = prop::option::weighted(0.2, any8());
+    let said = prop_oneof![
+        8 => Just(Said::Done),
+        2 => Just(Said::Failed),
+        2 => Just(Said::Busy),
+        1 => Just(Said::Nothing),
+    ];
     prop_oneof![
-        6 => (0..7_u8, 0..8_u8, 0..6_u8, any::<bool>(), deadline).prop_map(
+        6 => (0..7_u8, 0..8_u8, 0..6_u8, yes(), deadline).prop_map(
             |(body, route, attempts, confirm, deadline)| {
                 Step::Send { body, route, attempts, confirm, deadline }
             }
         ),
-        6 => any8().prop_map(Step::Start),
-        6 => (any8(), 0..8_u8).prop_map(|(row, result)| Step::Result(row, result)),
-        3 => (any8(), 0..4_u8, any::<bool>()).prop_map(|(r, n, f)| Step::Answer(r, n, f)),
+        8 => said.prop_map(Step::Radio),
+        3 => (any8(), 0..4_u8, yes(), yes()).prop_map(|(n, a, f, p)| Step::Answer(n, a, f, p)),
         1 => any8().prop_map(Step::Echo),
         1 => any8().prop_map(Step::Cancel),
-        5 => (0..20_000_u16).prop_map(Step::Wait),
+        6 => (0..20_000_u16).prop_map(Step::Wait),
+        2 => Just(Step::Work),
         1 => prop::option::of(any8()).prop_map(Step::Path),
-        1 => prop::bool::weighted(0.7).prop_map(Step::Radio),
+        1 => prop::bool::weighted(0.7).prop_map(Step::RadioWorks),
         1 => prop::bool::weighted(0.7).prop_map(Step::Power),
         1 => prop::bool::weighted(0.8).prop_map(Step::Contact),
-        1 => any::<bool>().prop_map(Step::Secret),
-        1 => Just(Step::Other),
-        2 => any8().prop_map(Step::Free),
+        1 => yes().prop_map(Step::Secret),
+        2 => Just(Step::Foreign),
+        1 => yes().prop_map(Step::Inbox),
     ]
 }
 
+/// A node with the scheduler and the jobs, and with this test in place of the radio.
 struct Run {
     node: Node,
+    theirs: IdentityKeys,
+    secret: SharedSecret,
     sent: u32,
     ended: BTreeMap<u32, Vec<Outcome>>,
-    hashes: Vec<PacketHash>,
+    on_air: Option<(TxToken, Instant)>,
+    frames: Vec<Vec<u8>>,
+    /// Makes each packet of the others another one.
+    count: u8,
+}
+
+fn frame(packet: &Packet<'_>) -> Vec<u8> {
+    let mut frame = [0; MAX_FRAME];
+    let len = packet.write(&mut frame).unwrap();
+    frame[..len].to_vec()
 }
 
 impl Run {
-    fn take(&mut self, actions: Vec<Action>) {
+    fn new() -> Self {
+        let mut boot = relaying();
+        // It holds back packets for minutes, and has tests of its own.
+        boot.settings.legal_limit = LegalLimit::Off;
+        let mut node = Node::new(boot);
+        let (id, theirs) = add_contact(&mut node, 3);
+        let secret = node.with(|ctx| ctx.contacts.get(id).unwrap().secret.clone());
+        learn(&mut node, id, Some(path(&[1, 2]).into()));
+        Self {
+            node,
+            theirs,
+            secret: secret.0.unwrap(),
+            sent: 0,
+            ended: BTreeMap::new(),
+            on_air: None,
+            frames: vec![],
+            count: 0,
+        }
+    }
+
+    fn take(&mut self, actions: &[Action]) {
+        if let Some((token, frame)) = self.node.transmitted(actions) {
+            if let Some((_, since)) = self.on_air.replace((token, self.node.now)) {
+                // It has given up waiting for the radio.
+                assert!(self.node.now.since(since) > Duration::from_secs(10));
+            }
+            self.frames.push(frame);
+        }
         for action in actions {
             if let Action::Outcome { token, outcome } = action {
-                self.ended.entry(token.0).or_default().push(outcome);
+                self.ended.entry(token.0).or_default().push(*outcome);
             }
         }
     }
 
+    fn event(&mut self, event: Event<'_>) {
+        let actions = self.node.handle(event);
+        self.take(&actions);
+    }
+
     fn with(&mut self, f: impl FnOnce(&mut Ctx<'_, '_>)) {
         let actions = self.node.with(f).1;
-        self.take(actions);
+        self.take(&actions);
     }
 
-    /// One of the rows in a state.
-    fn pick(&mut self, n: u8, is_it: impl Fn(&TxRow) -> bool) -> Option<(TxSlot, TxRow)> {
+    fn work(&mut self) -> bool {
+        let worked = self.node.core.work(self.node.now, &mut self.node.out);
+        let actions: Vec<_> = self.node.out.iter().collect();
+        self.node.out.clear();
+        self.take(&actions);
+        worked
+    }
+
+    /// Lets time pass, with everything that the core wants to do in it.
+    fn wait(&mut self, time: Duration) {
+        let end = self.node.now + time;
+        for _ in 0..1000 {
+            while self.work() {}
+            let Some(due) = self.node.core.next_deadline().filter(|due| *due <= end) else {
+                self.node.now = end;
+                return;
+            };
+            self.node.now = self.node.now.max(due);
+            self.event(Event::Tick);
+        }
+        panic!("it never comes to rest");
+    }
+
+    fn radio(&mut self, said: Said) {
+        let Some((token, _)) = self.on_air.take() else {
+            return;
+        };
+        self.wait(Duration::from_millis(100));
+        match said {
+            Said::Done => self.event(Event::TxDone(token)),
+            Said::Failed => self.event(Event::TxFailed(token)),
+            Said::Busy => self.event(Event::ChannelBusy(token)),
+            Said::Nothing => self.wait(Duration::from_secs(30)),
+        }
+    }
+
+    fn contact(&mut self) -> Option<ContactId> {
+        let key = *self.theirs.public();
+        self.node.with(|ctx| ctx.contacts.find(&key)).0
+    }
+
+    fn hear(&mut self, flood: bool, kind: PayloadType, payload: &[u8]) {
+        let (route, hops) = match flood {
+            true => (Route::Flood, &[6, 7][..]),
+            false => (Route::Direct, &[][..]),
+        };
+        let frame = frame(&Packet::new(route, kind, path(hops), payload).unwrap());
+        let actions = self.node.hear(&frame);
+        self.take(&actions);
+    }
+
+    fn answer(&mut self, n: u8, attempt: u8, flood: bool, with_path: bool) {
         let mut rows = rows(&mut self.node);
-        rows.retain(|(_, row)| is_it(row));
-        let count = rows.len();
-        (count > 0).then(|| rows.swap_remove(usize::from(n) % count))
+        rows.retain(|(_, row)| matches!(row.expects, TxExpects::Ack | TxExpects::Reply));
+        if rows.is_empty() {
+            return;
+        }
+        let row = &rows[usize::from(n) % rows.len()].1;
+        let AckCode([a, b, c, d]) = row.acks[usize::from(attempt)];
+        self.count = self.count.wrapping_add(1);
+        let ack = [a, b, c, d, 0, self.count];
+        let response = [&ack[..4], &[0; 8], &[self.count]].concat();
+        let is_ack = row.expects == TxExpects::Ack;
+        let (kind, data) = match (is_ack, with_path) {
+            (true, false) => {
+                self.hear(flood, PayloadType::Ack, &ack);
+                return;
+            }
+            (false, false) => (
+                PayloadType::Response,
+                PlainBuf::from_slice(&response).unwrap(),
+            ),
+            (_, true) => {
+                let extra = match is_ack {
+                    true => build::PathExtra::Ack(&ack),
+                    false => build::PathExtra::Response(&response),
+                };
+                let data = build::path_return(path(&[self.count]), extra).unwrap();
+                (PayloadType::Path, data)
+            }
+        };
+        let ours = self.node.core.public_key(ENDPOINT).unwrap().node_hash();
+        let mut buffer = PlainBuf::new();
+        let sealed = seal(&self.secret, data.as_slice(), &mut buffer).unwrap();
+        let from = self.theirs.public().node_hash();
+        let packet = Addressed {
+            to: ours,
+            from,
+            sealed,
+        };
+        let payload = packet.to_payload().unwrap();
+        self.hear(flood, kind, payload.as_slice());
     }
 
-    fn finish(&mut self, slot: TxSlot, row: &TxRow, result: TxResult) {
-        self.hashes.push(hash(row));
-        if matches!(row.owner, TxOwner::Send(_)) {
-            self.with(|ctx| on_tx_result(ctx, slot, result));
+    fn echo(&mut self, n: u8) {
+        if self.frames.is_empty() {
+            return;
+        }
+        let sent = self.frames[usize::from(n) % self.frames.len()].clone();
+        let packet = Packet::parse(&sent).unwrap();
+        let mut longer = PathBuf::from(packet.path);
+        let path = if packet.route.is_flood() {
+            longer
+                .push(PublicKey([0xAB; 32]).path_hash(longer.as_ref().hash_size()))
+                .unwrap();
+            longer.as_ref()
         } else {
-            self.with(|ctx| {
-                ctx.tx.rows.take(slot);
-            });
-        }
+            let Some(shorter) = packet.path.without_first() else {
+                return;
+            };
+            shorter
+        };
+        let actions = self.node.hear(&frame(&Packet { path, ..packet }));
+        self.take(&actions);
     }
 
-    fn settle(&mut self) {
-        while let Some(due) = deadline(&mut self.node).filter(|due| *due <= self.node.now) {
-            self.with(on_timer);
-            let next = deadline(&mut self.node);
-            let busy = rows(&mut self.node).len();
-            assert!(next != Some(due) || busy > 0 || due <= self.node.now);
-        }
+    fn send(&mut self, step: (u8, u8, u8, bool, Option<u8>)) {
+        let (body, route, attempts, confirm, deadline) = step;
+        self.sent += 1;
+        let hops = [3, 2, 1];
+        let request = SendRequest {
+            token: SendToken(self.sent),
+            from: ENDPOINT,
+            to: Destination::Contact(*self.theirs.public()),
+            body: match body {
+                0..=2 => HELLO,
+                3 => Body::Command(b"ver"),
+                4 => Body::Request {
+                    kind: 1,
+                    bytes: &[],
+                },
+                5 => Body::Login { password: b"" },
+                _ => Body::Request {
+                    kind: KEEP_ALIVE,
+                    bytes: &[0; 4],
+                },
+            },
+            options: SendOptions {
+                route: match route {
+                    0 => RouteChoice::Flood,
+                    1 => RouteChoice::Direct(path(&hops)),
+                    2 => RouteChoice::ZeroHop,
+                    _ => RouteChoice::Auto,
+                },
+                attempts,
+                confirm,
+                deadline: deadline.map(|time| Duration::from_millis(u64::from(time) * 50)),
+                ..SendOptions::default()
+            },
+        };
+        self.event(Event::Send(request));
     }
 
     fn step(&mut self, step: &Step) {
@@ -1038,167 +1227,104 @@ impl Run {
                 attempts,
                 confirm,
                 deadline,
-            } => {
-                self.sent += 1;
-                let hops = [3, 2, 1];
-                let request = SendRequest {
-                    token: SendToken(self.sent),
-                    from: ENDPOINT,
-                    to: Destination::Contact(CONTACT),
-                    body: match body {
-                        0..=2 => HELLO,
-                        3 => Body::Command(b"ver"),
-                        4 => Body::Request {
-                            kind: 1,
-                            bytes: &[],
-                        },
-                        5 => Body::Login { password: b"" },
-                        _ => Body::Request {
-                            kind: KEEP_ALIVE,
-                            bytes: &[0; 4],
-                        },
-                    },
-                    options: SendOptions {
-                        route: match route {
-                            0 => RouteChoice::Flood,
-                            1 => RouteChoice::Direct(path(&hops)),
-                            2 => RouteChoice::ZeroHop,
-                            _ => RouteChoice::Auto,
-                        },
-                        attempts,
-                        confirm,
-                        deadline: deadline.map(|time| Duration::from_millis(u64::from(time) * 50)),
-                        ..SendOptions::default()
-                    },
-                };
-                self.with(|ctx| on_send(ctx, &request));
-            }
-            Step::Start(n) => {
-                let waits = |row: &TxRow| matches!(row.state, TxState::Waiting { .. });
-                if let Some((slot, _)) = self.pick(n, waits) {
-                    on_air(&mut self.node, slot);
-                }
-            }
-            Step::Result(n, result) => {
-                let on_air = |row: &TxRow| matches!(row.state, TxState::Transmitting { .. });
-                let waits = |row: &TxRow| matches!(row.state, TxState::Waiting { .. });
-                if result == 0 {
-                    if let Some((slot, row)) = self.pick(n, waits) {
-                        let dropped = TxResult::Dropped(FailReason::AirtimeLimit);
-                        self.finish(slot, &row, dropped);
-                    }
-                } else if let Some((slot, row)) = self.pick(n, on_air) {
-                    let result = match result {
-                        1 | 2 => TxResult::Failed,
-                        _ => TxResult::Done,
-                    };
-                    self.finish(slot, &row, result);
-                }
-            }
-            Step::Answer(n, attempt, flood) => {
-                let Some((_, row)) = self.pick(n, |row| row.expects != TxExpects::Nothing) else {
-                    return;
-                };
-                let code = row.acks[usize::from(attempt)];
-                let hops = [6, 7];
-                let rx = rx(flood, path(&hops));
-                if row.expects == TxExpects::Ack {
-                    self.with(|ctx| {
-                        let _ = ack::on_ack(ctx, &rx, code);
-                    });
-                } else if let Some(contact) = self.node.with(|ctx| ctx.contacts.find(&CONTACT)).0 {
-                    let data = [&code.0[..], &[0; 9]].concat();
-                    self.with(|ctx| {
-                        let _ = on_response(ctx, &rx, &peer(contact), &data);
-                        if attempt % 2 == 1 {
-                            keep_inbox(ctx);
-                        }
-                    });
-                }
-            }
-            Step::Echo(n) => {
-                if self.hashes.is_empty() {
-                    return;
-                }
-                let hops = [1];
-                let mut rx = rx(n % 2 == 0, path(&hops));
-                rx.hash = self.hashes[usize::from(n) % self.hashes.len()];
-                self.with(|ctx| on_echo(ctx, &rx));
-            }
+            } => self.send((body, route, attempts, confirm, deadline)),
+            Step::Radio(said) => self.radio(said),
+            Step::Answer(n, attempt, flood, path) => self.answer(n, attempt, flood, path),
+            Step::Echo(n) => self.echo(n),
             Step::Cancel(n) => {
                 let token = SendToken(u32::from(n) % (self.sent + 1));
-                self.with(|ctx| on_cancel(ctx, token));
+                self.event(Event::Cancel(token));
             }
-            Step::Wait(time) => {
-                self.node.now += Duration::from_millis(time.into());
-                self.settle();
+            Step::Wait(time) => self.wait(Duration::from_millis(time.into())),
+            Step::Work => {
+                self.work();
             }
-            Step::Path(hop) => self.with(|ctx| {
-                if let Some(id) = ctx.contacts.find(&CONTACT) {
-                    let path = hop.map(|hop| path(&[hop]).into());
-                    ctx.contacts.get_mut(id).unwrap().path = path;
+            Step::Path(hop) => {
+                if let Some(id) = self.contact() {
+                    learn(&mut self.node, id, hop.map(|hop| path(&[hop]).into()));
                 }
-            }),
-            Step::Radio(works) => {
-                let state = match works {
-                    true => RadioState::Starting,
-                    false => RadioState::Failed,
-                };
-                let actions = self.node.handle(Event::RadioState(state));
-                self.take(actions);
             }
-            Step::Power(enough) => {
-                let state = if enough {
-                    PowerState::Normal
-                } else {
-                    ON_BATTERY
-                };
-                let actions = self.node.handle(Event::Power(state));
-                self.take(actions);
-            }
-            Step::Contact(there) => self.with(|ctx| {
-                let known = ctx.contacts.find(&CONTACT);
-                match known {
-                    Some(id) if !there => {
-                        ctx.contacts.remove(id);
-                    }
-                    None if there => {
-                        let mut contact = ContactEntry::new(CONTACT, NodeType::CHAT, EpochSecs(0));
-                        contact.secret = Some(SECRET);
-                        ctx.contacts.insert(contact).unwrap();
-                    }
-                    _ => {}
+            Step::RadioWorks(works) => self.event(Event::RadioState(match works {
+                true => RadioState::Starting,
+                false => RadioState::Failed,
+            })),
+            Step::Power(enough) => self.event(Event::Power(match enough {
+                true => PowerState::Normal,
+                false => ON_BATTERY,
+            })),
+            Step::Contact(there) => match self.contact() {
+                Some(id) if !there => self.with(|ctx| {
+                    ctx.contacts.remove(id);
+                }),
+                None if there => {
+                    add_contact(&mut self.node, 3);
                 }
-            }),
+                _ => {}
+            },
             Step::Secret(known) => {
-                let preparing = |row: &TxRow| matches!(row.state, TxState::Preparing { .. });
-                self.with(|ctx| {
-                    if let Some(id) = ctx.contacts.find(&CONTACT) {
-                        ctx.contacts.get_mut(id).unwrap().secret = known.then_some(SECRET);
-                    }
-                });
-                if let Some((slot, _)) = self.pick(0, preparing) {
-                    self.with(|ctx| on_secret(ctx, slot, Err(NoSecret::BadKey)));
+                let secret = known.then(|| self.secret.clone());
+                if let Some(id) = self.contact() {
+                    change(&mut self.node, id, |contact| contact.secret = secret);
                 }
             }
-            Step::Other => self.with(|ctx| {
-                let sending = reply::Sending {
-                    owner: TxOwner::Relay,
-                    way: reply::Way::ZeroHop,
-                    delay: Duration::ZERO,
-                    expects: TxExpects::Nothing,
-                    sign: false,
-                };
-                let _ = reply::plain(ctx, PayloadType::Ack, &[1, 2, 3, 4], &sending);
-            }),
-            Step::Free(n) => self.with(|ctx| {
-                let slot = ctx.inbox.slot(n % 2);
-                if let Some(slot) = slot {
-                    ctx.inbox.take(slot);
+            Step::Foreign => {
+                self.count = self.count.wrapping_add(1);
+                self.hear(true, PayloadType::Ack, &[9, 9, 9, self.count]);
+            }
+            Step::Inbox(full) => self.with(|ctx| {
+                for index in 0..2 {
+                    if let Some(slot) = ctx.inbox.slot(index) {
+                        ctx.inbox.take(slot);
+                    }
+                    if full {
+                        ctx.inbox.put(index, unsaved()).unwrap();
+                    }
                 }
             }),
         }
-        self.settle();
+    }
+
+    /// Everything that is left is sent, and nobody answers.
+    fn finish(&mut self) {
+        for _ in 0..1000 {
+            self.radio(Said::Done);
+            if rows(&mut self.node).is_empty() && deadline(&mut self.node).is_none() {
+                return;
+            }
+            if self.on_air.is_none() {
+                while self.work() {}
+                let due = self.node.core.next_deadline().expect("something is left");
+                self.node.now = self.node.now.max(due);
+                self.event(Event::Tick);
+            }
+        }
+        panic!("{:?}", rows(&mut self.node));
+    }
+}
+
+/// A message that the next call does not free.
+fn unsaved() -> InboxRow {
+    InboxRow {
+        state: InboxState::Saving(PersistToken {
+            owner: PersistOwner::Contacts,
+            number: 0,
+        }),
+        identity: ENDPOINT,
+        link: Some(Link::LORA),
+        trust: Trust::Contact,
+        from: InboxSender::Peer(PeerId::Own(IdentitySlot::Relay)),
+        channel: None,
+        kind: InboxKind::Response { more: false },
+        sent_at: None,
+        tag: 0,
+        snr: Db(0),
+        rssi: Dbm::from_whole(0),
+        hops: 0,
+        flooded: false,
+        admin_session: false,
+        reply: None,
+        name_len: 0,
+        data: ShortBytes::new(&[]).unwrap(),
     }
 }
 
@@ -1211,33 +1337,12 @@ proptest! {
 
     #[test]
     fn one_outcome_property(steps in prop::collection::vec(step(), 1..60)) {
-        let mut run = Run {
-            node: node_with_path().0,
-            sent: 0,
-            ended: BTreeMap::new(),
-            hashes: vec![],
-        };
+        let mut run = Run::new();
         for step in &steps {
             run.step(step);
             prop_assert!(run.ended.values().all(|outcomes| outcomes.len() == 1), "{:?}", run.ended);
         }
-        // Everything that is left is sent, and nobody answers.
-        for _ in 0..200 {
-            let Some((slot, row)) = run.pick(0, |row| !matches!(row.state, TxState::AwaitingAck { .. })) else {
-                let Some(due) = deadline(&mut run.node) else {
-                    break;
-                };
-                run.node.now = run.node.now.max(due);
-                run.settle();
-                continue;
-            };
-            if matches!((row.state, row.owner), (TxState::Preparing { .. }, TxOwner::Send(_))) {
-                run.with(|ctx| on_secret(ctx, slot, Err(NoSecret::Gone)));
-            } else {
-                run.finish(slot, &row, TxResult::Done);
-            }
-        }
-        prop_assert!(rows(&mut run.node).is_empty());
+        run.finish();
         let tokens: Vec<u32> = run.ended.keys().copied().collect();
         prop_assert_eq!(tokens, (1..=run.sent).collect::<Vec<_>>());
         prop_assert!(run.ended.values().all(|outcomes| outcomes.len() == 1), "{:?}", run.ended);

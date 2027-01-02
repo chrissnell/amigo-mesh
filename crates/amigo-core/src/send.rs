@@ -27,11 +27,8 @@ use crate::event::{
     Area, Body, Destination, FailReason, Outcome, PowerState, RouteChoice, SendOptions, SendRequest,
 };
 use crate::jobs::NoSecret;
-#[cfg(not(test))]
 use crate::reply;
 use crate::sched::{Outgoing, TxResult};
-#[cfg(test)]
-use crate::send::tests::reply;
 use crate::settings::TextAttempts;
 use crate::timing::{direct_priority, flood_priority};
 use crate::types::{
@@ -273,15 +270,17 @@ pub fn in_use(ctx: &Ctx<'_, '_>, token: SendToken) -> bool {
         || echoes.into_iter().any(|echo| echo.token == token)
 }
 
-/// Whether one more packet may wait for an answer. They may take half of the table, so that there
-/// is always room to relay.
+/// Whether one more packet may wait for an answer or for work with keys. All of them together may
+/// take half of the table, so that there is always room to relay.
+///
+/// [`sched`](crate::sched) goes by the same rule. This asks before a timestamp is used up.
 pub fn has_room(ctx: &Ctx<'_, '_>) -> bool {
-    let waits = |row: &TxRow| {
+    let rows = ctx.tx.rows.values();
+    let waits = |row: &&TxRow| {
         matches!(row.expects, TxExpects::Ack | TxExpects::Reply)
             || matches!(row.state, TxState::Preparing { .. })
     };
-    let waiting = sends(ctx.tx).filter(|(_, row)| waits(row)).count();
-    waiting < ctx.tx.rows.values().len() / 2
+    rows.iter().flatten().filter(waits).count() < rows.len() / 2
 }
 
 /// A message before it is encrypted.
@@ -621,7 +620,7 @@ fn next_attempt(ctx: &mut Ctx<'_, '_>, slot: TxSlot) -> Result<(), FailReason> {
     let row = ctx.tx.rows.get(slot).ok_or(FailReason::QueueFull)?;
     let over = unanswered(row.expects);
     let to = row.peer.ok_or(over)?;
-    let from = crate::reply::sender(ctx, to).ok_or(FailReason::UnknownContact)?;
+    let from = reply::sender(ctx, to).ok_or(FailReason::UnknownContact)?;
     let (attempt, auto_route, region) = (row.attempt + 1, row.auto_route, row.region);
     let same_way = row.priority;
     let packet = Packet::parse(row.bytes.as_slice()).map_err(|_| over)?;

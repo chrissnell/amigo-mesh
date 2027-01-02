@@ -8,10 +8,7 @@ use rand_chacha::rand_core::Rng;
 use crate::config::BootState;
 use crate::core::{Ctx, Peer, Rx};
 use crate::event::{Area, PersistClass, RecordKey};
-#[cfg(not(test))]
 use crate::reply;
-#[cfg(test)]
-use crate::send::tests::reply;
 use crate::types::{ContactId, ContactRow, PeerId, PersistOwner, TxExpects, TxOwner};
 
 /// Before a path is told again (`BaseChatMesh.cpp:401`).
