@@ -1,5 +1,8 @@
 //! Lines for the operator, which wait here until the console prints them.
 
+#[cfg(feature = "esp32s3")]
+mod stack;
+
 use core::cell::RefCell;
 use core::fmt::{self, Write};
 
@@ -130,6 +133,8 @@ pub struct Log {
     config: NodeConfig,
     queue: Mutex<Raw, RefCell<Queue>>,
     added: Signal<Raw, ()>,
+    #[cfg(feature = "esp32s3")]
+    painted: stack::Painted,
 }
 
 /// The fields of [`LogLine::Status`].
@@ -151,6 +156,8 @@ impl Log {
             config,
             queue: Mutex::new(RefCell::new(Queue::EMPTY)),
             added: Signal::new(),
+            #[cfg(feature = "esp32s3")]
+            painted: stack::Painted::new(),
         }
     }
 
@@ -175,6 +182,18 @@ impl Log {
                 let _ = queue.stacks.push((task, bytes));
             }
         });
+    }
+
+    /// One line with what [`set_free_stack`](Self::set_free_stack) was told, from the level
+    /// [`UsbLog::Info`] on.
+    pub fn show_free_stacks(&self, now: Instant) {
+        if !self.shows(UsbLog::Info) {
+            return;
+        }
+        let stacks = self.with(|queue| queue.stacks.clone());
+        if !stacks.is_empty() {
+            self.record(now, format_args!("event=stacks{}", FreeStacks(&stacks)));
+        }
     }
 
     fn shows(&self, level: UsbLog) -> bool {

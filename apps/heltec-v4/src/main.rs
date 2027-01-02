@@ -30,6 +30,7 @@ use amigo_mesh::start::{
 use amigo_mesh::storage::driver::EspFlash;
 use amigo_mesh::storage::layout::{Layout, Partition, TableEntry};
 use amigo_mesh::watchdog::AppBeat;
+use amigo_radio::Clock;
 use battery::Battery;
 use board::{BoardRadio, ChipPeripherals, FrontEndPeripherals, RadioParts};
 use config::Build;
@@ -69,6 +70,9 @@ const CONFIG: NodeConfig = config::node(Build {
 
 /// Checking a signature takes 9 KB of it.
 const MESH_STACK: usize = 48 * 1024;
+/// The first look at the stacks, when the node has done some of everything, and the later ones.
+const STACKS_FIRST: Duration = Duration::from_secs(5 * 60);
+const STACKS_EVERY: Duration = Duration::from_secs(60 * 60);
 const BATTERY_EVERY: Duration = Duration::from_secs(60);
 
 type FlashOfNode = NodeFlash<EspFlash<'static>>;
@@ -140,6 +144,17 @@ async fn run_battery(mut battery: Battery, board: &'static BoardCell) {
             ..BoardState::default()
         });
         Timer::after(BATTERY_EVERY).await;
+    }
+}
+
+/// Looks how much of the stacks was never used. It runs in the thread of the lowest priority, so
+/// everything else goes on meanwhile.
+#[embassy_executor::task]
+async fn run_stacks() {
+    Timer::after(STACKS_FIRST).await;
+    loop {
+        LOG.measure_stacks(EmbassyTime.now());
+        Timer::after(STACKS_EVERY).await;
     }
 }
 
@@ -243,7 +258,7 @@ fn launch(spawner: Spawner, setup: NodeSetup, others: Others) {
         .spawn(or_panic(run_radio(radio)));
     static STACK: ConstStaticCell<Stack<MESH_STACK>> = ConstStaticCell::new(Stack::new());
     static MIDDLE: StaticCell<Executor> = StaticCell::new();
-    ThreadSpawner::from_static(STACK.take())
+    ThreadSpawner::from_static(LOG.watch_stack("mesh", STACK.take()))
         .with_name("mesh")
         .with_priority(1)
         .with_pinned_to(Cpu::ProCpu)
@@ -254,6 +269,7 @@ fn launch(spawner: Spawner, setup: NodeSetup, others: Others) {
         .detach();
     let console = Console::new(port, others.input, others.output, EmbassyTime, &LOG);
     spawner.spawn(or_panic(run_console(console)));
+    spawner.spawn(or_panic(run_stacks()));
 }
 
 #[esp_rtos::main]
@@ -262,6 +278,9 @@ async fn main(spawner: Spawner) {
     // Before anything that could hang, so that an update that does is undone.
     let platform = Esp32S3::new(p.RTC_TIMER, p.LPWR, |now, line| LOG.add(now, &line));
     esp_rtos::start(TimerGroup::new(p.TIMG0).timer0);
+    // Before the large part of the start. The radio has no stack of its own: it interrupts the
+    // others on theirs.
+    LOG.watch_main_stack("main");
 
     let chip = ChipPeripherals {
         spi: p.SPI2,

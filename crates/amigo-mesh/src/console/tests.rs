@@ -771,6 +771,24 @@ fn status_line() {
 }
 
 #[test]
+fn free_stacks_line() {
+    let mut bench = Bench::new();
+    bench.log.set_level(UsbLog::Info);
+    bench.log.show_free_stacks(bench.time.now());
+    bench.settle();
+    assert_eq!(bench.shown(), "", "nothing was measured");
+
+    bench.log.set_free_stack("mesh", 22_576);
+    bench.log.set_free_stack("main", 120_000);
+    bench.log.show_free_stacks(bench.time.now());
+    bench.log.set_level(UsbLog::Warnings);
+    bench.log.show_free_stacks(bench.time.now());
+    bench.settle();
+    let stacks = "free_stack_mesh=22576 free_stack_main=120000";
+    assert_eq!(bench.shown(), format!("@1 0 event=stacks {stacks}\r\n"));
+}
+
+#[test]
 fn start_lines() {
     let mut bench = Bench::new();
     let mut report = StartReport {
