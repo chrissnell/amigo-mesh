@@ -179,11 +179,19 @@ fn to_peer(
     data: &[u8],
     sending: &Sending<'_>,
 ) -> Result<TxSlot, FailReason> {
-    if sender(ctx, to).is_none() || jobs::key(ctx, to).is_none() {
-        return Err(FailReason::UnknownContact);
-    }
+    let key = jobs::key(ctx, to).filter(|_| sender(ctx, to).is_some());
+    let key = key.ok_or(FailReason::UnknownContact)?;
+    // Our other identity can also be a client of this one.
+    let to = own(ctx, key).map_or(to, PeerId::Own);
     let row = draft(ctx, link, Some(to), kind, data, sending)?;
     queue(ctx, row, sending.sign)
+}
+
+/// Our identity with this key. A packet for it never goes on air.
+fn own(ctx: &Ctx<'_, '_>, key: &PublicKey) -> Option<IdentitySlot> {
+    let slot = ctx.cfg.ids().find(key.node_hash())?;
+    let keys = ctx.cfg.ids().get(slot)?;
+    (keys.public() == key).then_some(slot)
 }
 
 /// A row in [`TxState::Preparing`], see [`TxRow::bytes`].
@@ -500,6 +508,13 @@ pub fn send(
     if data.len() > context.max_len(kind) {
         return Err(FailReason::TooLarge);
     }
+    let key = match &context.to {
+        ReplyTo::Peer(peer) => jobs::key(ctx, *peer),
+        ReplyTo::Stranger { key, .. } => Some(key),
+    };
+    if let Some(slot) = key.and_then(|key| own(ctx, key)) {
+        return send_to_own(ctx, slot, kind, data, delay, sign);
+    }
     let flood = Way::Flood {
         region: context.region,
         hash_size: context.hash_size,
@@ -554,6 +569,31 @@ pub fn send(
             queue(ctx, row, false)
         }
     }
+}
+
+/// A reply to our own other identity.
+fn send_to_own(
+    ctx: &mut Ctx<'_, '_>,
+    slot: IdentitySlot,
+    kind: PayloadType,
+    data: &[u8],
+    delay: Duration,
+    sign: bool,
+) -> Result<TxSlot, FailReason> {
+    let sending = Sending {
+        owner: TxOwner::Reply,
+        way: Way::ZeroHop,
+        delay,
+        expects: TxExpects::Nothing,
+        sign,
+    };
+    let to = PeerId::Own(slot);
+    if kind == PayloadType::Ack {
+        // By itself it names no receiver, and would go on air.
+        let path = PathRef::empty(PathHashSize::One);
+        return path_return(ctx, to, path, PathExtra::Ack(data), &sending);
+    }
+    datagram(ctx, to, kind, data, &sending)
 }
 
 /// The path to a node in its row, also for a stranger who has one.
