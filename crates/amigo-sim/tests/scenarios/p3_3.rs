@@ -4,15 +4,18 @@ use std::collections::BTreeMap;
 
 use amigo_core::envelope::{APP_REQUEST_TYPE, Request};
 use amigo_core::event::{Body, Destination, ReplyRequest, SendOptions, SendRequest};
+use amigo_core::settings::RelayMode;
 use amigo_core::types::{
-    ContactEntry, EpochSecs, IdentityKeys, IdentitySlot, Port, SendToken, Trust,
+    ContactEntry, EpochSecs, IdentityKeys, IdentitySlot, Port, SendToken, StoredPassword, Trust,
 };
 use amigo_proto::{NodeType, Packet, PayloadType, PublicKey};
 use amigo_radio::{Access, Dbm, Hertz, Instant, LoraParams, RadioConfig};
-use amigo_sim::app::key_of;
+use amigo_sim::app::{Event, key_of};
 use amigo_sim::core_node::{CoreNode, Said};
+use amigo_sim::replay::Input;
 use amigo_sim::{
-    AirEvent, App, Boot, Check, Fault, Link, NodeId, NodeOut, SimNode, Stock, TxTag, World, secs,
+    AirEvent, App, Boot, Check, Fault, Link, NodeId, NodeOut, SimNode, Stock, TxTag, World, millis,
+    secs,
 };
 use amigo_stock::{Functions, PacketSpec, Version};
 
@@ -27,6 +30,10 @@ fn our_keys(i: u8) -> IdentityKeys {
 
 /// Two companions that know each other. The first may give the second commands.
 fn two(w: &mut World) -> [(NodeId, PublicKey); 2] {
+    two_with(w, |receiver| receiver)
+}
+
+fn two_with(w: &mut World, change: impl Fn(CoreNode) -> CoreNode) -> [(NodeId, PublicKey); 2] {
     let keys = [1, 2].map(our_keys);
     let public = [0, 1].map(|i: usize| *keys[i].public());
     let add = |w: &mut World, name, i: usize| {
@@ -35,7 +42,7 @@ fn two(w: &mut World) -> [(NodeId, PublicKey); 2] {
             .key(IdentitySlot::Endpoint, keys[i].clone())
             .contact(contact);
         if i == 1 {
-            node = node.signer(public[0]);
+            node = change(node.signer(public[0]));
         }
         (w.add(name, (0, 0), node), public[i])
     };
@@ -153,7 +160,7 @@ fn signed_commands_happen_once() {
             };
             send(w, sender, key, i.into(), body);
             // Somewhere between the first packet and the end of the save.
-            w.run_for(amigo_sim::millis(150 * u64::from(i % 10) + 100 * seed));
+            w.run_for(millis(150 * u64::from(i % 10) + 100 * seed));
             match i % 4 {
                 0 => w.fault(receiver, Fault::PowerCut),
                 1 => w.fault(receiver, Fault::Reboot),
@@ -217,6 +224,244 @@ fn unlisted_signer_is_refused() {
     assert_eq!(said, [refused]);
     assert_eq!(CoreNode::said(w, sender), []);
     w.finish();
+}
+
+// ---- Text commands of a signer ----
+
+/// What the sender of a command was told: the replies, and how it ended.
+#[derive(Debug, Default, PartialEq)]
+struct Told {
+    replies: Vec<String>,
+    ended: Vec<String>,
+}
+
+impl Told {
+    fn new(reply: &str) -> Told {
+        Told {
+            replies: vec![reply.to_owned()],
+            ended: vec!["Replied".to_owned()],
+        }
+    }
+}
+
+fn told(w: &mut World, sender: NodeId) -> Told {
+    let mut told = Told::default();
+    for (_, said) in CoreNode::said(w, sender) {
+        match said {
+            Said::Delivered { text, .. } => told.replies.push(String::from_utf8(text).unwrap()),
+            Said::Ended { outcome, .. } => told.ended.push(outcome),
+            other => panic!("{other:?}"),
+        }
+    }
+    told
+}
+
+fn type_line(w: &mut World, from: NodeId, to: PublicKey, token: u32, line: &str) {
+    let body = Body::Signed {
+        port: Port::ADMIN,
+        bytes: line.as_bytes(),
+        want_reply: true,
+    };
+    send(w, from, to, token, body);
+}
+
+fn name_of(w: &mut World, node: NodeId) -> String {
+    let settings = w.node::<CoreNode>(node).core().settings();
+    settings
+        .identity(IdentitySlot::Endpoint)
+        .name
+        .as_str()
+        .to_owned()
+}
+
+/// How often it has started.
+fn starts(w: &World, node: NodeId) -> usize {
+    let steps = w.recording(node).unwrap().steps.iter();
+    steps
+        .filter(|step| matches!(step.input, Input::Boot { .. }))
+        .count()
+}
+
+#[test]
+fn signed_set_from_packet_to_reply() {
+    let w = &mut World::new(1);
+    let [(sender, _), (receiver, key)] = two_with(w, CoreNode::only_signers_change);
+    w.run_for(secs(60));
+    for (i, (line, reply)) in (0..).zip([
+        ("set name Peak", "OK"),
+        ("get name", "> Peak"),
+        ("7c|get name", "7c|> Peak"),
+        ("no such thing", "Unknown command"),
+    ]) {
+        type_line(w, sender, key, i, line);
+        w.run_for(secs(20));
+        assert_eq!(told(w, sender), Told::new(reply), "{line}");
+    }
+    assert_eq!(name_of(w, receiver), "Peak");
+    w.finish();
+}
+
+/// As [`signed_commands_happen_once`], for commands that go to no application. K5 sees the change
+/// that each makes. Every name is new, so an old command that ran again would show.
+#[test]
+fn signed_text_commands_happen_once() {
+    let mut carried_out = 0;
+    for seed in 1..=8 {
+        let w = &mut World::new(seed);
+        let [(sender, _), (receiver, key)] = two_with(w, CoreNode::only_signers_change);
+        let attacker = w.add("Attacker", (0, 0), Raw(0));
+        w.only_links(&[(sender, receiver), (attacker, receiver)]);
+        w.run_for(secs(60));
+        w.take_sent();
+
+        let mut recorded = Vec::new();
+        let mut name = name_of(w, receiver);
+        for i in 0..30 {
+            let next = format!("Name {i}");
+            type_line(w, sender, key, i, &format!("set name {next}"));
+            // From the first packet to after the second save: that of the name.
+            let wait = 130 * u64::from(i % 14) + 15 * seed;
+            w.run_for(millis(wait));
+            match i % 4 {
+                0 => w.fault(receiver, Fault::PowerCut),
+                1 => w.fault(receiver, Fault::Reboot),
+                2 => w.fault(receiver, Fault::SavesFail(true)),
+                _ => w,
+            };
+            w.run_for(secs(2));
+            w.fault(receiver, Fault::SavesFail(false));
+            w.run_for(secs(30));
+            let after = name_of(w, receiver);
+            assert!([&name, &next].contains(&&after), "{after} after {name}");
+            let told = told(w, sender);
+            if told.replies == ["OK"] {
+                assert_eq!(after, next);
+            }
+            carried_out += usize::from(after == next);
+            name = after;
+
+            let sent = w.take_sent();
+            let frames = sent.iter().filter(|sent| sent.node == sender);
+            recorded.extend(frames.map(|sent| sent.frame.clone()));
+            for frame in recorded.iter().rev().take(4).chain(recorded.first()) {
+                w.input(attacker, frame);
+                w.run_for(secs(3));
+            }
+            assert_eq!(name_of(w, receiver), name, "a recorded command has run");
+        }
+        w.finish();
+    }
+    // The others were lost to the faults.
+    assert!(carried_out >= 8 * 20, "{carried_out}");
+}
+
+/// The saves take so long that the sender asks again in between. It gets one reply.
+#[test]
+fn late_reply_to_a_signed_command() {
+    let w = &mut World::new(1);
+    let [(sender, _), (receiver, key)] = two_with(w, CoreNode::only_signers_change);
+    w.run_for(secs(60));
+    w.save_time(secs(7));
+    w.take_sent();
+    type_line(w, sender, key, 1, "set name Peak");
+    w.run_for(secs(10));
+    assert_eq!(told(w, sender), Told::default());
+    w.run_for(secs(40));
+    assert_eq!(told(w, sender), Told::new("OK"));
+    let sent = w.take_sent();
+    let requests = sent.iter().filter(|sent| {
+        let packet = Packet::parse(&sent.frame).unwrap();
+        sent.node == sender && packet.payload_type == PayloadType::Req
+    });
+    assert!(requests.count() > 1);
+    assert_eq!(name_of(w, receiver), "Peak");
+    w.finish();
+}
+
+/// The node restarts once, after the signer has its confirmation. A recorded command does not
+/// restart it again.
+#[test]
+fn signer_restarts_a_node() {
+    let w = &mut World::new(1);
+    w.record("Receiver");
+    let [(sender, _), (receiver, key)] = two_with(w, CoreNode::only_signers_change);
+    let attacker = w.add("Attacker", (0, 0), Raw(0));
+    w.run_for(secs(60));
+    w.take_sent();
+    type_line(w, sender, key, 1, "reboot");
+    while starts(w, receiver) == 1 {
+        w.run_for(millis(100));
+    }
+    let confirmed = Told {
+        ended: vec!["Delivered".to_owned()],
+        ..Told::default()
+    };
+    assert_eq!(told(w, sender), confirmed);
+    restarted_once(w, receiver, sender, attacker);
+    type_line(w, sender, key, 2, "get name");
+    w.run_for(secs(20));
+    assert_eq!(told(w, sender).ended, ["Replied"]);
+    w.finish();
+}
+
+/// Somebody sends again all that `admin` has sent.
+fn restarted_once(w: &mut World, node: NodeId, admin: NodeId, attacker: NodeId) {
+    w.run_for(secs(20));
+    for sent in w.take_sent().iter().filter(|sent| sent.node == admin) {
+        w.input(attacker, &sent.frame);
+        w.run_for(secs(5));
+    }
+    assert_eq!(starts(w, node), 2);
+}
+
+#[test]
+fn stock_admin_restarts_a_node() {
+    for ours in [CoreNode::repeater(), CoreNode::combined()] {
+        let w = &mut World::new(1);
+        w.record("Receiver");
+        let admin = w.add("Admin", (0, 0), Stock::companion(V));
+        let receiver = ours.settings(|s| {
+            s.relay = RelayMode::On;
+            s.access.stock_admin = true;
+            for passwords in &mut s.access.passwords {
+                passwords.admin = StoredPassword::new("secret");
+            }
+        });
+        let receiver = w.add("Receiver", (0, 0), receiver);
+        let attacker = w.add("Attacker", (0, 0), Raw(0));
+        w.run_for(secs(60));
+        let key = w.node::<CoreNode>(receiver).public_key(IdentitySlot::Relay);
+        let app = App::open(w, admin);
+        add_contact(w, app, &key, NodeType::REPEATER);
+        app.log_in(w, &key, "secret");
+        w.run_for(secs(20));
+        app.command(w, &key, "get name");
+        w.run_for(secs(20));
+        let replies = app.events(w).into_iter();
+        let replies = replies.filter(|(_, event)| matches!(event, Event::Text { kind: 1, .. }));
+        assert_eq!(replies.count(), 1);
+        w.take_sent();
+        // Like MeshCore's, it says nothing to this.
+        app.command(w, &key, "reboot");
+        w.run_for(secs(2));
+        assert_eq!(starts(w, receiver), 1);
+        restarted_once(w, receiver, admin, attacker);
+        app.command(w, &key, "get name");
+        w.run_for(secs(20));
+        let mut events = app.events(w).into_iter();
+        assert!(events.any(|(_, event)| matches!(event, Event::Text { kind: 1, .. })));
+        w.finish();
+    }
+}
+
+/// The frame of the companion protocol, without path and position.
+fn add_contact(w: &mut World, app: App, key: &PublicKey, kind: NodeType) {
+    const NO_PATH: u8 = 0xFF;
+    let end = [0; 64 + 32 + 4];
+    app.send(
+        w,
+        &[&[9], &key.0[..], &[kind.bits(), 0, NO_PATH], &end].concat(),
+    );
 }
 
 /// Sends the bytes that it is given.
@@ -316,9 +561,7 @@ fn unknown_type_stock_silent() {
         };
         if name == "Companion" {
             let app = App::open(w, stock);
-            let none = [0xFF_u8];
-            let contact = [&[9], &ours.public[..], &[1, 0], &none, &[0; 64 + 32 + 4]].concat();
-            app.send(w, &contact);
+            add_contact(w, app, &PublicKey(ours.public), NodeType::CHAT);
             // Everybody may ask for its telemetry.
             app.send(w, &[38, 0, 2]);
         } else {
