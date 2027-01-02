@@ -165,7 +165,8 @@ impl Pair {
                     }
                     Action::Persist { token, key, class } => {
                         self.persisted.push((node, key, class));
-                        if self.saves == Saves::Wait && key == RecordKey::Signers {
+                        let waits = matches!(key, RecordKey::Signers | RecordKey::Settings);
+                        if self.saves == Saves::Wait && waits {
                             self.held.push((node, token, key));
                         } else {
                             let result = self.saved(node, key);

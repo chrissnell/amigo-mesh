@@ -419,6 +419,8 @@ fn end_edit(ctx: &mut Ctx<'_, '_>, result: Result<(), CommandError>) {
         return;
     };
     let ids = identities(ctx).into_iter().flatten();
+    // A signer that removes itself gets the reply by the row that is then freed.
+    hook!(ctx, FEW_ACTIONS, command::on_done(editing.id, result));
     match (editing.what, result) {
         (_, Err(_)) => undo(ctx, &editing),
         (Change::Remove(signer), Ok(())) => {
@@ -428,7 +430,6 @@ fn end_edit(ctx: &mut Ctx<'_, '_>, result: Result<(), CommandError>) {
         }
         (Change::Add(_) | Change::Clear(_), Ok(())) => {}
     }
-    hook!(ctx, FEW_ACTIONS, command::on_done(editing.id, result));
 }
 
 // ---- Saves ----
@@ -451,7 +452,8 @@ fn save_next(ctx: &mut Ctx<'_, '_>) {
     let edit = ctx.m.signer.edit;
     let edit = edit.filter(|edit| edit.missing == [None; 2]);
     let (token, what) = if let Some(edit) = edit {
-        change(&mut next, edit.what);
+        let start = ctx.time.steady(ctx.now).0.max(next.floor);
+        change(&mut next, edit.what, start);
         let token = PersistToken {
             owner: PersistOwner::Signer,
             number: ctx.number(),
@@ -479,7 +481,10 @@ fn save_next(ctx: &mut Ctx<'_, '_>) {
     });
 }
 
-fn change(list: &mut SignerList, what: Change) {
+/// `start` is for a new signer. It is the time, so that what the same key has sent before its row was
+/// cleared stays refused: numbers follow the clock. If the clock of the signer is behind, it learns
+/// this number from the answer to its first command.
+fn change(list: &mut SignerList, what: Change, start: u32) {
     match what {
         Change::Add(key) => {
             let known = list.rows.iter_mut().flatten().find(|row| row.key == key);
@@ -490,13 +495,12 @@ fn change(list: &mut SignerList, what: Change) {
                 }
                 return;
             }
-            let floor = list.floor;
             if let Some(free) = list.rows.iter_mut().find(|row| row.is_none()) {
                 *free = Some(SignerRow {
                     key,
                     source: SignerSource::Operator,
                     removed: false,
-                    last_number: floor,
+                    last_number: start,
                     last_signature: [0; 4],
                 });
             }

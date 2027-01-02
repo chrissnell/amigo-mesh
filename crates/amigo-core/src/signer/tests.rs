@@ -9,7 +9,7 @@ use crate::app::tests::{PORT, Pair, Saves, Seen, opened};
 use crate::core::tests::{BUILD_TIME, Node, keys, relaying, take_calls};
 use crate::event::{Body, Destination, Event, SendOptions, SendRequest};
 use crate::pipeline::tests::sealed;
-use crate::types::{IdentityKeys, SendToken};
+use crate::types::{IdentityKeys, SendToken, TimeSource};
 
 const T: u32 = BUILD_TIME.0 + 1000;
 
@@ -787,6 +787,57 @@ fn readded_signer_keeps_number() {
     assert_eq!(result(&mut pair).0, []);
 }
 
+/// What it has sent before is older than our clock.
+#[test]
+fn cleared_and_added_signer_starts_at_the_time() {
+    let mut pair = pair();
+    let key = *pair.keys[0].public();
+    pair.send(0, ON);
+    pair.run_secs(3);
+    assert_eq!(result(&mut pair), carried_out());
+    let number = row(&pair).last_number;
+    for edit in [
+        SignerEdit::Remove(&key.0),
+        SignerEdit::Clear(&key.0),
+        SignerEdit::Add(&key),
+    ] {
+        assert_eq!(change(&mut pair, edit), (Ok(()), true));
+    }
+    assert!(row(&pair).last_number > number);
+    assert_eq!(pair.disk[1].floor, 0, "the others keep their numbers");
+    let old = command(&pair, T, number);
+    give(&mut pair, &old);
+    assert_eq!(result(&mut pair), only(Status::Stale));
+    pair.run_secs(1);
+    pair.send(0, ON);
+    pair.run_secs(3);
+    assert_eq!(result(&mut pair), carried_out());
+}
+
+#[test]
+fn added_signer_with_a_clock_that_is_behind() {
+    let mut pair = Pair::new([1, 2]);
+    let ahead = BUILD_TIME.0 + 50_000;
+    let set = Event::TimeSet {
+        time: EpochSecs(ahead),
+        source: TimeSource::Gps,
+    };
+    pair.give(1, set);
+    let key = *pair.keys[0].public();
+    assert_eq!(change(&mut pair, SignerEdit::Add(&key)), (Ok(()), true));
+    let last = row(&pair).last_number;
+    assert!((ahead..ahead + 5).contains(&last), "{last}");
+    pair.send(0, ON);
+    pair.run_secs(5);
+    let stale = Outcome::Failed(FailReason::Stale { last });
+    assert_eq!(pair.take(0), [Seen::Ended(stale)]);
+    pair.send(0, ON);
+    pair.run_secs(5);
+    assert_eq!(pair.take(0), [Seen::Ended(Outcome::Delivered)]);
+    assert_eq!(pair.got().len(), 1);
+    assert_eq!(row(&pair).last_number, last + 1);
+}
+
 #[test]
 fn code_signer_not_removable() {
     let mut pair = Pair::new([1, 2]);
@@ -833,7 +884,8 @@ fn full_list() {
             ..row
         })
     });
-    let list = SignerList { rows, floor: 7 };
+    let floor = BUILD_TIME.0 + 9000;
+    let list = SignerList { rows, floor };
     pair.nodes[1].with(|ctx| *ctx.signers = list);
     let key = *pair.keys[0].public();
     let full = (Err(CommandError::Full), false);
@@ -841,7 +893,7 @@ fn full_list() {
     assert_eq!(change(&mut pair, SignerEdit::Clear(&[3])), (Ok(()), true));
     assert_eq!(change(&mut pair, SignerEdit::Add(&key)), (Ok(()), true));
     let new = pair.disk[1].rows[2].unwrap();
-    assert_eq!((new.key, new.last_number), (key, 7));
+    assert_eq!((new.key, new.last_number), (key, floor));
 }
 
 #[test]
@@ -881,8 +933,62 @@ fn text_command_reaches_the_dispatcher_once() {
     assert!(at("command::on_line") < at("trial::on_confirm"));
     let lines = calls.iter().filter(|call| **call == "command::on_line");
     assert_eq!(lines.count(), 1);
-    let statuses = vec![Status::Received, Status::Repeat];
-    assert_eq!(result(&mut pair), (vec![], statuses));
+    assert_eq!(pair.got(), []);
+    let answers = pair.answers(1);
+    let [(T, Status::Reply, version, false), repeated] = &answers[..] else {
+        panic!("{answers:?}");
+    };
+    assert_eq!(version, b" (Build: )");
+    assert_eq!(*repeated, (T + 1, Status::Repeat, vec![], false));
+}
+
+/// Its client row is all that we know of it, and goes with the signer. The reply goes out before.
+/// The dispatcher cannot remove signers yet, so another command stands for it there.
+#[test]
+fn signer_that_removes_itself_gets_the_reply() {
+    let mut pair = pair();
+    let other = second_signer(&mut pair);
+    let key = *pair.keys[1].public();
+    pair.saves = Saves::Wait;
+    let line = Request {
+        port: Port::ADMIN,
+        data: b"set name a",
+        from_greater: envelope::is_greater(other.public(), &key),
+        ..command(&pair, T, 10)
+    };
+    let payload = sealed(&other, &key, &signed_by(&other, &key, &line));
+    pair.hear_payload(1, PayloadType::Req, &payload);
+    pair.finish_save(true);
+    let asked = pair.nodes[1].with(|ctx| ctx.m.signer.asked[0].unwrap()).0;
+
+    let what = SignerEdit::Remove(&other.public().0);
+    let (result, actions) = pair.nodes[1].with(|ctx| edit(ctx, asked.id, what));
+    assert_eq!(result, Ok(()));
+    let [
+        Action::Persist {
+            token, key: list, ..
+        },
+    ] = actions[..]
+    else {
+        panic!("{actions:?}");
+    };
+    pair.held.insert(0, (1, token, list));
+    pair.air.clear();
+    pair.finish_save(true);
+    pair.run_secs(2);
+
+    assert!(pair.disk[1].rows[1].unwrap().removed);
+    assert_eq!(pinned(&mut pair, other.public()), [None; 2]);
+    let secret = other.exchange(&key).unwrap();
+    let [(1, frame)] = &pair.air[..] else {
+        panic!("{:?}", pair.air);
+    };
+    let data = opened(&secret, &Packet::parse(frame).unwrap());
+    let reply = envelope::Reply::parse(&data).unwrap();
+    assert_eq!(
+        (reply.tag, reply.status, reply.data),
+        (T, Status::Reply, &b"OK"[..])
+    );
 }
 
 #[test]
