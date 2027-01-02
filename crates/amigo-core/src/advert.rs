@@ -26,7 +26,7 @@ use crate::types::{
     PersistOwner, PersistToken, RegionChoice, ShortBytes, TxExpects, TxOwner, TxRow, TxSlot,
     TxState, Uptime,
 };
-use crate::{mailbox, reply, roles, server};
+use crate::{mailbox, reply, roles, send, server};
 
 /// Before the first advert after a start (`simple_repeater/main.cpp:114`).
 const START_DELAY: Duration = Duration::from_secs(16);
@@ -485,6 +485,9 @@ pub fn on_send(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>) {
 }
 
 fn try_send(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>) -> Result<(), FailReason> {
+    if send::in_use(ctx, request.token) {
+        return Err(FailReason::Duplicate);
+    }
     let scope = match request.options.route {
         RouteChoice::Auto | RouteChoice::ZeroHop => Scope::ZeroHop,
         RouteChoice::Flood => Scope::Flood,

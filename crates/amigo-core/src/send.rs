@@ -35,7 +35,7 @@ use crate::types::{
     ChannelId, IdentitySlot, InboxKind, InboxRow, InboxSender, InboxState, PeerId, RegionChoice,
     RxSlot, SendToken, ShortBytes, Trust, TxExpects, TxOwner, TxRow, TxSlot, TxState, Uptime,
 };
-use crate::{app, path};
+use crate::{app, path, pipeline};
 
 /// There are only four attempt numbers, and with them four different acknowledgements.
 const MAX_ATTEMPTS: u8 = 4;
@@ -307,6 +307,9 @@ fn try_send(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>) -> Result<(), Fail
     if let Some(why) = ctx.m.send.closing {
         return Err(why);
     }
+    if is_disabled(ctx, request.from) {
+        return Err(FailReason::NotAllowed);
+    }
     if ctx.cfg.radio().frequency.is_none() {
         return Err(FailReason::NoFrequency);
     }
@@ -321,6 +324,11 @@ fn try_send(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>) -> Result<(), Fail
         Destination::Channel(channel) => to_channel(ctx, request, channel),
         Destination::Neighbours => Err(FailReason::NotAllowed),
     }
+}
+
+/// Whether the identity is there but takes no part, so that no answer would reach it.
+fn is_disabled(ctx: &Ctx<'_, '_>, slot: IdentitySlot) -> bool {
+    ctx.cfg.ids().get(slot).is_some() && pipeline::identity(ctx, slot).is_none()
 }
 
 fn to_node(
@@ -449,7 +457,10 @@ fn receiver(ctx: &Ctx<'_, '_>, from: IdentitySlot, key: &PublicKey) -> Result<Pe
         IdentitySlot::Relay => IdentitySlot::Endpoint,
     };
     if ids.get(other).is_some_and(|keys| keys.public() == key) {
-        return Ok(PeerId::Own(other));
+        return match is_disabled(ctx, other) {
+            true => Err(FailReason::NotAllowed),
+            false => Ok(PeerId::Own(other)),
+        };
     }
     if from != IdentitySlot::Endpoint {
         return Err(FailReason::NotAllowed);

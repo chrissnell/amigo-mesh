@@ -364,6 +364,32 @@ fn search_that_cannot_be_sent_ends_at_once() {
     assert_eq!(ask(&mut node, 8, 4, RouteChoice::Auto), []);
 }
 
+/// Nobody waits for the packet of a search, so it may have any row, but not one of a packet that
+/// is as urgent.
+#[test]
+fn full_table_refuses_a_search() {
+    let mut node = relay_and_chat(|_| {});
+    for token in 1..=4 {
+        assert_eq!(ask(&mut node, token, 4, RouteChoice::Auto), []);
+        assert!(node.with(|ctx| send::has_room(ctx)).0);
+        // Else there would be no place for another search.
+        node.with(|ctx| ctx.m.neighbour.searches = [None; 4]);
+    }
+    let refused = Action::Outcome {
+        token: SendToken(5),
+        outcome: Outcome::Failed(FailReason::QueueFull),
+    };
+    assert_eq!(ask(&mut node, 5, 4, RouteChoice::Auto), [refused]);
+    let searches = node.with(|ctx| ctx.m.neighbour.searches.iter().flatten().count());
+    assert_eq!(searches.0, 0);
+    let sent = sent(&mut node).into_iter();
+    let owners: Vec<_> = sent.map(|(row, _)| row.owner).collect();
+    assert_eq!(
+        owners,
+        [1, 2, 3, 4].map(|token| TxOwner::Send(SendToken(token)))
+    );
+}
+
 #[test]
 fn signal_strength_fits_in_a_byte() {
     for (quarters, byte) in [(22, 22), (-500, -128), (500, 127), (-128, -128)] {
