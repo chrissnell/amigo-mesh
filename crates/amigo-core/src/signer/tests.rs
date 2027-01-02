@@ -982,7 +982,8 @@ fn text_command_reaches_the_dispatcher_once() {
 }
 
 /// Its client row is all that we know of it, and goes with the signer. The reply goes out before.
-/// The dispatcher cannot remove signers yet, so another command stands for it there.
+/// Here the removal is made directly, and the packet has another command, whose reply is ready
+/// before the row goes. The simulator sends the real `signer remove`.
 #[test]
 fn signer_that_removes_itself_gets_the_reply() {
     let mut pair = pair();
