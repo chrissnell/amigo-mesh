@@ -287,6 +287,7 @@ impl MeshSide {
             key: core.public_key(IdentitySlot::Endpoint).copied(),
             name: endpoint.name,
             radio: of_core.radio.into(),
+            radio_repairs: facts.radio.repairs(),
             battery_millivolts: board.battery_millivolts,
             external_power: board.external_power,
             storage_fault: facts.storage_fault.is_some(),
@@ -523,6 +524,7 @@ fn is_news(told: &Status, status: &Status) -> bool {
     };
     let like_before = Status {
         battery_millivolts: told.battery_millivolts,
+        radio_repairs: told.radio_repairs,
         trial_left: told.trial_left,
         ..*status
     };

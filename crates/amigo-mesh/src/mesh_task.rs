@@ -852,11 +852,7 @@ where
         }
 
         let radio = self.parts.radio.report();
-        let repairs = radio
-            .counters
-            .restarts
-            .saturating_add(radio.counters.resets);
-        if self.reboots.repairs(now, repairs) {
+        if self.reboots.repairs(now, radio.repairs()) {
             self.keep_reboots(None);
         }
 

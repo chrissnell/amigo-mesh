@@ -46,6 +46,9 @@ pub struct Status {
     /// Of this node, as others see it.
     pub name: ShortStr<{ Status::NAME }>,
     pub radio: Radio,
+    /// How often the radio was repaired since the start. A short repair shows only here, and wakes
+    /// nobody who waits for [`Mesh::changes`].
+    pub radio_repairs: u32,
     /// `None` if it is unknown.
     pub battery_millivolts: Option<u16>,
     /// There is a power supply, so the battery does not matter.
@@ -69,6 +72,7 @@ impl Status {
         key: None,
         name: ShortStr::EMPTY,
         radio: Radio::Starting,
+        radio_repairs: 0,
         battery_millivolts: None,
         external_power: false,
         storage_fault: false,

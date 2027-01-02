@@ -6,8 +6,7 @@
 //!
 //! - the node runs normally, so that its settings and contacts could be read,
 //! - it has keys, and nothing is waiting because it could not be saved,
-//! - the radio works, or is off because no frequency is set. Looked at once a second, so a shorter
-//!   repair does not count,
+//! - the radio works without a repair, or is off because no frequency is set,
 //! - and the radio task, the mesh task, and the executor of the applications and the console report
 //!   to the watchdog, which restarts the chip otherwise.
 //!
@@ -180,6 +179,7 @@ pub async fn run(
 ) -> Verdict {
     let start = time.now();
     let mut good_since = None;
+    let mut repairs = 0;
     loop {
         let now = time.now();
         if now.since(start) >= LIMIT {
@@ -187,7 +187,12 @@ pub async fn run(
         }
         if let Some((mesh, kv, beat)) = &node {
             beat.beat();
-            good_since = works(&mesh.status()).then(|| good_since.unwrap_or(now));
+            let status = mesh.status();
+            // A repair can be over before the next look.
+            if core::mem::replace(&mut repairs, status.radio_repairs) != status.radio_repairs {
+                good_since = None;
+            }
+            good_since = works(&status).then(|| good_since.unwrap_or(now));
             if good_since.is_some_and(|since| now.since(since) >= GOOD_AFTER) {
                 acceptance.wanted.store(true, Ordering::Release);
                 // Another value each time, because an equal one is not written.

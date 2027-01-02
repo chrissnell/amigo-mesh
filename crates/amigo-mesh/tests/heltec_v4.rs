@@ -28,7 +28,8 @@ use amigo_mesh::start::{Boot, ResetCause, Resources, Setup, start};
 use amigo_mesh::storage::driver::FlashDriver;
 use amigo_mesh::storage::saver::SeedableRng;
 use amigo_radio::Hertz;
-use amigo_radio::mock::{Call, MockRadio};
+use amigo_radio::Verdict as Health;
+use amigo_radio::mock::{Call, Cure, MockRadio};
 use apps_common::*;
 use config::Build;
 use node_common::*;
@@ -403,6 +404,18 @@ fn ten_minutes_start_again_after_a_fault() {
     update.executor.advance(secs(1000));
     assert_eq!(*update.verdict.borrow(), None);
     update.executor.advance(secs(350));
+    assert_eq!(*update.verdict.borrow(), Some(Verdict::Good));
+}
+
+#[test]
+fn short_repair_of_the_radio_starts_the_ten_minutes_again() {
+    let mut update = update(WITH_RADIO, on_trial(), false, false);
+    update.executor.advance(secs(400));
+    // Found by the next check, and over a moment later.
+    update.radio.fault(Health::NotReceiving, Cure::Configure);
+    update.executor.advance(secs(595));
+    assert_eq!(*update.verdict.borrow(), None);
+    update.executor.advance(secs(80));
     assert_eq!(*update.verdict.borrow(), Some(Verdict::Good));
 }
 

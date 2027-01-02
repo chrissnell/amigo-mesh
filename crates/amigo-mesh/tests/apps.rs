@@ -18,8 +18,9 @@ use amigo_core::limits::SENSOR_SETTINGS;
 use amigo_core::settings::{RelayMode, SettingOf};
 use amigo_mesh::handle::*;
 use amigo_mesh::start::{MAX_RADIO_REBOOTS, ResetCause};
-use amigo_radio::Clock;
 use amigo_radio::airtime::time_on_air;
+use amigo_radio::mock::Cure;
+use amigo_radio::{Clock, Verdict};
 use apps_common::*;
 use node_common::*;
 use storage_common::node::{CONFIG, blank_chip, contact, lived_in, meta, restart};
@@ -107,6 +108,30 @@ fn battery_reaches_the_status_and_small_changes_wake_nobody() {
         let told = std::mem::take(&mut *news.borrow_mut());
         assert_eq!(told, expected, "{millivolts:?} {external_power}");
     }
+}
+
+#[test]
+fn short_repair_of_the_radio_is_counted_and_wakes_nobody() {
+    let mut world = World::new();
+    world.add(blank_chip(), named("Ann"));
+    let mesh = world.mesh(0);
+    world.advance(secs(2));
+    assert_eq!(mesh.status().radio_repairs, 0);
+    let news = count_news(&mut world, mesh);
+    world.advance(secs(2));
+    *news.borrow_mut() = 0;
+    for repairs in 1..3 {
+        world.devices[0]
+            .radio
+            .fault(Verdict::NotReceiving, Cure::Configure);
+        world.advance(secs(62));
+        let status = mesh.status();
+        assert_eq!(
+            (status.radio, status.radio_repairs),
+            (Radio::Ready, repairs)
+        );
+    }
+    assert_eq!(*news.borrow(), 0);
 }
 
 // ---- Contacts and channels ----
