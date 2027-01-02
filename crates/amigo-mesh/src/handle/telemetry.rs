@@ -416,10 +416,6 @@ impl fmt::Debug for SensorSetting {
 
 /// What the core must be told.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(
-    not(any(test, feature = "fake")),
-    allow(dead_code, reason = "read by the mesh task")
-)]
 pub(crate) enum Update {
     Set(u8, Reading, Option<Duration>),
     Clear(u8, ReadingKind),
@@ -428,10 +424,6 @@ pub(crate) enum Update {
 }
 
 /// The side of the mesh task.
-#[cfg_attr(
-    not(any(test, feature = "fake")),
-    allow(dead_code, reason = "called by the mesh task")
-)]
 impl Mesh {
     pub(crate) fn take_telemetry(self) -> Option<Update> {
         self.with(|tables| {

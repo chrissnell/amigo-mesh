@@ -1,5 +1,5 @@
 # Applications for a node. They are libraries without a board, so they build and run on a
-# computer too. Firmware in this directory has a workspace of its own.
+# computer too. `together` is only a test of them. Firmware in this directory has a workspace of its own.
 [workspace]
 resolver = "3"
-members = ["messenger", "rgb-sign", "sensor"]
+members = ["messenger", "rgb-sign", "sensor", "together"]

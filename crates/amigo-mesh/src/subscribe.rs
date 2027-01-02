@@ -497,10 +497,6 @@ impl fmt::Debug for Message {
 
 impl Received {
     /// Of what the core delivers. `None` for what applications cannot subscribe to.
-    #[cfg_attr(
-        not(any(test, feature = "fake")),
-        allow(dead_code, reason = "called by the mesh task")
-    )]
     pub(crate) fn from_core(delivery: &Delivery<'_>) -> Option<Self> {
         let (kind, bytes) = match delivery.body {
             DeliveryBody::Text(text) | DeliveryBody::RoomText { text, .. } => (Kind::Text, text),
@@ -566,7 +562,7 @@ impl Received {
 #[non_exhaustive]
 pub enum SubscribeError {
     /// All places are in use. `main` chooses their number with
-    /// [`Resources`](crate::handle::Resources). There are never more than 8 different ports.
+    /// [`AppResources`](crate::handle::AppResources). There are never more than 8 different ports.
     NoSlot,
     /// The ports below 16 belong to this library.
     ReservedPort,
@@ -845,10 +841,6 @@ impl Default for PortRoom {
 }
 
 /// The side of the mesh task.
-#[cfg_attr(
-    not(any(test, feature = "fake")),
-    allow(dead_code, reason = "called by the mesh task")
-)]
 impl Mesh {
     /// Gives a message to every subscription that wants it. Returns how many do.
     ///
@@ -883,6 +875,16 @@ impl Mesh {
                 wanted
             })
             .count()
+    }
+
+    /// How many subscriptions there can be.
+    pub(crate) fn subscriptions(self) -> usize {
+        self.with(|tables| tables.subscriptions.len())
+    }
+
+    /// The port that the subscription in this place is for.
+    pub(crate) fn port_of(self, place: usize) -> Option<Port> {
+        self.with(|tables| tables.subscriptions.get(place)?.rule?.port())
     }
 
     /// For [`Event::PortRoom`](amigo_core::Event::PortRoom). It leaves out who listens only in
@@ -946,10 +948,6 @@ pub enum Direction {
 }
 
 impl RawPacket {
-    #[cfg_attr(
-        not(any(test, feature = "fake")),
-        allow(dead_code, reason = "called by the mesh task")
-    )]
     pub(crate) fn new(
         direction: Direction,
         bytes: &[u8],
@@ -1011,10 +1009,6 @@ impl Mesh {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, feature = "fake")),
-        allow(dead_code, reason = "called by the mesh task")
-    )]
     pub(crate) fn feed(self, packet: RawPacket) {
         let waker = self.with(|tables| {
             let state = &mut tables.common.raw;

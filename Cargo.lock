@@ -78,6 +78,7 @@ dependencies = [
  "amigo-pages",
  "amigo-proto",
  "amigo-radio",
+ "amigo-stock",
  "crc",
  "critical-section",
  "embassy-executor",

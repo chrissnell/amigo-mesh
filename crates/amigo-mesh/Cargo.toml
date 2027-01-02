@@ -40,6 +40,7 @@ zeroize.workspace = true
 [dev-dependencies]
 amigo-flash-mock.workspace = true
 amigo-radio = { workspace = true, features = ["mock"] }
+amigo-stock.workspace = true
 critical-section = { workspace = true, features = ["std"] }
 # For examples in the documentation.
 embedded-hal-async.workspace = true
