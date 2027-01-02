@@ -1,8 +1,12 @@
 //! Messages held until their receiver is heard.
 //!
-//! A message leaves through [`send::on_send`], which takes its timestamp and number only then. A
-//! server refuses a request that is not newer than the last one, so an old time would make a held
+//! A message leaves through [`send::on_release`], which takes its timestamp and number only then.
+//! A server refuses a request that is not newer than the last one, so an old time would make a held
 //! request look like a repeat.
+//!
+//! If nobody answers, it goes again the next time, and the receiver must know it then: it may have
+//! come through, and only the answer was lost. So a text and data keep their time, and a signed
+//! command keeps its number. See [`Release`].
 //!
 //! **Messages to one contact go one after the other**, in the order in which they came. If one
 //! fails, it waits until the contact is heard again, and the others wait behind it. Messages to
@@ -19,13 +23,14 @@ use amigo_radio::{Duration, Instant, RadioState};
 
 use crate::config::BootState;
 use crate::core::{Ctx, FEW_ACTIONS, HOOK_ACTIONS, Handled, hook};
+use crate::envelope;
 use crate::event::{
     Area, Body, Destination, FailReason, Hidden, Outcome, PowerState, RouteChoice, SendOptions,
     SendRequest,
 };
 use crate::limits::HELD_MESSAGES;
 use crate::pipeline;
-use crate::send;
+use crate::send::{self, Release};
 use crate::types::{ContactId, IdentitySlot, Port, RegionChoice, SendToken, ShortBytes, Uptime};
 
 /// Before the next try, if there was no room to send.
@@ -37,6 +42,9 @@ const CONTENTS: usize = 4 * MAX_TEXT;
 
 /// The longest contents, with a path that the sender has chosen.
 const MAX_CONTENTS: usize = MAX_PATH + MAX_DATAGRAM;
+
+/// The longest data for a port. A later release needs one byte more than the first.
+const MAX_HELD_DATA: usize = envelope::MAX_DATA - 1;
 
 /// What this module keeps.
 #[derive(Debug)]
@@ -60,6 +68,8 @@ struct Held {
     region: RegionChoice,
     kind: Kind,
     route: Route,
+    /// The next one.
+    release: Release,
     /// In [`Contents`], with the path in front.
     len: u8,
     attempts: u8,
@@ -92,7 +102,7 @@ enum Route {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
     Waiting,
-    /// While [`send::on_send`] runs. What fails now was never on air.
+    /// While [`send::on_release`] runs. What fails now was never on air.
     Starting,
     /// Its packet is in the table of [`send`](crate::send).
     Sending,
@@ -185,13 +195,6 @@ impl State {
 
     fn position(&self, is_it: impl Fn(&Held) -> bool) -> Option<usize> {
         self.rows().position(is_it)
-    }
-
-    fn move_on(&mut self, token: SendToken, from: Stage, to: Stage) {
-        let mut rows = self.rows.iter_mut().flatten();
-        if let Some(row) = rows.find(|row| row.token == token && row.stage == from) {
-            row.stage = to;
-        }
     }
 
     fn set_heard(&mut self, to: ContactId, heard: bool) {
@@ -297,7 +300,7 @@ fn hold(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>, to: ContactId) -> Resu
             port,
             bytes,
             want_reply,
-        } => (Kind::Port { port, want_reply }, bytes, MAX_DATAGRAM),
+        } => (Kind::Port { port, want_reply }, bytes, MAX_HELD_DATA),
         Body::Signed {
             port,
             bytes,
@@ -326,6 +329,7 @@ fn hold(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>, to: ContactId) -> Resu
         region: options.region,
         kind,
         route,
+        release: Release::default(),
         len: u8::try_from(len).map_err(|_| FailReason::TooLarge)?,
         attempts: options.attempts,
         confirm: options.confirm,
@@ -336,8 +340,8 @@ fn hold(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>, to: ContactId) -> Resu
     added.ok_or(FailReason::QueueFull)
 }
 
-/// Whether a message with this token waits here. One that was let go is known to
-/// [`send::in_use`].
+/// Whether a message with this token waits here. For [`send::in_use`], which knows those that were
+/// let go.
 pub fn in_use(state: &State, token: SendToken) -> bool {
     let mut rows = state.rows();
     rows.any(|row| row.token == token && row.stage == Stage::Waiting)
@@ -399,11 +403,6 @@ fn let_go(ctx: &mut Ctx<'_, '_>, index: usize) {
         return;
     };
     let contents = contents.as_slice();
-    if send::in_use(ctx, row.token) {
-        // By a trace, a search or an advert, which do not ask here. They end first.
-        ctx.m.mailbox.not_before = ctx.now + AGAIN;
-        return;
-    }
     let (route, bytes) = match row.route {
         Route::Auto => (RouteChoice::Auto, contents),
         Route::Flood => (RouteChoice::Flood, contents),
@@ -458,20 +457,27 @@ fn let_go(ctx: &mut Ctx<'_, '_>, index: usize) {
     // What was heard so far counts for this message. If it fails, only what is heard from now on
     // counts for the next one.
     ctx.m.mailbox.set_heard(row.to, false);
-    ctx.m
-        .mailbox
-        .move_on(row.token, Stage::Waiting, Stage::Starting);
-    hook!(ctx, HOOK_ACTIONS, send::on_send(&request));
-    ctx.m
-        .mailbox
-        .move_on(row.token, Stage::Starting, Stage::Sending);
+    if let Some(row) = ctx.m.mailbox.rows.get_mut(index).and_then(Option::as_mut) {
+        row.stage = Stage::Starting;
+    }
+    let mut release = row.release;
+    hook!(ctx, HOOK_ACTIONS, send::on_release(&request, &mut release));
+    // Else it has ended, or waits again and was never on air. Then the old one still counts.
+    let is_it = |row: &&mut Held| row.token == request.token && row.stage == Stage::Starting;
+    let mut rows = ctx.m.mailbox.rows.iter_mut().flatten();
+    if let Some(row) = rows.find(is_it) {
+        row.stage = Stage::Sending;
+        // After the last number, the first packets are long forgotten.
+        release.number = release.number % Release::LAST + 1;
+        row.release = release;
+    }
 }
 
 /// How any send ended, before the application is told. `Yes` if the message is held again, for
 /// another try, and then the application is not told.
 ///
 /// Called by [`Ctx::outcome`], so also while this module calls
-/// [`send::on_send`](crate::send::on_send). `Duplicate` is about another message with the same
+/// [`send::on_release`](crate::send::on_release). `Duplicate` is about another message with the same
 /// token. No actions.
 pub fn on_outcome(ctx: &mut Ctx<'_, '_>, token: SendToken, outcome: Outcome) -> Handled {
     if outcome == Outcome::Failed(FailReason::Duplicate) {
@@ -486,7 +492,7 @@ pub fn on_outcome(ctx: &mut Ctx<'_, '_>, token: SendToken, outcome: Outcome) -> 
         return Handled::No;
     };
     if let Outcome::Failed(why) = outcome
-        && waits_again(row, why)
+        && waits_again(why)
     {
         row.stage = Stage::Waiting;
         if why == FailReason::QueueFull {
@@ -504,11 +510,11 @@ pub fn on_outcome(ctx: &mut Ctx<'_, '_>, token: SendToken, outcome: Outcome) -> 
 }
 
 /// Whether the same message can succeed later.
-fn waits_again(row: &Held, why: FailReason) -> bool {
-    // The receiver may have carried out a command although its answer was lost. Sent again, it
-    // would get a new number and be carried out twice. So only the sender can decide that.
-    let may_repeat = !matches!(row.kind, Kind::Signed { .. }) || row.stage == Stage::Starting;
-    let can_pass = matches!(
+///
+/// `Stale` is final. It says that the receiver has taken a later command of ours. Whether it has
+/// carried out this one before, after an earlier release, nobody can say.
+const fn waits_again(why: FailReason) -> bool {
+    matches!(
         why,
         FailReason::NoAck
             | FailReason::NoReply
@@ -517,8 +523,7 @@ fn waits_again(row: &Held, why: FailReason) -> bool {
             | FailReason::RadioFailed
             | FailReason::LowPower
             | FailReason::TimeUnknown
-    );
-    may_repeat && can_pass
+    )
 }
 
 // ---- Power ----

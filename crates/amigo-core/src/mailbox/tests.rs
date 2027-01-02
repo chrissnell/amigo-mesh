@@ -1,6 +1,6 @@
 extern crate std;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::vec;
 use std::vec::Vec;
 
@@ -13,11 +13,11 @@ use proptest::prelude::*;
 use super::*;
 use crate::IdentityKeys;
 use crate::core::tests::{Node, add_contact, relaying};
-use crate::crypto::{Opened, open, seal};
+use crate::crypto::{Opened, ack_code, open, seal};
 use crate::envelope::{self, APP_REQUEST_TYPE};
 use crate::event::{Action, Event};
 use crate::settings::LegalLimit;
-use crate::types::{TxExpects, TxToken};
+use crate::types::{EpochSecs, TimeSource, TxExpects, TxToken};
 
 const ENDPOINT: IdentitySlot = IdentitySlot::Endpoint;
 const HOUR: Duration = Duration::from_secs(3600);
@@ -489,9 +489,39 @@ fn commands_get_their_numbers_in_order() {
     assert_eq!(run.ended.len(), 4);
 }
 
-/// The receiver may have carried it out. With a new number, it would do so twice.
+// ---- Later releases ----
+
+/// Moves our clock.
+fn clock(run: &mut Run, days: i64) {
+    let now = run.node.with(|ctx| ctx.time.calendar(ctx.now)).0;
+    let time = EpochSecs(u32::try_from(i64::from(now.0) + days * 86_400).unwrap());
+    let source = TimeSource::Gps;
+    run.event(Event::TimeSet { time, source });
+}
+
+/// Three times heard without an answer, with a clock that jumps in between. Returns what was sent
+/// each time, always three attempts.
+fn three_releases(run: &mut Run) -> Vec<Vec<Vec<u8>>> {
+    let releases = [300, -200, 0].map(|days| {
+        run.heard(0);
+        run.wait(secs(200));
+        clock(run, days);
+        assert_eq!(run.take_ended(), []);
+        assert_eq!(run.held().len(), 1);
+        let sent = core::mem::take(&mut run.sent);
+        let sent: Vec<_> = sent.into_iter().map(|(.., plain)| plain).collect();
+        assert_eq!(sent.len(), 3);
+        sent
+    });
+    // Relays and the receiver would drop a copy.
+    let all: BTreeSet<_> = releases.iter().flatten().collect();
+    assert_eq!(all.len(), 9);
+    releases.to_vec()
+}
+
+/// The receiver may have carried it out, and only the answer was lost. So it must know it again.
 #[test]
-fn unanswered_command_is_not_sent_again() {
+fn unanswered_command_keeps_its_number() {
     let mut run = Run::new();
     let body = Body::Signed {
         port: Port(20),
@@ -499,20 +529,25 @@ fn unanswered_command_is_not_sent_again() {
         want_reply: true,
     };
     run.hold(1, 0, body);
+    let mut seen = BTreeSet::new();
+    let mut times = vec![];
+    for release in three_releases(&mut run) {
+        for plain in &release {
+            let (request, signature) = envelope::Request::parse(plain).unwrap();
+            seen.insert((request.number.unwrap(), signature.unwrap().0));
+            times.push(request.tag);
+        }
+    }
+    assert_eq!(seen.len(), 1);
+    // The receiver says nothing to a command with an old time.
+    times.dedup();
+    assert_eq!(times.len(), 3);
+    assert!(times.is_sorted(), "{times:?}");
+    run.awake[0] = true;
     run.heard(0);
-    run.wait(secs(200));
-    assert_eq!(run.take_ended(), [failed(1, FailReason::NoReply)]);
-    let numbers: Vec<_> = run
-        .sent
-        .iter()
-        .map(|(.., plain)| envelope::Request::parse(plain).unwrap().0.number)
-        .collect();
-    assert_eq!(numbers.len(), 3);
-    assert!(numbers.iter().all(|number| *number == numbers[0]));
-    assert_eq!(run.held(), []);
+    run.wait(secs(3));
+    assert_eq!(run.take_ended(), [(1, Outcome::Delivered)]);
 }
-
-// ---- Failures ----
 
 /// Another attempt is made from the packet, which has padding.
 #[test]
@@ -535,6 +570,157 @@ fn longest_contents_have_all_attempts() {
         assert_eq!(run.sent.len(), 3, "{body:?}");
     }
 }
+
+#[test]
+fn text_and_data_keep_their_time() {
+    let long = [b'x'; MAX_DATAGRAM];
+    for text in [&b"hello"[..], &long[..MAX_TEXT]] {
+        let mut run = Run::new();
+        run.hold(1, 0, Body::Text(text));
+        let releases = three_releases(&mut run);
+        let times: BTreeSet<_> = releases
+            .iter()
+            .flatten()
+            .map(|plain| {
+                let parsed = Text::parse(plain).unwrap();
+                assert_eq!(parsed.text(), text);
+                parsed.timestamp
+            })
+            .collect();
+        assert_eq!(times.len(), 1);
+    }
+    for bytes in [&b"data"[..], &long[..MAX_HELD_DATA]] {
+        let mut run = Run::new();
+        let body = Body::Port {
+            port: Port(20),
+            bytes,
+            want_reply: false,
+        };
+        run.hold(1, 0, body);
+        let releases = three_releases(&mut run);
+        let times: BTreeSet<_> = releases
+            .iter()
+            .flatten()
+            .map(|plain| {
+                let (request, _) = envelope::Request::parse(plain).unwrap();
+                assert_eq!(request.data, bytes);
+                request.tag
+            })
+            .collect();
+        assert_eq!(times.len(), 1);
+    }
+    let mut run = Run::new();
+    let body = Body::Port {
+        port: Port(20),
+        bytes: &long[..=MAX_HELD_DATA],
+        want_reply: false,
+    };
+    run.hold(1, 0, body);
+    assert_eq!(run.take_ended(), [failed(1, FailReason::TooLarge)]);
+}
+
+/// Nobody confirms a text command, so only a failure of our own makes it wait again.
+#[test]
+fn text_command_keeps_its_time() {
+    let mut run = Run::new();
+    run.hold(1, 0, Body::Command(b"reboot"));
+    for _ in 0..2 {
+        run.heard(0);
+        for _ in 0..100 {
+            while run.work() {}
+            if run.on_air.is_some() {
+                break;
+            }
+            let due = run.node.core.next_deadline().unwrap();
+            run.node.now = run.node.now.max(due);
+            run.event(Event::Tick);
+        }
+        assert_eq!(run.held(), [(1, Stage::Sending)]);
+        run.event(Event::RadioState(RadioState::Failed));
+        run.on_air = None;
+        assert_eq!(run.held(), [(1, Stage::Waiting)]);
+        run.event(Event::RadioState(RadioState::Starting));
+        clock(&mut run, 1);
+    }
+    let packets: BTreeSet<_> = run.sent.iter().map(|(.., plain)| plain.clone()).collect();
+    assert_eq!(packets.len(), 2, "{:?}", run.sent);
+    let texts = run.take_texts();
+    assert_eq!(texts[0], texts[1]);
+}
+
+/// MeshCore's servers answer only what is newer than the last request.
+#[test]
+fn request_and_login_get_a_new_time() {
+    let request = Body::Request {
+        kind: 1,
+        bytes: &[],
+    };
+    let login = Body::Login { password: b"pass" };
+    for body in [request, login] {
+        let mut run = Run::new();
+        run.hold(1, 0, body);
+        let releases = three_releases(&mut run);
+        let time = |plain: &Vec<u8>| u32::from_le_bytes(*plain.first_chunk().unwrap());
+        let times: Vec<_> = releases.iter().flatten().map(time).collect();
+        assert!(times.windows(2).all(|pair| pair[0] < pair[1]), "{times:?}");
+    }
+}
+
+/// A confirmation says which attempt of a text it is for, and not which release.
+#[test]
+fn late_confirmation_of_an_earlier_release() {
+    let mut run = Run::new();
+    run.hold(1, 0, TEXT);
+    run.heard(0);
+    run.wait(secs(100));
+    let ours = *run.node.core.public_key(ENDPOINT).unwrap();
+    let codes: Vec<_> = core::mem::take(&mut run.sent)
+        .iter()
+        .map(|(.., plain)| ack_code(Text::parse(plain).unwrap().acknowledged(), &ours).0)
+        .collect();
+    let confirm = |run: &mut Run, attempt: usize| {
+        run.count += 1;
+        let [a, b, c, d] = codes[attempt];
+        run.hear_packet(PayloadType::Ack, &[a, b, c, d, 0, run.count]);
+    };
+    // Nothing waits for it now.
+    confirm(&mut run, 0);
+    assert_eq!(run.held(), [(1, Stage::Waiting)]);
+    run.heard(0);
+    run.wait(secs(1));
+    assert_eq!(run.sent.len(), 1);
+    // The third attempt of this release is still to come.
+    confirm(&mut run, 2);
+    assert_eq!(run.held(), [(1, Stage::Sending)]);
+    assert_eq!(run.take_ended(), []);
+    confirm(&mut run, 0);
+    assert_eq!(run.take_ended(), [(1, Outcome::Delivered)]);
+    run.wait(secs(100));
+    assert_eq!((run.sent.len(), run.take_ended()), (1, vec![]));
+}
+
+/// The number of the release has to fit in one byte with the attempt.
+#[test]
+fn many_releases() {
+    let mut run = Run::new();
+    run.send(1, 0, TEXT, |options| {
+        options.attempts = 1;
+        options.deadline = Some(secs(1_000_000));
+    });
+    for _ in 0..130 {
+        run.heard(0);
+        run.wait(secs(60));
+    }
+    let sent: Vec<_> = run.sent.iter().map(|(.., plain)| plain.clone()).collect();
+    assert_eq!(sent.len(), 130);
+    for some in sent.windows(usize::from(Release::LAST)) {
+        assert_eq!(some.iter().collect::<BTreeSet<_>>().len(), some.len());
+    }
+    let texts = run.take_texts();
+    assert!(texts.iter().all(|text| text == &texts[0]));
+}
+
+// ---- Failures ----
 
 #[test]
 fn message_waits_again_after_a_failure() {
@@ -601,6 +787,11 @@ fn no_room_to_send_is_tried_again_soon() {
         (run.take_ended(), run.held()),
         (vec![], vec![(1, Stage::Waiting)])
     );
+    // It was never on air, so nobody can know it.
+    let release = run
+        .node
+        .with(|ctx| ctx.m.mailbox.rows().next().unwrap().release);
+    assert_eq!(release.0, Release::default());
     run.wait(secs(60));
     assert!(run.take_ended().contains(&(1, Outcome::Delivered)));
 }
@@ -801,23 +992,30 @@ fn token_of_a_held_message_is_in_use() {
     assert_eq!(run.take_ended(), [failed(2, FailReason::Duplicate)]);
 }
 
-/// A trace does not ask here whether its token is free. Its end is not that of the message.
+/// A trace, a search and an advert are refused too, and the message still goes.
 #[test]
-fn trace_with_the_same_token() {
+fn others_with_the_same_token() {
     let mut run = Run::new();
     run.hold(1, 0, TEXT);
     let trace = Body::Trace {
         route: &[1],
         hash_size: TraceHashSize::One,
     };
-    run.send(1, 0, trace, |options| *options = SendOptions::default());
+    let search = Body::Discover { types: 0xFF };
+    for body in [trace, search, Body::Advert] {
+        run.event(Event::Send(SendRequest {
+            token: SendToken(1),
+            from: ENDPOINT,
+            to: Destination::Neighbours,
+            body,
+            options: SendOptions::default(),
+        }));
+        assert_eq!(run.take_ended(), [failed(1, FailReason::Duplicate)]);
+    }
     run.awake[0] = true;
     run.heard(0);
     run.wait(secs(60));
-    assert_eq!(
-        run.take_ended(),
-        [failed(1, FailReason::NoReply), (1, Outcome::Delivered)]
-    );
+    assert_eq!(run.take_ended(), [(1, Outcome::Delivered)]);
 }
 
 #[test]
