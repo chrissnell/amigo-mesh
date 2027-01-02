@@ -349,7 +349,8 @@ pub enum FailReason {
     NoAck,
     /// The other application did not answer in time.
     NoReply,
-    /// Too many messages are on their way from this node.
+    /// Too many messages are on their way from this node. Try again after some time, see
+    /// [`Mesh::send`].
     QueueFull,
     /// The legal limit on the time on air is used up for now.
     AirtimeLimit,
@@ -505,9 +506,12 @@ impl Mesh {
     /// An error means that nothing was sent and there is no ticket. It is one of `QueueFull`,
     /// `TooLarge` and `NotAllowed`. All else comes as the outcome of the ticket.
     ///
-    /// After `QueueFull`, there is room again when another message has its outcome, which
-    /// [`changes`](Self::changes) tells, and its ticket is dropped. All applications share the
-    /// places.
+    /// After `QueueFull`, there is room again when another message has its outcome and its ticket is
+    /// dropped. All applications share the places. Try again after some time.
+    ///
+    /// A ticket can end with `Failed(QueueFull)` too, if the node has too many packets of its own and
+    /// of others. **Do not wait for [`changes`](Self::changes) then.** It tells of this outcome as
+    /// well, so the application would try again without a pause.
     pub fn send(&self, message: Outgoing<'_>) -> Result<Ticket, FailReason> {
         let request = message.check()?;
         let token = self.hand_over(|tables| {
