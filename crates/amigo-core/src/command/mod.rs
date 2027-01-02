@@ -15,6 +15,7 @@ pub mod parse;
 pub mod region;
 pub mod reply;
 pub mod settings;
+mod trial;
 
 use amigo_proto::PublicKey;
 use amigo_radio::{Duration, Instant};
@@ -144,6 +145,8 @@ enum Awaited {
     Key(IdentitySlot),
     Answer(Question),
     Access(access::Change),
+    /// The end of all trials.
+    Trial,
 }
 
 /// Radio settings of `tempradio`.
@@ -424,12 +427,12 @@ fn run(
         Command::Relay => access::relay(ctx, reply),
         Command::Use(identity) => use_identity(ctx, origin, identity, reply),
 
+        Command::Trial => trial::show(ctx, reply),
+        Command::ConfirmTrial => return trial::end(ctx, true, reply),
+        Command::RevertTrial => return trial::end(ctx, false, reply),
+
         // `on_line` shows the two lists, which can have more than one part.
-        Command::AccessList
-        | Command::Signers
-        | Command::Trial
-        | Command::ConfirmTrial
-        | Command::RevertTrial => reply.push(UNSUPPORTED),
+        Command::AccessList | Command::Signers => reply.push(UNSUPPORTED),
     }
     None
 }
@@ -538,6 +541,7 @@ impl CommandError {
         match self {
             Self::Busy | Self::Change(ChangeError::Busy) => reply.push(BUSY),
             Self::Save(_) | Self::Change(ChangeError::Save(_)) => region::saved(false, reply),
+            Self::Change(ChangeError::NoTrial) => reply.push("Err - no trial"),
             Self::Change(ChangeError::KeyClash(_)) => {
                 reply.push("Error, starts like the key of the other identity");
             }
@@ -647,9 +651,9 @@ pub fn on_changed(ctx: &mut Ctx<'_, '_>, id: ChangeId, result: Result<Applied, C
 /// The end of a command that another module carries out, once for each `Ok` of
 /// [`signer::edit`](crate::signer::edit),
 /// [`server::set_permissions`](crate::server::set_permissions),
-/// [`roles::import_key`](crate::roles::import_key) and
-/// [`roles::enable_relay`](crate::roles::enable_relay). Never before that function has returned.
-/// At most [`FEW_ACTIONS`](crate::core::FEW_ACTIONS).
+/// [`roles::import_key`](crate::roles::import_key),
+/// [`roles::enable_relay`](crate::roles::enable_relay) and `trial::end_all`. Never before that
+/// function has returned. At most [`FEW_ACTIONS`](crate::core::FEW_ACTIONS).
 pub fn on_done(ctx: &mut Ctx<'_, '_>, id: CommandId, result: Result<(), CommandError>) {
     let Some(waiting) = ctx.m.command.take(id.0) else {
         return;
