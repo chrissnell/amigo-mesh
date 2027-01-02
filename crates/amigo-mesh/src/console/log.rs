@@ -87,17 +87,15 @@ pub struct Log {
     added: Signal<Raw, ()>,
 }
 
-/// What the node has to say once a minute, for programs that watch it.
+/// The fields of [`LogLine::Status`].
 #[derive(Clone, Copy, Debug, Default)]
-pub struct StatusLine {
-    pub battery_millivolts: Option<u16>,
-    pub noise_floor: Option<Dbm>,
-    /// Since the start.
-    pub radio_faults: u32,
-    pub radio_resets: u32,
-    pub storage_fault: Option<StorageFault>,
-    /// Records that could not be saved.
-    pub records_given_up: u32,
+struct StatusLine {
+    battery_millivolts: Option<u16>,
+    noise_floor: Option<Dbm>,
+    radio_faults: u32,
+    radio_resets: u32,
+    storage_fault: Option<StorageFault>,
+    records_given_up: u32,
 }
 
 impl Log {
@@ -120,7 +118,8 @@ impl Log {
         self.queue.lock(|queue| f(&mut queue.borrow_mut()))
     }
 
-    /// What is logged from now on, as in the setting `usb.log`. It begins with warnings.
+    /// What is logged from now on, as in the setting `usb.log`, which the node passes on. It begins
+    /// with warnings.
     pub fn set_level(&self, level: UsbLog) {
         self.with(|queue| queue.level = level);
     }
@@ -244,11 +243,40 @@ impl Log {
                 self.say(now, Info, format_args!("restarting: {reason:?}"));
             }
             LogLine::PoweringOff => self.say(now, Info, format_args!("powering off")),
+            LogLine::Level(level) => self.set_level(level),
+            // Each line of this kind begins with the time since the start.
+            LogLine::Status {
+                uptime: _,
+                battery_millivolts,
+                noise_floor,
+                radio_faults,
+                radio_resets,
+                storage_fault,
+                records_given_up,
+            } => self.status(
+                now,
+                &StatusLine {
+                    battery_millivolts,
+                    noise_floor,
+                    radio_faults,
+                    radio_resets,
+                    storage_fault,
+                    records_given_up,
+                },
+            ),
         }
     }
 
     fn started(&self, now: Instant, report: &StartReport) {
         let storage = &report.storage;
+        for (slot, key) in [IdentitySlot::Endpoint, IdentitySlot::Relay]
+            .into_iter()
+            .zip(&report.public_keys)
+        {
+            if let Some(key) = key {
+                self.identity(slot, key);
+            }
+        }
         // At every level, and always in the same form.
         self.record(
             now,
@@ -379,9 +407,8 @@ impl Log {
         }
     }
 
-    /// For each start: who the node is, as MeshCore's repeater prints it. Once for each of its
-    /// identities.
-    pub fn identity(&self, slot: IdentitySlot, key: &PublicKey) {
+    /// As MeshCore's repeater prints it.
+    fn identity(&self, slot: IdentitySlot, key: &PublicKey) {
         let role = match (slot, self.config.profile.endpoint()) {
             (IdentitySlot::Relay, _) => "Repeater",
             (IdentitySlot::Endpoint, Some(EndpointKind::Sensor)) => "Sensor",
@@ -391,7 +418,7 @@ impl Log {
     }
 
     /// Only logged at the level [`UsbLog::Packets`].
-    pub fn status(&self, now: Instant, status: &StatusLine) {
+    fn status(&self, now: Instant, status: &StatusLine) {
         if !self.shows(UsbLog::Packets) {
             return;
         }

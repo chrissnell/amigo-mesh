@@ -19,7 +19,7 @@ use std::vec::Vec;
 use amigo_core::config::{BoardLimits, EndpointKind, NodeConfig, Profile, StartKind};
 use amigo_core::event::{CommandReply, Fate, Note, RebootReason, RecordKey, RevertReason};
 use amigo_core::settings::UsbLog;
-use amigo_core::{DropReason, EpochSecs, IdentitySlot, Origin, TrialKind};
+use amigo_core::{DropReason, EpochSecs, Origin, TrialKind};
 use amigo_proto::{PacketHash, PublicKey};
 use amigo_radio::{Clock, Db, Dbm, Hertz};
 use proptest::prelude::*;
@@ -614,9 +614,25 @@ fn levels() {
         for line in [&radio, &restart, &packet] {
             bench.log.add(bench.time.now(), line);
         }
-        bench.log.status(bench.time.now(), &StatusLine::default());
+        bench.log.add(bench.time.now(), &status(None, None, None));
         bench.settle();
         assert_eq!(bench.shown().lines().count(), lines, "{level:?}");
+    }
+}
+
+fn status(
+    battery_millivolts: Option<u16>,
+    noise_floor: Option<Dbm>,
+    storage_fault: Option<StorageFault>,
+) -> LogLine<'static> {
+    LogLine::Status {
+        uptime: ms(0),
+        battery_millivolts,
+        noise_floor,
+        radio_faults: 99_999,
+        radio_resets: 0,
+        storage_fault,
+        records_given_up: 99_999,
     }
 }
 
@@ -675,24 +691,22 @@ fn packet_log_has_no_contents() {
 fn status_line() {
     let mut bench = Bench::new();
     bench.log.set_level(UsbLog::Packets);
-    let mut status = StatusLine::default();
-    bench.log.status(bench.time.now(), &status);
+    bench.log.add(bench.time.now(), &status(None, None, None));
     bench.settle();
-    let faults = "radio_faults=0 radio_resets=0 storage=ok records_given_up=0";
+    let faults = "radio_faults=99999 radio_resets=0 storage=ok records_given_up=99999";
     assert_eq!(bench.shown(), format!("@1 0 event=status {faults}\r\n"));
 
-    status.battery_millivolts = Some(3987);
-    status.noise_floor = Some(Dbm::from_whole(-117));
-    status.storage_fault = Some(StorageFault::OneCopy);
+    let noise = Some(Dbm::from_whole(-117));
+    let line = status(Some(3987), noise, Some(StorageFault::OneCopy));
     bench.log.set_free_stack("mesh", 1);
     bench.log.set_free_stack("main task", 4096);
     bench.log.set_free_stack("mesh", 22_576);
-    bench.log.status(bench.time.now(), &status);
+    bench.log.add(bench.time.now(), &line);
     bench.settle();
     assert_eq!(
         bench.shown(),
-        "@1 0 event=status battery_mv=3987 noise_floor=-117.00 radio_faults=0 radio_resets=0 \
-         storage=one_copy records_given_up=0 free_stack_mesh=22576 free_stack_main_task=4096\r\n"
+        "@1 0 event=status battery_mv=3987 noise_floor=-117.00 radio_faults=99999 \
+         radio_resets=0 storage=one_copy records_given_up=99999 free_stack_mesh=22576 free_stack_main_task=4096\r\n"
     );
 }
 
@@ -705,23 +719,22 @@ fn start_lines() {
         left_out: amigo_core::core::LeftOut::default(),
         random: true,
         has_keys: true,
+        public_keys: [Some(PublicKey([0xA5; 32])), Some(PublicKey([0x5A; 32]))],
     };
     report.storage.starts.crashes = 2;
-    let key = PublicKey([0xA5; 32]);
-    bench.log.identity(IdentitySlot::Relay, &key);
-    bench.log.identity(IdentitySlot::Endpoint, &key);
     bench.log.add(bench.time.now(), &LogLine::Started(&report));
     bench.settle();
-    let hex = "A5".repeat(32);
+    let (sensor, repeater) = ("A5".repeat(32), "5A".repeat(32));
     let start = "@1 0 event=start version=v1.2 build=1_Jan_2027 reason=crash \
                  crashes_in_a_row=2 radio_restarts_in_a_row=0";
     assert_eq!(
         bench.shown(),
-        format!("Repeater ID: {hex}\r\nSensor ID: {hex}\r\n{start} safe=no\r\n")
+        format!("Sensor ID: {sensor}\r\nRepeater ID: {repeater}\r\n{start} safe=no\r\n")
     );
 
     report.storage.safe_mode = true;
     report.has_keys = false;
+    report.public_keys = [None; 2];
     bench.log.add(bench.time.now(), &LogLine::Started(&report));
     bench.settle();
     assert_eq!(
@@ -743,17 +756,9 @@ fn longest_lines_fit() {
     for task in ["radio", "mesh", "console", "application"] {
         log.set_free_stack(task, 320_000);
     }
-    log.status(
-        late,
-        &StatusLine {
-            battery_millivolts: Some(u16::MAX),
-            noise_floor: Some(Dbm(i16::MIN)),
-            radio_faults: 99_999,
-            radio_resets: 99_999,
-            storage_fault: Some(StorageFault::OneCopy),
-            records_given_up: 99_999,
-        },
-    );
+    let noise = Some(Dbm(i16::MIN));
+    let longest = status(Some(u16::MAX), noise, Some(StorageFault::OneCopy));
+    log.add(late, &longest);
     assert!(
         log.try_next()
             .unwrap()

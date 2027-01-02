@@ -174,7 +174,6 @@ struct Bench {
     radio: MockControl,
     chip: TestChip,
     host: Host,
-    log: &'static Log,
 }
 
 /// A running node. Without a host, nothing reads its log.
@@ -223,7 +222,6 @@ fn run(config: NodeConfig, flash: MockFlash, with_console: bool) -> Bench {
         radio: control,
         chip,
         host,
-        log,
     }
 }
 
@@ -267,9 +265,7 @@ fn packet_log_changes_no_relay_timing() {
             settings: settings.leak(),
             ..REPEATER
         };
-        let bench = run(config, blank_chip(), true);
-        bench.log.set_level(level);
-        let (bench, calls) = relay(bench);
+        let (bench, calls) = relay(run(config, blank_chip(), true));
         assert!(calls == without, "{level:?}");
         let has_packets = bench.host.take_shown().contains("event=relayed");
         assert_eq!(has_packets, level == UsbLog::Packets);
@@ -286,7 +282,6 @@ fn host_stalled() {
         ..REPEATER
     };
     let bench = run(config, blank_chip(), true);
-    bench.log.set_level(UsbLog::Packets);
     bench.host.take_shown();
     bench.host.stall(true);
     let (mut bench, calls) = relay(bench);

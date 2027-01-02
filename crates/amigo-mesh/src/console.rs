@@ -20,7 +20,7 @@ use embassy_futures::select::{Either, Either4, select, select4};
 use heapless::{String, Vec};
 
 pub use editor::{BadLine, Editor, FRAME, Step};
-pub use log::{LOG_SIZE, Log, MAX_LOG_LINE, StatusLine};
+pub use log::{LOG_SIZE, Log, MAX_LOG_LINE};
 
 use crate::radio_task::Time;
 use crate::start::{ConsolePort, ConsoleReply, LineTooLong};
