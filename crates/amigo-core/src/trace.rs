@@ -7,18 +7,14 @@ use amigo_radio::{Duration, Instant};
 use rand_chacha::rand_core::Rng;
 
 use crate::advert::sender;
-#[cfg(test)]
-use crate::advert::tests::send;
 use crate::config::BootState;
 use crate::core::{Ctx, Rx, hook};
 use crate::event::{Area, Body, FailReason, Outcome, SendRequest};
 use crate::neighbour::{self, one_byte, random_tag};
-use crate::reply;
-#[cfg(not(test))]
-use crate::send;
 use crate::types::{
     IdentitySlot, InboxKind, InboxRow, TxExpects, TxOwner, TxSlot, TxState, Uptime,
 };
+use crate::{reply, send};
 
 /// Traces that wait for their return at once.
 const PENDING: usize = 4;
@@ -144,6 +140,9 @@ fn try_send(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>) -> Result<(), Fail
     let Body::Trace { route, hash_size } = request.body else {
         return Err(FailReason::NotAllowed);
     };
+    if send::in_use(ctx, request.token) {
+        return Err(FailReason::Duplicate);
+    }
     sender(ctx, request.from)?;
     let tag = random_tag(ctx);
     let code = ctx.rng.next_u32();
