@@ -311,6 +311,7 @@ fn advert_bytes_match_stock() {
             boot.clock_mark.time = EpochSecs(time);
             boot.settings.identities[0].name = ShortStr::new("Golden").unwrap();
             (boot.settings.latitude, boot.settings.longitude) = (52.1, -1.5);
+            boot.settings.advert_position = AdvertPosition::Prefs;
         });
         let from = IdentitySlot::Endpoint;
         let made = node.with(|ctx| announce(ctx, from, scope, RegionChoice::Default, None));
@@ -559,6 +560,8 @@ fn each_token_gets_its_own_advert() {
 fn signature_covers_what_is_sent() {
     let mut node = relay_and_chat(|boot| {
         boot.settings.identities[1].name = ShortStr::new("Hill €€€€€€€€").unwrap();
+        // It leaves less room for the name.
+        boot.settings.advert_position = AdvertPosition::Prefs;
     });
     let from = IdentitySlot::Relay;
     let made = node.with(|ctx| announce(ctx, from, Scope::Flood, RegionChoice::Default, None));
