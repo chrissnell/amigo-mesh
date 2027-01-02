@@ -21,10 +21,6 @@ const SHORTEST: Duration = Duration::from_secs(1);
 pub struct Applications(Mesh);
 
 impl Applications {
-    #[cfg_attr(
-        not(any(test, feature = "fake")),
-        allow(dead_code, reason = "called when a node starts")
-    )]
     pub(crate) const fn new(mesh: Mesh) -> Self {
         Self(mesh)
     }
@@ -379,10 +375,6 @@ enum How {
 
 /// What the node has to do now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, feature = "fake")),
-    allow(dead_code, reason = "read by the mesh task")
-)]
 pub(crate) struct SleepRequest {
     pub listen_at_most: Duration,
     /// As in [`SleepPermit::wake_after`], if it slept now.
@@ -476,10 +468,6 @@ fn busy_application(tables: &Tables<'_>, now: Instant) -> Option<usize> {
 }
 
 /// The side of the mesh task.
-#[cfg_attr(
-    not(any(test, feature = "fake")),
-    allow(dead_code, reason = "called by the mesh task")
-)]
 impl Mesh {
     /// True once after the node was ready to sleep, if it has to go on after all: the radio must be
     /// on again and messages accepted. Look at this before [`sleep_request`](Self::sleep_request),

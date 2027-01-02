@@ -420,7 +420,7 @@ impl<'r> Core<'r> {
             CHANNELS,
             SENT,
         >,
-        boot: BootState,
+        mut boot: BootState,
         rng: ChaCha20Rng,
         now: Instant,
     ) -> Self {
@@ -431,6 +431,10 @@ impl<'r> Core<'r> {
             signers: fill::signers(tables.signers, boot.config.signers),
             channels: 0,
         };
+        if !roles::is_allowed(&boot.settings.rules) {
+            let [_, relay] = &mut boot.keys;
+            *relay = None;
+        }
         let channels = boot.config.channels;
         let sleep = boot.sleep.as_ref();
         let time = TimeState::new(
@@ -677,6 +681,11 @@ impl<'r> Core<'r> {
     /// Those in use. A change that is still being saved is not in them.
     pub const fn settings(&self) -> &Settings {
         self.cfg.settings()
+    }
+
+    /// What the application fixed in code.
+    pub const fn node(&self) -> &NodeConfig {
+        &self.node
     }
 
     pub fn contact(&self, row: ContactRow) -> Option<(ContactId, &ContactEntry)> {

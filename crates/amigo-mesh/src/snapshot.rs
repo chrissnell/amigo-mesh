@@ -355,10 +355,6 @@ impl fmt::Debug for Changes {
 
 /// A part of [`Changed`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, feature = "fake")),
-    allow(dead_code, reason = "named by the mesh task")
-)]
 pub(crate) enum Area {
     Contacts,
     Channels,
@@ -367,10 +363,6 @@ pub(crate) enum Area {
 }
 
 /// The side of the mesh task.
-#[cfg_attr(
-    not(any(test, feature = "fake")),
-    allow(dead_code, reason = "called by the mesh task")
-)]
 impl Mesh {
     /// Tells everyone who listens, one lock at a time.
     pub(crate) fn changed(self, area: Area) {
@@ -390,8 +382,11 @@ impl Mesh {
         }
     }
 
-    pub(crate) fn set_status(self, status: Status) {
+    /// `is_news`: wake those who listen.
+    pub(crate) fn set_status(self, status: Status, is_news: bool) {
         self.with(|tables| tables.common.status = status);
-        self.changed(Area::Status);
+        if is_news {
+            self.changed(Area::Status);
+        }
     }
 }

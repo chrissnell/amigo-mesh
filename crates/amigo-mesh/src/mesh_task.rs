@@ -17,11 +17,13 @@ use amigo_core::event::{
 use amigo_core::limits::MAX_ACTIONS;
 use amigo_core::settings::UsbLog;
 use amigo_core::{
-    Action, Actions, EditToken, Event, Link, LocalOrigin, Origin, PersistToken, QuestionId,
-    ReplySlot, RxSlot, SendToken, TxSlot, TxToken,
+    Action, Actions, ContactRow, EditToken, Event, Link, LocalOrigin, Origin, PersistToken,
+    QuestionId, ReplySlot, RxSlot, SendToken, ShortBytes, TxSlot, TxToken,
 };
-use amigo_radio::{Access, Dbm, Duration, Instant};
-use embassy_futures::select::{Either3, select, select3};
+use amigo_proto::PublicKey;
+use amigo_radio::airtime::time_on_air;
+use amigo_radio::{Access, Dbm, Duration, Frame, Instant, LoraParams};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_futures::yield_now;
 use embedded_storage_async::nor_flash::MultiwriteNorFlash;
 use heapless::Deque;
@@ -30,7 +32,7 @@ use crate::radio_task::{HEARTBEAT, Missed, RadioLink, Report as RadioReport, Tim
 use crate::start::{BoardCell, ConsoleCell, Kept, Platform, RadioReboots, Raw, StartReport};
 use crate::storage::flash::FlashError;
 use crate::storage::queue::{Flushed, StorageFault};
-use crate::storage::record::{BootRecord, Key};
+use crate::storage::record::{BootRecord, Key, MAX_CONTACT_NAME};
 use crate::storage::saver::{Notice, ResetError, ResetForm, Saver, Value};
 use crate::watchdog::{Beats, Keeper};
 
@@ -112,10 +114,24 @@ pub trait Apps<L: ?Sized> {
     /// refuses to send until then.
     fn next(&mut self) -> Option<Event<'_>>;
 
+    /// A frame that was received, before the core judges it. For the raw feed, like the next one.
+    fn heard(&mut self, frame: &Frame, airtime: Duration, now: Instant);
+
+    /// A frame of this node that has gone out.
+    fn sent(&mut self, frame: &[u8], airtime: Duration, now: Instant);
+
     fn deliver(&mut self, message: Delivery<'_>);
 
     /// How a send ended. `reply` is there for [`Outcome::Replied`].
     fn outcome(&mut self, token: SendToken, outcome: Outcome, reply: Option<Delivery<'_>>);
+
+    /// A contact whose name is asked for, until [`name`](Self::name) brings it. The core does not
+    /// keep names, so it is read from flash beside [`wait`](Self::wait).
+    fn wanted_name(&self) -> Option<(ContactRow, PublicKey)>;
+
+    /// The answer. Names can be any bytes. `None` if there is none that can be read. Meanwhile the
+    /// row can have got another contact.
+    fn name(&mut self, name: Option<&[u8]>);
 
     fn edited(&mut self, token: EditToken, result: Result<EditDone, ChangeError>);
 
@@ -150,9 +166,19 @@ impl<L: ?Sized> Apps<L> for NoApps {
         None
     }
 
+    fn heard(&mut self, _: &Frame, _: Duration, _: Instant) {}
+
+    fn sent(&mut self, _: &[u8], _: Duration, _: Instant) {}
+
     fn deliver(&mut self, _: Delivery<'_>) {}
 
     fn outcome(&mut self, _: SendToken, _: Outcome, _: Option<Delivery<'_>>) {}
+
+    fn wanted_name(&self) -> Option<(ContactRow, PublicKey)> {
+        None
+    }
+
+    fn name(&mut self, _: Option<&[u8]>) {}
 
     fn edited(&mut self, _: EditToken, _: Result<EditDone, ChangeError>) {}
 
@@ -307,6 +333,10 @@ pub struct MeshTask<'a, L, A, F, T, P, const CONTACTS: usize, const CONTACT_KEYS
     missed: Missed,
     /// A frame is with the radio.
     sending: bool,
+    /// The same frame, in the core, which keeps it until it gets the result.
+    on_air: Option<TxSlot>,
+    /// Of the last settings for the radio.
+    lora: Option<LoraParams>,
 
     opening: bool,
     /// The first save of the clock mark. Applications wait for it.
@@ -348,6 +378,8 @@ where
             later: Deque::new(),
             missed: Missed::default(),
             sending: false,
+            on_air: None,
+            lora: None,
             opening: false,
             clock_mark: None,
             pace: Pace::default(),
@@ -449,10 +481,26 @@ where
                 None => leaving.at,
             });
         }
+        let is_open = self.clock_mark.is_none();
         let apps = async {
-            match apps {
-                Some(apps) if self.clock_mark.is_none() => apps.wait().await,
-                _ => pending().await,
+            let Some(apps) = apps else {
+                return pending().await;
+            };
+            let wanted = apps.wanted_name();
+            let requests = async {
+                if is_open {
+                    apps.wait().await;
+                } else {
+                    pending().await
+                }
+            };
+            let Some((row, key)) = wanted else {
+                return requests.await;
+            };
+            // Anything else that happens drops the reading. It begins again in the next pause.
+            let name = read_name(saver, time, row, &key);
+            if let Either::Second(name) = select(requests, name).await {
+                apps.name(name.as_ref().map(ShortBytes::as_slice));
             }
         };
         let others = select3(apps, console.called(), time.wait_until(until));
@@ -482,6 +530,7 @@ where
         }
         if let Some((token, result)) = self.parts.radio.take_result() {
             self.sending = false;
+            self.show_sent(result);
             self.tell(match result {
                 TxResult::Sent => Event::TxDone(token),
                 TxResult::Failed => Event::TxFailed(token),
@@ -490,6 +539,10 @@ where
             return true;
         }
         if let Some(heard) = self.parts.radio.take_frame() {
+            let now = self.parts.time.now();
+            if let Some(apps) = &mut self.parts.apps {
+                apps.heard(&heard.frame, heard.airtime, now);
+            }
             self.tell(Event::Received {
                 link: Link::LORA,
                 bytes: heard.frame.bytes(),
@@ -520,6 +573,19 @@ where
             return true;
         }
         self.tell_request()
+    }
+
+    /// Before the core gets the result, because the frame is gone afterwards.
+    fn show_sent(&mut self, result: TxResult) {
+        let Parts {
+            logic, apps, time, ..
+        } = &mut self.parts;
+        if let (Some(slot), Some(lora), Some(apps)) = (self.on_air.take(), &self.lora, apps)
+            && result == TxResult::Sent
+        {
+            let frame = logic.frame(slot);
+            apps.sent(frame, time_on_air(lora, frame.len()), time.now());
+        }
     }
 
     /// One event for each frame that the core did not get, as it counts them. The first has the
@@ -612,7 +678,10 @@ where
                 access,
                 ..
             } => self.transmit(token, slot, access),
-            Action::Configure { config, .. } => radio.configure(config),
+            Action::Configure { config, .. } => {
+                self.lora = Some(config.lora);
+                radio.configure(config);
+            }
             Action::Persist { token, key, class } => {
                 if self.opening && key == RecordKey::ClockMark {
                     self.clock_mark = Some(token);
@@ -688,6 +757,7 @@ where
             let frame = self.parts.logic.frame(slot);
             if self.parts.radio.transmit(token, frame, access).is_ok() {
                 self.sending = true;
+                self.on_air = Some(slot);
             } else {
                 self.add_later(Later::TxFailed(token));
             }
@@ -922,6 +992,32 @@ where
             }
         }
     }
+}
+
+/// Reads the name of a contact, once no save waits for the flash.
+async fn read_name<F, E, const CONTACTS: usize, const CONTACT_KEYS: usize>(
+    saver: &Saver<Raw, F, CONTACTS, CONTACT_KEYS>,
+    time: &impl Time,
+    row: ContactRow,
+    key: &PublicKey,
+) -> Option<ShortBytes<MAX_CONTACT_NAME>>
+where
+    F: MultiwriteNorFlash<Error = FlashError<E>>,
+{
+    loop {
+        let now = time.now();
+        let save_waits = match saver.next_due() {
+            Some(due) => due <= now,
+            // One is being written, and there can be others behind it.
+            None => saver.flushed() == Flushed::NotYet,
+        };
+        if !save_waits {
+            break;
+        }
+        time.wait_until(now + FLUSH_LOOK).await;
+    }
+    let name = saver.name(row, key, |meta| ShortBytes::new(meta.name));
+    name.await.flatten()
 }
 
 /// Runs the loop, and beside it the task that writes to flash.

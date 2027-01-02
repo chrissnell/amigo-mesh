@@ -23,7 +23,7 @@ use crate::subscribe::{RawPacket, RawState, Received, ReplyError, SubscriptionSl
 
 /// Questions that can wait for the mesh task at the same time. The last place is only for
 /// [`Question::Reply`], because there is little time for an answer.
-const QUESTIONS: usize = 5;
+pub(crate) const QUESTIONS: usize = 5;
 /// Futures that are woken when there is a place for another question. If there are more, they take
 /// turns.
 const WAITING: usize = 8;
@@ -43,7 +43,7 @@ pub const LISTENERS: usize = 4;
 ///   [`hold_until_heard`](crate::send::Outgoing::hold_until_heard) keeps its place for as long as
 ///   it is held, also without a ticket.
 /// - `RAW`: packets that wait in the [raw feed](Mesh::raw_feed). Without any, there is none.
-pub struct Resources<
+pub struct AppResources<
     const SUBSCRIPTIONS: usize = 8,
     const QUEUE: usize = 4,
     const SENDS: usize = 8,
@@ -88,7 +88,7 @@ pub(crate) struct Tables<'a> {
 }
 
 impl<const SUBSCRIPTIONS: usize, const QUEUE: usize, const SENDS: usize, const RAW: usize>
-    Resources<SUBSCRIPTIONS, QUEUE, SENDS, RAW>
+    AppResources<SUBSCRIPTIONS, QUEUE, SENDS, RAW>
 {
     const SIZES: () = {
         // The mesh task goes through all of them with interrupts off.
@@ -126,23 +126,25 @@ impl<const SUBSCRIPTIONS: usize, const QUEUE: usize, const SENDS: usize, const R
 }
 
 impl<const SUBSCRIPTIONS: usize, const QUEUE: usize, const SENDS: usize, const RAW: usize> Default
-    for Resources<SUBSCRIPTIONS, QUEUE, SENDS, RAW>
+    for AppResources<SUBSCRIPTIONS, QUEUE, SENDS, RAW>
 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Hides the sizes of [`Resources`] from [`Mesh`].
+/// Hides the sizes of [`AppResources`] from [`Mesh`].
 pub(super) trait Cell: Send + Sync {
     /// Calls `f` once, with interrupts off.
     fn with(&self, f: &mut dyn FnMut(Tables<'_>));
 }
 
 impl<const SUBSCRIPTIONS: usize, const QUEUE: usize, const SENDS: usize, const RAW: usize> Cell
-    for Resources<SUBSCRIPTIONS, QUEUE, SENDS, RAW>
+    for AppResources<SUBSCRIPTIONS, QUEUE, SENDS, RAW>
 {
-    // The only lock of this interface. `f` is always from this crate.
+    // The only lock of this interface, and interrupts are off in it. No code of an application runs
+    // here: `f` is always from this crate and only moves data. Filters run after a message was
+    // taken out, and wakers are cloned before the lock, and woken or dropped after it.
     fn with(&self, f: &mut dyn FnMut(Tables<'_>)) {
         self.memory.lock(|memory| {
             f(Tables {
@@ -160,10 +162,6 @@ impl<const SUBSCRIPTIONS: usize, const QUEUE: usize, const SENDS: usize, const R
 
 /// What only the mesh task can answer, because it has the tables.
 #[derive(Clone)]
-#[cfg_attr(
-    not(any(test, feature = "fake")),
-    allow(dead_code, reason = "read by the mesh task")
-)]
 pub(crate) enum Question {
     /// The first contact in this row or a later one.
     ContactFrom(u16),
@@ -178,10 +176,6 @@ pub(crate) enum Question {
 }
 
 #[derive(Clone)]
-#[cfg_attr(
-    not(any(test, feature = "fake")),
-    allow(dead_code, reason = "made by the mesh task")
-)]
 pub(crate) enum Answer {
     /// With its row.
     Contact(Option<(u8, Contact)>),
@@ -319,16 +313,11 @@ impl Mesh {
 }
 
 /// The side of the mesh task.
-#[cfg_attr(
-    not(any(test, feature = "fake")),
-    allow(dead_code, reason = "called by the mesh task")
-)]
 impl Mesh {
     /// Ready if an application has left something since the last time. The mesh task then looks at
     /// everything: [`port_room`](Self::port_room), [`text_listeners`](Self::text_listeners),
     /// [`goes_on`](Self::goes_on), [`sleep_request`](Self::sleep_request) and all `take_`
     /// functions.
-    #[cfg_attr(not(test), allow(dead_code, reason = "called by the mesh task"))]
     pub(crate) fn poll_work(self, cx: &mut Context<'_>) -> Poll<()> {
         let mut waker = Some(cx.waker().clone());
         let work = self.with(|tables| {
@@ -338,9 +327,11 @@ impl Mesh {
         if work { Poll::Ready(()) } else { Poll::Pending }
     }
 
-    pub(crate) fn take_question(self) -> Option<(QuestionId, Question)> {
+    pub(crate) fn take_question(self, only_replies: bool) -> Option<(QuestionId, Question)> {
+        let first = if only_replies { QUESTIONS - 1 } else { 0 };
         self.with(|tables| {
-            let mut places = tables.common.questions.iter_mut().enumerate();
+            let places = tables.common.questions.iter_mut().enumerate();
+            let mut places = places.skip(first);
             places.find_map(|(place, slot)| {
                 let QuestionState::Asked(question) = &slot.state else {
                     return None;

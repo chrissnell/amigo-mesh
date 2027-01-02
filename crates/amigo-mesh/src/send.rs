@@ -224,10 +224,6 @@ pub(crate) struct Request {
 
 impl Request {
     /// What the core gets.
-    #[cfg_attr(
-        not(any(test, feature = "fake")),
-        allow(dead_code, reason = "called by the mesh task")
-    )]
     pub(crate) fn to_core(&self, token: SendToken) -> SendRequest<'_> {
         let bytes = self.bytes.as_slice();
         let body = match self.kind {
@@ -330,10 +326,6 @@ pub struct Reply {
 
 impl Reply {
     /// `cut`: the answer was longer. `None` if the bytes cannot be from a reply.
-    #[cfg_attr(
-        not(any(test, feature = "fake")),
-        allow(dead_code, reason = "called by the mesh task")
-    )]
     pub(crate) fn new(bytes: &[u8], cut: bool) -> Option<Self> {
         ShortBytes::new(bytes).map(|bytes| Self { bytes, cut })
     }
@@ -602,10 +594,6 @@ impl fmt::Debug for Ticket {
 }
 
 /// The side of the mesh task.
-#[cfg_attr(
-    not(any(test, feature = "fake")),
-    allow(dead_code, reason = "called by the mesh task")
-)]
 impl Mesh {
     /// The next message to send. Every one needs [`end_send`](Self::end_send) later.
     pub(crate) fn take_send(self) -> Option<(SendToken, Request)> {
@@ -632,6 +620,25 @@ impl Mesh {
                 })
             })
         })
+    }
+
+    /// Ends everything that has no outcome yet, also what the mesh task has not taken.
+    pub(crate) fn end_all_sends(self, reason: FailReason) {
+        while self.take_send().is_some() {}
+        let mut row = 0;
+        while let Some(open) = self.with(|tables| {
+            let slot = tables.sends.get(usize::from(row))?;
+            let is_open = matches!(slot.state, SendState::Open);
+            Some(is_open.then(|| slot.token(row)))
+        }) {
+            if let Some(token) = open {
+                self.end_send(token, Outcome::Failed(reason));
+            }
+            let Some(next) = row.checked_add(1) else {
+                break;
+            };
+            row = next;
+        }
     }
 
     /// False if it has ended before.

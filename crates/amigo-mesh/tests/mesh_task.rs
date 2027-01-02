@@ -17,7 +17,7 @@ use amigo_core::{
     Action, Actions, ClockMark, CoreResources, EpochSecs, Event, Link, LocalOrigin, Origin,
     PersistOwner, PersistToken, QuestionId, ReplySlot, RxSlot, SendToken, TxSlot, TxToken,
 };
-use amigo_flash_mock::Operation;
+use amigo_flash_mock::{MockFlash, Operation};
 use amigo_mesh::gate::RadioGate;
 use amigo_mesh::mesh_task::{Logic, MOST_WORK, MeshTask, Parts, RESTART_LIMIT, WORK_PAUSE};
 use amigo_mesh::radio_task::{RadioPort, RadioTask, Time};
@@ -34,7 +34,7 @@ use amigo_radio::{Access, Clock, Db, Dbm, Duration, Frame, Instant, RadioState};
 use embassy_futures::block_on;
 use embassy_futures::select::select;
 use node_common::*;
-use storage_common::node::{ALL, CONFIG, CONTACTS, blank_chip, fail};
+use storage_common::node::{ALL, CONFIG, CONTACTS, blank_chip, fail, lived_in};
 
 /// What the slots of an action name. It is there only until the next call, as in the core.
 struct Said {
@@ -172,6 +172,7 @@ struct Like {
     radio_reboots: u8,
     may_transmit: bool,
     settings: bool,
+    flash: fn() -> MockFlash,
 }
 
 const ORDINARY: Like = Like {
@@ -179,6 +180,7 @@ const ORDINARY: Like = Like {
     radio_reboots: 0,
     may_transmit: true,
     settings: true,
+    flash: blank_chip,
 };
 
 fn slot<T>() -> amigo_core::Slot<T> {
@@ -201,7 +203,7 @@ impl Bench {
         }
         let board: &'static BoardCell = Box::leak(Box::default());
         let beats: &'static Beats = Box::leak(Box::default());
-        let (flash, driver) = share(blank_chip());
+        let (flash, driver) = share((like.flash)());
         let gate = RadioGate::new(permission, board.supply());
         let arbiter: &'static _ = Box::leak(Box::new(FlashArbiter::new(driver, gate)));
         let part = |range| arbiter.partition(range).unwrap();
@@ -889,6 +891,141 @@ fn board_state_reaches_the_core() {
     let last = *seen.borrow().last().unwrap();
     assert_eq!(last.battery_millivolts, Some(3900));
     assert!(last.radio_faults > 0);
+}
+
+/// Every copy that was heard, and only what has really gone out.
+#[test]
+fn raw_feed_has_what_was_on_air() {
+    let mut bench = Bench::ready(
+        ORDINARY,
+        Box::new(|event, out, said| match event {
+            Event::Command {
+                line: "configure", ..
+            } => out.push(Action::Configure {
+                link: Link::LORA,
+                config: RADIO,
+            }),
+            Event::Command { line, .. } => {
+                said.frame = vec![line.len() as u8; 20];
+                out.push(transmit(1));
+            }
+            _ => {}
+        }),
+    );
+    let feed = |bench: &Bench| std::mem::take(&mut bench.apps.0.borrow_mut().frames);
+    bench.radio.play(frame(7));
+    bench.executor.advance(ms(5));
+    bench.radio.play(frame(7));
+    bench.executor.advance(ms(5));
+    let heard = feed(&bench);
+    assert_eq!(heard.len(), 2);
+    assert!(
+        heard
+            .iter()
+            .all(|(what, bytes, _)| what == "heard" && *bytes == [7; 10])
+    );
+
+    bench.command("configure");
+    bench.executor.advance(ms(100));
+    bench.command("sent");
+    bench.executor.settle();
+    // Not before the radio says that it is out.
+    assert!(feed(&bench).is_empty());
+    bench.executor.advance(secs(2));
+    assert_eq!(bench.sent().len(), 1);
+    let airtime = time_on_air(&LORA, 20);
+    assert_eq!(feed(&bench), [("sent".into(), vec![4; 20], airtime)]);
+
+    bench.radio.tx_fails();
+    bench.command("not sent");
+    bench.executor.advance(secs(2));
+    assert!(feed(&bench).is_empty());
+}
+
+// ---- Names of contacts ----
+
+const NAMED: Like = Like {
+    flash: lived_in,
+    ..ORDINARY
+};
+
+fn names(bench: &Bench) -> Vec<String> {
+    let mut seen = bench.apps.take_seen();
+    seen.retain(|what| what.starts_with("name "));
+    seen
+}
+
+fn want(bench: &Bench, row: u8, key: u8) {
+    let wanted = (
+        amigo_core::ContactRow(row),
+        amigo_proto::PublicKey([key; 32]),
+    );
+    bench.apps.0.borrow_mut().wanted_name = Some(wanted);
+    // An application has asked.
+    bench.apps.request(Event::CommandMore(LocalOrigin::Usb));
+}
+
+#[test]
+fn a_name_is_read_and_one_that_is_not_there_ends_the_wish() {
+    let mut bench = Bench::ready(NAMED, nothing());
+    want(&bench, 0, 0x31);
+    bench.executor.advance(ms(5));
+    assert_eq!(names(&bench), [r#"name Some("Example")"#]);
+    // Another contact had this row when the name was saved, and nothing was ever saved here.
+    for (row, key) in [(0, 0x32), (1, 0x31)] {
+        want(&bench, row, key);
+        bench.executor.advance(secs(5));
+        assert_eq!(names(&bench), ["name None"]);
+    }
+}
+
+#[test]
+fn a_name_that_cannot_be_read_ends_the_wish() {
+    let mut bench = Bench::ready(NAMED, nothing());
+    fail(&mut bench.flash.borrow_mut(), Operation::Read, ALL);
+    want(&bench, 0, 0x31);
+    bench.executor.advance(secs(5));
+    assert_eq!(names(&bench), ["name None"]);
+}
+
+/// The save waits because a long frame arrives, so the name does too. Frames come all the time and
+/// drop the reading each time.
+#[test]
+fn a_name_waits_for_saves_and_frames_and_still_comes() {
+    let mut bench = Bench::ready(
+        NAMED,
+        Box::new(|event, out, _| {
+            if let Event::Command { .. } = event {
+                out.push(persist(70, PersistClass::Critical));
+            }
+        }),
+    );
+    bench.radio.play_for(ms(400), frame(1));
+    bench.executor.advance(ms(10));
+    bench.command("save");
+    bench.executor.settle();
+    want(&bench, 0, 0x31);
+    bench.take_calls();
+    for _ in 0..50 {
+        bench.radio.play(frame(2));
+        bench.executor.advance(ms(5));
+        // Each was handled at once.
+        let calls = bench.take_calls();
+        assert!(calls.contains(&"Received".into()), "{calls:?}");
+        assert!(names(&bench).is_empty());
+        assert!(
+            !bench
+                .script
+                .borrow()
+                .saves
+                .iter()
+                .any(|(token, _)| *token == save_token(70))
+        );
+    }
+    bench.executor.advance(secs(1));
+    assert_eq!(names(&bench), [r#"name Some("Example")"#]);
+    let calls = bench.take_calls();
+    assert!(calls.contains(&"Persisted".into()), "{calls:?}");
 }
 
 // ---- Log ----

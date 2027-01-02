@@ -820,6 +820,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "together"
+version = "0.1.0"
+dependencies = [
+ "amigo-core",
+ "amigo-flash-mock",
+ "amigo-mesh",
+ "amigo-outbox",
+ "amigo-proto",
+ "amigo-radio",
+ "critical-section",
+ "embassy-futures",
+ "embedded-hal-async",
+ "embedded-storage-async",
+ "messenger",
+ "rgb-sign",
+ "sensor",
+]
+
+[[package]]
 name = "tracing"
 version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
