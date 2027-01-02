@@ -388,9 +388,9 @@ fn every_future_can_be_dropped_at_every_await() {
                 }
             }
             drop(future);
-            world.advance(secs(200));
+            world.advance(secs(60));
         }
-        world.advance(secs(1800));
+        world.advance(secs(600));
         // All places are free again.
         let sent: Vec<_> = (0..8)
             .map(|_| mesh.send(Outgoing::text(PublicKey([9; 32]), "x")))
