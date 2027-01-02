@@ -372,7 +372,7 @@ fn is_relay(ctx: &Ctx<'_, '_>, hash: &[u8]) -> bool {
 
 /// The keys of an identity that takes part. A disabled relay identity does not, as if there were
 /// none.
-fn identity<'c>(ctx: &'c Ctx<'_, '_>, slot: IdentitySlot) -> Option<&'c IdentityKeys> {
+pub(crate) fn identity<'c>(ctx: &'c Ctx<'_, '_>, slot: IdentitySlot) -> Option<&'c IdentityKeys> {
     let mode = || roles::relay_mode(&ctx.m.roles, ctx.cfg.settings());
     if slot == IdentitySlot::Relay && mode() == RelayMode::Disabled {
         return None;

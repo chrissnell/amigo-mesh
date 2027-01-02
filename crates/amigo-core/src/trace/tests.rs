@@ -62,6 +62,21 @@ fn transmit(node: &mut Node) {
     });
 }
 
+/// The radio has sent them, so the rows of those that have ended are free.
+fn finish_sent(node: &mut Node) {
+    node.with(|ctx| {
+        let ended = ctx
+            .tx
+            .rows
+            .iter()
+            .filter_map(|(slot, row)| (row.owner == TxOwner::Reply).then_some(slot));
+        let ended: Vec<_> = ended.collect();
+        for slot in ended {
+            ctx.tx.rows.take(slot);
+        }
+    });
+}
+
 /// A trace at the end of its route, with these signal strengths.
 fn come_back(node: &mut Node, payload: &[u8], snrs: &[u8]) -> (Vec<Action>, Vec<InboxRow>) {
     let frame = [&[0x26, snrs.len() as u8], snrs, payload].concat();
@@ -199,6 +214,7 @@ fn four_traces_at_once() {
     let third = payload(&mut node, 3);
     assert!(is_reply(&come_back(&mut node, &third, &[1]).0, 3));
     assert!(is_reply(&come_back(&mut node, &second, &[1]).0, 2));
+    finish_sent(&mut node);
     assert_eq!(ask(&mut node, 6, &[1], one), []);
     // `send` ends one because the time is over.
     let end = |ctx: &mut Ctx<'_, '_>| {
@@ -212,6 +228,31 @@ fn four_traces_at_once() {
     node.with(end);
     assert_eq!(come_back(&mut node, &late, &[1]).0, []);
     assert_eq!(ask(&mut node, 7, &[1], one), []);
+}
+
+/// So there is always room to relay. A refused trace leaves nothing behind.
+#[test]
+fn traces_take_half_of_the_table() {
+    let mut node = relay_and_chat(|_| {});
+    let one = TraceHashSize::One;
+    let has_room = |node: &mut Node| node.with(|ctx| send::has_room(ctx)).0;
+    for token in [1, 2] {
+        assert!(has_room(&mut node));
+        assert_eq!(ask(&mut node, token, &[1], one), []);
+    }
+    assert!(!has_room(&mut node));
+    for token in 3..=8 {
+        let refused = ask(&mut node, token, &[1], one);
+        assert_eq!(refused, [failed(token, FailReason::QueueFull)]);
+    }
+    let count = |ctx: &mut Ctx<'_, '_>| {
+        let pending = ctx.m.trace.pending.iter().flatten().count();
+        (pending, ctx.tx.rows.iter().count())
+    };
+    assert_eq!(node.with(count).0, (2, 2));
+    node.with(|ctx| send::on_cancel(ctx, SendToken(1)));
+    assert!(has_room(&mut node));
+    assert_eq!(ask(&mut node, 3, &[1], one), []);
 }
 
 #[test]
