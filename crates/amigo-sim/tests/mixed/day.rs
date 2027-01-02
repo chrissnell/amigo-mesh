@@ -630,9 +630,11 @@ fn steps_of_ten_milliseconds_are_enough() {
         step: millis(ms),
         ..Arrangement::of(0)
     });
-    for version in stock_versions() {
-        for comparison in compare(&traffic, &arrangements, version) {
-            comparison.check();
-        }
+    let comparisons: Vec<_> = stock_versions()
+        .into_iter()
+        .flat_map(|version| compare(&traffic, &arrangements, version))
+        .collect();
+    for comparison in comparisons {
+        comparison.check();
     }
 }

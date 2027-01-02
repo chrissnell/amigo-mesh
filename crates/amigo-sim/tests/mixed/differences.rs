@@ -518,9 +518,12 @@ fn own_texts_that_come_back_are_refused() {
         script(w, alice.node, vec![frame], secs(1), secs(20));
         let times = shown(w, alice, "pay me");
         w.finish();
-        times
+        // If both keys begin alike, this is the packet that she has sent, and nobody takes it for a new one.
+        (times, alice.key.0[0] != bob.key.0[0])
     };
-    differ(2, scenario, |times, ours| *times == usize::from(!ours));
+    differ(2, scenario, |(times, is_new), ours| {
+        *times == usize::from(!ours && *is_new)
+    });
 }
 
 /// A repeater sends an advert to its neighbours and a flooded one in the same second. MeshCore gives both the
