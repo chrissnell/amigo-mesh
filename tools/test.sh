@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests of the host workspace, without the simulations that simulate.sh runs.
+# Tests of the host workspace and the examples, without the simulations that simulate.sh runs.
 # A failure is never retried: everything here must be repeatable.
 set -euo pipefail
 
@@ -23,7 +23,8 @@ run() {
     fi
 }
 run 'tests' --locked --workspace --exclude amigo-mesh --all-features -E "$filter"
-run 'tests of amigo-mesh' --locked -p amigo-mesh
+run 'tests of amigo-mesh' --locked -p amigo-mesh --features fake
+run 'tests of the examples' --locked --manifest-path examples/Cargo.toml --workspace
 
 cargo test --locked --workspace --exclude amigo-mesh --all-features --doc
-cargo test --locked -p amigo-mesh --doc
+cargo test --locked -p amigo-mesh --features fake --doc
