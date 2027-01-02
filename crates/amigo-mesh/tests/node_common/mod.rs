@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
+use amigo_core::config::StartKind;
 use amigo_core::event::{
     Area, ChangeError, CommandReply, Delivery, EditDone, Outcome, RebootReason,
 };
@@ -21,7 +22,8 @@ use amigo_mesh::mesh_task::{Apps, Facts, LogLine};
 use amigo_mesh::radio_task::Time;
 use amigo_mesh::rng::{ChaCha20Rng, NoNoise};
 use amigo_mesh::start::{
-    Boot, Interface, IntoRadio, Kept, Platform, Raw, ResetCause, Resources, Setup, StorePart, start,
+    BoardCell, Boot, Interface, IntoRadio, Kept, Platform, Raw, ResetCause, Resources, Setup,
+    StorePart, start,
 };
 use amigo_mesh::storage::driver::Simulated;
 use amigo_mesh::storage::saver::{Partitions, SeedableRng};
@@ -319,6 +321,8 @@ impl Platform for TestChip {
 pub struct AppState {
     pub requests: Vec<Event<'static>>,
     pub seen: Vec<String>,
+    /// What the interface got when the node started.
+    pub split: Option<(StartKind, &'static BoardCell)>,
     pub looks: u32,
     /// The raw feed: `heard` or `sent`, the bytes, and the time on air.
     pub frames: Vec<(String, Vec<u8>, Duration)>,
@@ -365,7 +369,8 @@ impl Interface for TestApps {
     type Handle = Handle;
     type Apps = Self;
 
-    fn split(self) -> (Handle, Self) {
+    fn split(self, start: StartKind, board: &'static BoardCell) -> (Handle, Self) {
+        self.0.borrow_mut().split = Some((start, board));
         (Handle(self.clone()), self)
     }
 }

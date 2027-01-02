@@ -464,7 +464,8 @@ pub trait Interface {
     /// The side of the mesh task.
     type Apps;
 
-    fn split(self) -> (Self::Handle, Self::Apps);
+    /// `start` is why the node started, as in [`StartReport::kind`].
+    fn split(self, start: StartKind, board: &'static BoardCell) -> (Self::Handle, Self::Apps);
 }
 
 /// For a node without applications.
@@ -475,7 +476,7 @@ impl Interface for NoInterface {
     type Handle = ();
     type Apps = NoApps;
 
-    fn split(self) -> ((), NoApps) {
+    fn split(self, _: StartKind, _: &'static BoardCell) -> ((), NoApps) {
         ((), NoApps)
     }
 }
@@ -918,7 +919,7 @@ where
     let (mesh, apps) = if is_safe {
         (None, None)
     } else {
-        let (mesh, apps) = interface.split();
+        let (mesh, apps) = interface.split(kind, board);
         (Some(mesh), Some(apps))
     };
     let task = MeshTask::new(Parts {
