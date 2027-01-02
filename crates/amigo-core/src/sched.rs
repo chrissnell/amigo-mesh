@@ -17,10 +17,10 @@ use crate::jobs;
 use crate::settings::UsbLog;
 use crate::timing::{BUSY_LIMIT, busy_retry};
 use crate::types::{
-    AirtimeSnapshot, DropReason, Link, PeerId, Rows, SendToken, ShortBytes, SleepSnapshot,
-    TxExpects, TxOwner, TxRow, TxSlot, TxState, TxToken, Uptime,
+    AirtimeSnapshot, DropReason, IdentitySlot, Link, PeerId, Rows, SendToken, ShortBytes,
+    SleepSnapshot, TxExpects, TxOwner, TxRow, TxSlot, TxState, TxToken, Uptime,
 };
-use crate::{advert, send, signer};
+use crate::{advert, reply, send, signer};
 
 /// How the time of an outgoing packet on the radio ended. Its owner gets it, but not if somebody
 /// else was sending: then it is tried again.
@@ -73,6 +73,8 @@ pub struct Outgoing<'r> {
     links: [LinkState; LINKS],
     order: u32,
     evicted: [Option<SendToken>; EVICTED],
+    /// The relay identity was disabled, and its packets are still here.
+    disabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -123,7 +125,14 @@ impl<'r> Outgoing<'r> {
             links: [LinkState::default(); LINKS],
             order: 0,
             evicted: [None; EVICTED],
+            disabled: false,
         }
+    }
+
+    /// Ends what the relay identity wants to send, and what is relayed. [`on_timer`] does it, and
+    /// until then nothing is sent.
+    pub(crate) const fn drop_disabled(&mut self) {
+        self.disabled = true;
     }
 
     /// Counts the sleep, once. Without it, nothing that was sent before is forgotten early.
@@ -153,7 +162,7 @@ impl<'r> Outgoing<'r> {
     /// are not in it: they belong to [`send::next_deadline`](crate::send::next_deadline). A time
     /// that has passed if [`on_timer`] has an end to report.
     pub fn next_deadline(&self) -> Option<Instant> {
-        if self.evicted.iter().any(Option::is_some) {
+        if self.disabled || self.evicted.iter().any(Option::is_some) {
             return Some(Instant::from_micros(0));
         }
         let results = self.links.iter().filter_map(|link| link.on_air);
@@ -337,6 +346,9 @@ fn closed(ctx: &Ctx<'_, '_>, link: Link) -> Option<FailReason> {
 /// It calls no other module. What it drops, it leaves for [`on_timer`].
 pub fn pump(ctx: &mut Ctx<'_, '_>) {
     const _: () = assert!(LINKS <= crate::core::PUMP_ACTIONS);
+    if ctx.tx.disabled {
+        return;
+    }
     for (link, _) in (0..).map(Link).zip([(); LINKS]) {
         pump_link(ctx, link);
     }
@@ -489,6 +501,9 @@ pub fn on_timer(ctx: &mut Ctx<'_, '_>) {
         ctx.outcome(token, Outcome::Failed(FailReason::QueueFull));
         return;
     }
+    if ctx.tx.disabled && end_disabled(ctx) {
+        return;
+    }
     let now = ctx.now;
     let late = (0..)
         .map(Link)
@@ -533,6 +548,60 @@ pub fn on_timer(ctx: &mut Ctx<'_, '_>) {
             finish(ctx, slot, result);
         }
         None => {}
+    }
+}
+
+/// Ends packets of a relay identity that is disabled, until one of them may have taken actions.
+/// False if none did.
+///
+/// The row of an answer to a stranger, of a search and of a trace does not say which identity sends
+/// it. If one of those waits already, it still goes out.
+fn end_disabled(ctx: &mut Ctx<'_, '_>) -> bool {
+    let waits = |ctx: &Ctx<'_, '_>| {
+        let mut rows = ctx.tx.rows.iter();
+        rows.find_map(|(slot, row)| {
+            let on_air = matches!(row.state, TxState::Transmitting { .. });
+            (!on_air && is_of_relay(ctx, row)).then_some((slot, row.owner))
+        })
+    };
+    while let Some((slot, owner)) = waits(ctx) {
+        match owner {
+            TxOwner::Relay => {
+                ctx.tx.rows.take(slot);
+                count_drop(ctx, DropReason::RelayOff);
+            }
+            TxOwner::Send(token) => {
+                ctx.tx.rows.take(slot);
+                ctx.outcome(token, Outcome::Failed(FailReason::NotAllowed));
+                return true;
+            }
+            TxOwner::Reply | TxOwner::Advert(_) => {
+                finish(ctx, slot, TxResult::Dropped(FailReason::NotAllowed));
+                return true;
+            }
+        }
+    }
+    // One on air cannot be taken back, but it is not tried again.
+    let tries_again = |ctx: &Ctx<'_, '_>| {
+        let mut rows = ctx.tx.rows.iter();
+        rows.find_map(|(slot, row)| {
+            (row.attempts_left > 0 && is_of_relay(ctx, row)).then_some(slot)
+        })
+    };
+    while let Some(row) = tries_again(ctx).and_then(|slot| ctx.tx.rows.get_mut(slot)) {
+        row.attempts_left = 0;
+    }
+    ctx.tx.disabled = false;
+    false
+}
+
+fn is_of_relay(ctx: &Ctx<'_, '_>, row: &TxRow) -> bool {
+    match row.owner {
+        TxOwner::Relay => true,
+        TxOwner::Advert(slot) => slot == IdentitySlot::Relay,
+        TxOwner::Reply | TxOwner::Send(_) => row.peer.is_some_and(|peer| {
+            matches!(peer, PeerId::Own(_)) || reply::sender(ctx, peer) == Some(IdentitySlot::Relay)
+        }),
     }
 }
 

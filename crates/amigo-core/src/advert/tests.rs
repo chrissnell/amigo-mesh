@@ -409,7 +409,8 @@ fn disabled_relay_is_silent_and_a_paused_one_is_not() {
     assert_eq!(refused.0, Err(FailReason::NotAllowed));
 
     set(&mut node, SettingOf::Relay(RelayMode::On));
-    assert_eq!(run(&mut node, HOUR).len(), 1);
+    // One because it is new to the others, and one by its timer.
+    assert_eq!(run(&mut node, HOUR).len(), 2);
     // Also one that waits for its signature.
     let asked = node.with(|ctx| request(ctx, IdentitySlot::Relay, Scope::Flood, Duration::ZERO));
     assert_eq!(asked.0, Ok(()));
