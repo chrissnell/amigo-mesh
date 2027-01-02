@@ -109,8 +109,11 @@ async fn run_radio(runner: RadioRunner<RadioParts, EmbassyTime>) {
 }
 
 #[embassy_executor::task]
-async fn run_mesh(runner: MeshRunner<MeshSide, FlashOfNode, EmbassyTime, Esp32S3, 200, 400>) {
-    runner.run().await
+fn run_mesh(
+    runner: MeshRunner<MeshSide, FlashOfNode, EmbassyTime, Esp32S3, 200, 400>,
+) -> impl Future<Output = !> {
+    // Not an `async fn`, which would keep a second copy of the runner.
+    runner.run()
 }
 
 type Input = UsbSerialJtagRx<'static, Async>;
