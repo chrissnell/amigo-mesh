@@ -6,6 +6,8 @@
 //! A request is delivered once. Its sender repeats it until it hears an answer, so the last
 //! answers are kept, and a repeat gets the same one again.
 
+use core::num::NonZeroU32;
+
 use amigo_proto::build::{self, MAX_DATAGRAM, MAX_GROUP_DATA};
 use amigo_proto::{
     BuildError, GroupData, GroupText, NodeType, PayloadType, PlainBuf, Position, PublicKey, Text,
@@ -27,6 +29,7 @@ use crate::event::{
 use crate::limits::{PENDING_REPLIES, PORTS, REPLY_TIME};
 use crate::neighbour::{keep, unproven};
 use crate::reply::{self, ReplyContext};
+use crate::send::Release;
 use crate::signer;
 use crate::tables::{Clients, Contacts};
 use crate::types::{
@@ -205,6 +208,20 @@ pub fn on_text_listeners(ctx: &mut Ctx<'_, '_>, any: bool) {
 /// [`send::on_send`](crate::send::on_send) when the message is really sent, because this takes
 /// its timestamp and number. No actions.
 pub fn encode(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>) -> Result<Encoded, FailReason> {
+    encode_release(ctx, request, &mut Release::default())
+}
+
+/// [`encode`] for a message that was held. No actions.
+///
+/// In a later release of a held message, data has the same time, so its receiver knows it. A
+/// command has the same number, and is never carried out twice because of that. Its time is a new
+/// one: the receiver says nothing to a command that is older than the last request, and could not
+/// say that the number is too low. The signature does not cover the time.
+pub fn encode_release(
+    ctx: &mut Ctx<'_, '_>,
+    request: &SendRequest<'_>,
+    release: &mut Release,
+) -> Result<Encoded, FailReason> {
     let (port, bytes, want_reply, sign) = match request.body {
         Body::Port {
             port,
@@ -243,14 +260,23 @@ pub fn encode(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>) -> Result<Encode
     };
     // Before the time and the number, which are used up.
     message.encode().map_err(too_large)?;
-    let time = ctx.time.unique(ctx.now)?;
-    message.tag = time.0;
     if sign {
-        message.number = Some(signer::next_number(ctx, &to, time));
+        let time = ctx.time.unique(ctx.now)?;
+        let kept = release.stamp.map(NonZeroU32::get);
+        let number = kept.unwrap_or_else(|| signer::next_number(ctx, &to, time));
+        release.stamp = NonZeroU32::new(number);
+        (message.tag, message.number) = (time.0, Some(number));
+    } else {
+        message.tag = release.time(ctx)?.0;
+    }
+    let mut data = message.encode().map_err(too_large)?;
+    if let Some(extra) = release.extra().filter(|_| !sign) {
+        // Behind the length that it says, where the receiver does not look.
+        data.extend(&[extra]).map_err(too_large)?;
     }
     Ok(Encoded {
         kind: PayloadType::Req,
-        data: message.encode().map_err(too_large)?,
+        data,
         sign,
     })
 }
@@ -616,8 +642,15 @@ fn answer(
         more: more || fits.is_some_and(|fits| fits.len() < data.len()),
         data: fits.unwrap_or(data),
     };
-    let data = reply.encode().map_err(too_large)?;
+    let mut data = reply.encode().map_err(too_large)?;
     let kind = PayloadType::Response;
+    // Makes a repeat of it another packet, or relays would drop that as a copy. It is behind the
+    // length that the answer says. The longest answers have no room for it.
+    if data.as_slice().len() < context.max_len(kind).min(MAX_DATAGRAM) {
+        let mut random = [0];
+        ctx.rng.fill_bytes(&mut random);
+        data.extend(&random).map_err(too_large)?;
+    }
     reply::send(ctx, context, kind, data.as_slice(), REPLY_DELAY, false)
 }
 

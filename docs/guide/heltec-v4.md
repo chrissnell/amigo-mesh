@@ -82,7 +82,8 @@ edge: at least half the bandwidth, so for 62.5 kHz use 868.1 or 868.3 MHz instea
 
 ## 5. Try it
 
-- `advert` tells other nodes that yours is there.
+- `advert` tells other nodes that yours is there. It does not say where, unless you `set lat` and `set lon`, and
+  then `set advert.loc prefs`.
 - Send the text `ping` to the node from a contact. It answers `pong`. To `battery` it answers the voltage
   of its battery.
 

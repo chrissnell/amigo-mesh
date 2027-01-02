@@ -165,7 +165,11 @@ impl<'a> Outgoing<'a> {
     /// For a contact that sleeps: keeps the message here until that node is heard, and sends it
     /// then, at most this much later. Only for messages to a contact.
     ///
-    /// It is kept in memory, so a restart loses it.
+    /// It is kept in memory, so a restart loses it. Data can have one byte less than usual.
+    ///
+    /// If you need every item, do not send the same contact some messages with this and some
+    /// without. A newer one can overtake one that waits, and the contact then no longer takes the
+    /// older one. That one ends with [`FailReason::Expired`] or [`FailReason::Stale`].
     pub const fn hold_until_heard(mut self, limit: Duration) -> Self {
         self.hold = Some(limit);
         self
@@ -369,14 +373,16 @@ pub enum FailReason {
     NotAllowed,
     /// See [`Ticket::cancel`].
     Cancelled,
-    /// The contact was not heard in the time for which the message was held.
+    /// The time for which the message was held is over. The contact was never heard, or it did not
+    /// answer. So the message may have arrived, and a command may have been carried out.
     Expired,
     /// The battery is too low to send.
     LowPower,
     /// The node is going to sleep or restarts.
     ShuttingDown,
-    /// The other node has had a command with a higher number. The next one gets a higher number
-    /// still, so send it again.
+    /// The other node has had a command with this number or a higher one, and refuses this one. If
+    /// it was held, it may have been sent before, and may have been carried out. If that does no
+    /// harm, send it again: the next one gets a higher number.
     Stale,
     /// No application on the other node listens on this port.
     NoListener,
@@ -434,10 +440,10 @@ impl fmt::Display for FailReason {
             Self::NotSetUp => "node is not set up",
             Self::NotAllowed => "not possible",
             Self::Cancelled => "cancelled",
-            Self::Expired => "never heard",
+            Self::Expired => "no answer in time",
             Self::LowPower => "battery low",
             Self::ShuttingDown => "shutting down",
-            Self::Stale => "old number, try again",
+            Self::Stale => "newer command was first",
             Self::NoListener => "nobody listens there",
             Self::Refused => "refused",
             Self::Busy => "receiver busy",

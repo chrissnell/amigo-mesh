@@ -200,6 +200,12 @@ pub struct SendOptions<'a> {
     /// Until a reply arrives, or how long to hold the message.
     pub deadline: Option<Duration>,
     /// Keep the message until its receiver is heard. For nodes that sleep.
+    ///
+    /// Without an answer it is sent again the next time, with the same time or number, so that it
+    /// is not delivered twice. But a receiver takes no data and no command that is older than what
+    /// it has. So if one that is not held goes to the same receiver in between, the held one can
+    /// be lost. It then ends with [`FailReason::Expired`] or [`FailReason::Stale`]. If every item
+    /// counts, do not mix held and not held ones to one receiver.
     pub hold: bool,
     /// Ask the receiver to confirm. Without it, the outcome is `Relayed` or `Sent`.
     pub confirm: bool,
@@ -657,11 +663,17 @@ pub enum FailReason {
     /// The token is in use.
     Duplicate,
     Cancelled,
-    /// Held for as long as allowed, and the receiver was not heard.
+    /// Held for as long as allowed. Either the receiver was never heard, or the message was sent
+    /// and nobody answered. So it may have arrived, and a command may have been carried out.
+    ///
+    /// Data also ends like this if newer data to the same receiver went in between, see
+    /// [`SendOptions::hold`].
     Expired,
     LowPower,
     ShuttingDown,
-    /// The receiver has accepted a command with this number already. The next one will be higher.
+    /// The receiver has accepted a command with this number or a higher one already, and now
+    /// refuses this one. If it was sent before, it may have arrived then and been carried out. The
+    /// next command gets a higher number.
     Stale {
         last: u32,
     },

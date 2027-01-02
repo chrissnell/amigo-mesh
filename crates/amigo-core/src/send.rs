@@ -11,6 +11,9 @@
 //! **A token belongs to one row at a time**, or to one place in the echo watch. Its outcome is
 //! given in the same step in which it leaves, so there is exactly one.
 
+use core::num::NonZeroU32;
+
+use amigo_proto::build::{MAX_ANON, MAX_DATAGRAM};
 use amigo_proto::request::KEEP_ALIVE;
 use amigo_proto::{
     AckCode, Addressed, Anon, BuildError, LoginResponse, MAX_FRAME, NodeType, Packet, PacketHash,
@@ -32,10 +35,11 @@ use crate::sched::{Outgoing, TxResult};
 use crate::settings::TextAttempts;
 use crate::timing::{direct_priority, flood_priority};
 use crate::types::{
-    ChannelId, IdentitySlot, InboxKind, InboxRow, InboxSender, InboxState, PeerId, RegionChoice,
-    RxSlot, SendToken, ShortBytes, Trust, TxExpects, TxOwner, TxRow, TxSlot, TxState, Uptime,
+    ChannelId, EpochSecs, IdentitySlot, InboxKind, InboxRow, InboxSender, InboxState, PeerId,
+    RegionChoice, RxSlot, SendToken, ShortBytes, Trust, TxExpects, TxOwner, TxRow, TxSlot, TxState,
+    Uptime,
 };
-use crate::{app, path, pipeline};
+use crate::{app, mailbox, path, pipeline};
 
 /// There are only four attempt numbers, and with them four different acknowledgements.
 const MAX_ATTEMPTS: u8 = 4;
@@ -258,16 +262,58 @@ pub fn on_settings(_ctx: &mut Ctx<'_, '_>, _area: Area) {}
 /// [`Body::ChannelData`](crate::event::Body::ChannelData),
 /// [`app::encode`](crate::app::encode) makes the contents.
 pub fn on_send(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>) {
-    if let Err(why) = try_send(ctx, request) {
+    on_release(ctx, request, &mut Release::default());
+}
+
+/// Which time the same message is sent, for one that was held. Each time has up to four attempts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Release {
+    /// From 0 to [`LAST`](Self::LAST).
+    pub number: u8,
+    /// What the receiver knows the message by: the number of a signed command, and the time of a
+    /// text or of data. `None` takes a new one and puts it here. MeshCore's own requests and
+    /// logins have none, because its servers want a new time.
+    pub stamp: Option<NonZeroU32>,
+}
+
+impl Release {
+    /// The attempts of more would not fit in MeshCore's byte.
+    pub const LAST: u8 = 62;
+
+    /// MeshCore's byte for attempts after the fourth (`BaseChatMesh.cpp:477-480`), for the first
+    /// attempt of this release. Without it, the same contents would make the same packets, which
+    /// relays and the receiver drop as copies. `None` for the first release.
+    pub(crate) const fn extra(&self) -> Option<u8> {
+        match self.number {
+            0 => None,
+            number => Some(number.saturating_mul(4)),
+        }
+    }
+
+    /// The time for a new message, or that of the first release.
+    pub(crate) fn time(&mut self, ctx: &mut Ctx<'_, '_>) -> Result<EpochSecs, FailReason> {
+        if let Some(stamp) = self.stamp {
+            return Ok(EpochSecs(stamp.get()));
+        }
+        let time = ctx.time.unique(ctx.now)?;
+        self.stamp = NonZeroU32::new(time.0);
+        Ok(time)
+    }
+}
+
+/// [`on_send`] for a message that was held, and may have been sent before.
+pub fn on_release(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>, release: &mut Release) {
+    if let Err(why) = try_send(ctx, request, release) {
         ctx.outcome(request.token, Outcome::Failed(why));
     }
 }
 
-/// Whether a send with this token has no outcome yet, as far as this module knows.
+/// Whether a send with this token has no outcome yet, here or in the [`mailbox`].
 pub fn in_use(ctx: &Ctx<'_, '_>, token: SendToken) -> bool {
     let echoes = ctx.m.send.echoes.iter().flatten();
     sends(ctx.tx).any(|(_, row)| row.owner == TxOwner::Send(token))
         || echoes.into_iter().any(|echo| echo.token == token)
+        || mailbox::in_use(&ctx.m.mailbox, token)
 }
 
 /// Whether one more packet may wait for an answer or for work with keys. All of them together may
@@ -300,7 +346,11 @@ enum Chosen {
     ZeroHop,
 }
 
-fn try_send(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>) -> Result<(), FailReason> {
+fn try_send(
+    ctx: &mut Ctx<'_, '_>,
+    request: &SendRequest<'_>,
+    release: &mut Release,
+) -> Result<(), FailReason> {
     if in_use(ctx, request.token) {
         return Err(FailReason::Duplicate);
     }
@@ -320,7 +370,7 @@ fn try_send(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>) -> Result<(), Fail
         return Err(FailReason::UnknownRegion);
     }
     match request.to {
-        Destination::Contact(key) => to_node(ctx, request, &key),
+        Destination::Contact(key) => to_node(ctx, request, &key, release),
         Destination::Channel(channel) => to_channel(ctx, request, channel),
         Destination::Neighbours => Err(FailReason::NotAllowed),
     }
@@ -335,6 +385,7 @@ fn to_node(
     ctx: &mut Ctx<'_, '_>,
     request: &SendRequest<'_>,
     key: &PublicKey,
+    release: &mut Release,
 ) -> Result<(), FailReason> {
     let options = &request.options;
     let to = receiver(ctx, request.from, key)?;
@@ -347,7 +398,7 @@ fn to_node(
         expects,
         sign,
         by_app,
-    } = message(ctx, to, request)?;
+    } = message(ctx, to, request, release)?;
 
     let path = path::known(ctx, to);
     let numbers = ctx.cfg.settings().text_attempts;
@@ -473,6 +524,7 @@ fn message(
     ctx: &mut Ctx<'_, '_>,
     to: PeerId,
     request: &SendRequest<'_>,
+    release: &mut Release,
 ) -> Result<Message, FailReason> {
     let confirmed = |expects| match request.options.confirm {
         true => expects,
@@ -513,16 +565,26 @@ fn message(
                 true => TxExpects::Reply,
                 false => confirmed(TxExpects::Reply),
             };
-            return encoded(ctx, request, expects);
+            return encoded(ctx, request, expects, release);
         }
-        Body::Signed { .. } => return encoded(ctx, request, TxExpects::Reply),
+        Body::Signed { .. } => return encoded(ctx, request, TxExpects::Reply, release),
         Body::ChannelData { .. } | Body::Advert | Body::Discover { .. } | Body::Trace { .. } => {
             return Err(FailReason::NotAllowed);
         }
     };
+    let mut data = data.map_err(too_large)?;
+    if kind == PayloadType::TxtMsg {
+        if let Some(extra) = release.extra() {
+            data.extend(&[0, extra]).map_err(too_large)?;
+        }
+        let time = release.time(ctx)?;
+        set_time(&mut data, time);
+    } else {
+        data = stamped(ctx, data)?;
+    }
     Ok(Message {
         kind,
-        data: stamped(ctx, data.map_err(too_large)?)?,
+        data,
         expects,
         sign: false,
         by_app: false,
@@ -533,8 +595,9 @@ fn encoded(
     ctx: &mut Ctx<'_, '_>,
     request: &SendRequest<'_>,
     expects: TxExpects,
+    release: &mut Release,
 ) -> Result<Message, FailReason> {
-    let encoded = hook!(ctx, 0, app::encode(request))?;
+    let encoded = hook!(ctx, 0, app::encode_release(request, release))?;
     Ok(Message {
         kind: encoded.kind,
         data: encoded.data,
@@ -563,10 +626,14 @@ const fn too_large(error: BuildError) -> FailReason {
 /// wrong, because each one is used up.
 fn stamped(ctx: &mut Ctx<'_, '_>, mut data: PlainBuf) -> Result<PlainBuf, FailReason> {
     let time = ctx.time.unique(ctx.now)?;
+    set_time(&mut data, time);
+    Ok(data)
+}
+
+fn set_time(data: &mut PlainBuf, time: EpochSecs) {
     if let Some(first) = data.as_mut_slice().first_chunk_mut() {
         *first = time.0.to_le_bytes();
     }
-    Ok(data)
 }
 
 /// How often it is sent at most.
@@ -603,7 +670,7 @@ fn code(
     data: &PlainBuf,
 ) -> AckCode {
     let acknowledged = match (kind, data.as_slice()) {
-        (PayloadType::TxtMsg, text) => Some(text),
+        (PayloadType::TxtMsg, text) => Text::parse(text).ok().map(|text| text.acknowledged()),
         // With the zeros of its padding, if it has no time.
         (PayloadType::Req, [_, _, _, _, KEEP_ALIVE, ..]) if !by_app => {
             let mut padded = data.clone();
@@ -644,6 +711,7 @@ fn next_attempt(ctx: &mut Ctx<'_, '_>, slot: TxSlot) -> Result<(), FailReason> {
     let Opened::Plain(_) = open(secret(ctx, to).ok_or(over)?, &sealed, &mut data) else {
         return Err(over);
     };
+    let data = without_excess(kind, &data)?;
     let by_app = ctx.m.send.encoded_by_app.contains(slot);
     let data = renewed(ctx, kind, by_app, attempt, data)?;
     let code = code(ctx, from, kind, by_app, &data);
@@ -707,6 +775,17 @@ fn direct_again(
     known.filter(|_| !same || attempt < numbers.direct || numbers.flood == 0)
 }
 
+/// Long contents have grown over the limit by their padding, and would be refused. What is behind
+/// the limit can only be padding.
+fn without_excess(kind: PayloadType, data: &PlainBuf) -> Result<PlainBuf, FailReason> {
+    let most = match kind {
+        PayloadType::AnonReq => MAX_ANON,
+        _ => MAX_DATAGRAM,
+    };
+    let data = data.as_slice();
+    PlainBuf::from_slice(data.get(..most).unwrap_or(data)).map_err(too_large)
+}
+
 /// The same contents as another packet, or relays would take it for a copy.
 ///
 /// MeshCore's servers answer a request only if its time is later than that of the last one
@@ -720,9 +799,14 @@ fn renewed(
 ) -> Result<PlainBuf, FailReason> {
     if kind == PayloadType::TxtMsg {
         let text = Text::parse(data.as_slice()).map_err(|_| FailReason::NoAck)?;
+        let extra = text.ack_extra();
         data = PlainBuf::from_slice(text.acknowledged()).map_err(too_large)?;
         if let Some(flags) = data.as_mut_slice().get_mut(4) {
             *flags = *flags & !0x03 | attempt & 0x03;
+        }
+        if extra != 0 {
+            let extra = extra & !0x03 | attempt & 0x03;
+            data.extend(&[0, extra]).map_err(too_large)?;
         }
         Ok(data)
     } else if by_app {

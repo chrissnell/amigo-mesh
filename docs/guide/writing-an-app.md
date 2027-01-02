@@ -222,7 +222,9 @@ async fn report(mesh: Mesh, base: PublicKey, reading: &[u8]) -> bool {
 ```
 
 `Outgoing::command` is the same with a signature, for a node that has this one on its list. To reach
-a contact that sleeps, add `hold_until_heard(limit)`.
+a contact that sleeps, add `hold_until_heard(limit)`. **If you need every item, do not mix messages with
+and without it to one contact.** A newer one can overtake one that waits, and the contact then no longer
+takes the older one.
 
 **To several contacts, one after the other.** Wait for the outcome of one message before you write to
 the next contact. Nodes confirm after a fixed short time. If two get a message at the same moment and
@@ -232,7 +234,7 @@ do not hear each other, both confirm at once, and you may hear neither, at every
 |---|---|
 | `text` | 160 |
 | `channel_text` | `mesh.status().channel_text_limit()`, because the name of the node is in front |
-| `data` | 158 |
+| `data` | 158, or 157 with `hold_until_heard` |
 | `command` | 90 |
 | `channel_data` | 158 |
 | `plain_channel_data` | 165 |
@@ -245,6 +247,8 @@ do not hear each other, both confirm at once, and you may hear neither, at every
 | `Relayed` | Another node has passed it on. The most that is known for a channel. |
 | `Sent` | It was sent, and nobody was heard passing it on |
 | `Failed(NoAck)`, `Failed(NoReply)` | Nobody confirmed or answered. **It can have arrived all the same.** |
+| `Failed(Expired)` | The time of `hold_until_heard` is over. The contact was never heard, or did not answer. **It can have arrived all the same, and a command can have been carried out.** |
+| `Failed(Stale)` | The contact has had a newer command and refuses this one. **If it was held, it can have been carried out before.** |
 | `Failed(NoListener)`, `Failed(Refused)` | No application there takes it. Sending it again does not help until somebody changes that node. |
 | `Failed(TooLarge)`, `Failed(NotAllowed)` | A mistake in your application |
 | `Failed(..)` with another reason | It did not work this time. Try again later, and not at once. Begin with a minute or two, and double it up to an hour. |

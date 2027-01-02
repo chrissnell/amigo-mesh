@@ -1,17 +1,16 @@
 use amigo_sim::app::{Event, console_expect, key_of};
 use amigo_sim::{App, Stock, World, secs};
 
+use crate::mesh::{Mix, mixes_of_versions, run_all, swaps};
 use crate::people::{log_in, log_in_in_vain, until};
-use crate::{Versions, every_mix};
 
-/// Alice - R1 - Room - Bob. Both log in; Alice posts, and the room server passes it on to Bob.
-fn room(w: &mut World, versions: Versions) {
-    let Versions { relay, rest } = versions;
-    let alice = w.add("Alice", (0, 0), Stock::companion(rest));
-    let r1 = w.add("R1", (0, 0), Stock::repeater(relay));
-    let room = w.add("Room", (0, 0), Stock::room(rest));
-    let bob = w.add("Bob", (0, 0), Stock::companion(rest));
-    w.only_links(&[(alice, r1), (r1, room), (room, bob)]);
+/// Alice - R0 - Room - Bob. Both log in; Alice posts, and the room server passes it on to Bob.
+fn room(w: &mut World, mix: &Mix) {
+    let r0 = mix.repeater(w, 0).node;
+    let alice = mix.companion(w, "Alice");
+    let room = w.add("Room", (0, 0), Stock::room(mix.rest));
+    let bob = mix.companion(w, "Bob");
+    w.only_links(&[(alice, r0), (r0, room), (room, bob)]);
     w.run_for(secs(3));
     let [a, b] = [alice, bob].map(|i| App::open(w, i));
     console_expect(w, room, "set name Room", "OK");
@@ -50,5 +49,5 @@ fn room(w: &mut World, versions: Versions) {
 
 #[test]
 fn posts_in_a_room() {
-    every_mix(room);
+    run_all(mixes_of_versions(&swaps(1)), room, |_, _| {});
 }
