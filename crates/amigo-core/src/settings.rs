@@ -248,14 +248,16 @@ pub struct TextAttempts {
     pub no_path: u8,
 }
 
-/// What the log on USB shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// What the log on USB shows. Each level also shows what the ones before it show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
 pub enum UsbLog {
     Warnings,
     Info,
     /// One line for each packet.
     Packets,
+    /// Also its path, and what it says without being opened.
+    Details,
 }
 
 /// When a node that keeps crashing is awake.

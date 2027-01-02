@@ -1,14 +1,18 @@
 //! Lines for the operator, which wait here until the console prints them.
 
+mod packet;
+#[cfg(feature = "esp32s3")]
+mod stack;
+
 use core::cell::RefCell;
 use core::fmt::{self, Write};
 
 use amigo_core::config::{EndpointKind, StartKind};
-use amigo_core::event::{Fate, Note, RecordKey};
+use amigo_core::event::{Fate, Note, RecordKey, Repeated, Through};
 use amigo_core::settings::UsbLog;
-use amigo_core::{IdentitySlot, NodeConfig};
+use amigo_core::{Counters, DropReason, IdentitySlot, NodeConfig};
 use amigo_proto::{Header, PublicKey, RouteType};
-use amigo_radio::{Dbm, Instant};
+use amigo_radio::{Dbm, Duration, Instant};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::signal::Signal;
 use heapless::{String, Vec};
@@ -27,6 +31,9 @@ pub(super) type Text = String<MAX_LOG_LINE>;
 
 /// Tasks whose stack can be watched.
 const STACKS: usize = 4;
+
+/// Reasons for a drop in one line.
+const DROPS: usize = 7;
 
 /// The version of the lines for programs. They begin with `@` and this.
 const FORMAT: u8 = 1;
@@ -125,11 +132,13 @@ impl Queue {
 /// The log on USB. It belongs in a static, because the node writes to it and the console reads
 /// it. If nobody reads it, the oldest lines are lost.
 ///
-/// It never holds a password, a private key, or what a message says.
+/// It never holds a password, a private key, or what a message says, at any level.
 pub struct Log {
     config: NodeConfig,
     queue: Mutex<Raw, RefCell<Queue>>,
     added: Signal<Raw, ()>,
+    #[cfg(feature = "esp32s3")]
+    painted: stack::Painted,
 }
 
 /// The fields of [`LogLine::Status`].
@@ -151,6 +160,8 @@ impl Log {
             config,
             queue: Mutex::new(RefCell::new(Queue::EMPTY)),
             added: Signal::new(),
+            #[cfg(feature = "esp32s3")]
+            painted: stack::Painted::new(),
         }
     }
 
@@ -177,13 +188,20 @@ impl Log {
         });
     }
 
+    /// One line with what [`set_free_stack`](Self::set_free_stack) was told, from the level
+    /// [`UsbLog::Info`] on.
+    pub fn show_free_stacks(&self, now: Instant) {
+        if !self.shows(UsbLog::Info) {
+            return;
+        }
+        let stacks = self.with(|queue| queue.stacks.clone());
+        if !stacks.is_empty() {
+            self.record(now, format_args!("event=stacks{}", FreeStacks(&stacks)));
+        }
+    }
+
     fn shows(&self, level: UsbLog) -> bool {
-        let rank = |level| match level {
-            UsbLog::Warnings => 0,
-            UsbLog::Info => 1,
-            UsbLog::Packets => 2,
-        };
-        self.with(|queue| rank(level) <= rank(queue.level))
+        self.with(|queue| level <= queue.level)
     }
 
     /// The text is made before the lock is taken, which stops interrupts.
@@ -284,6 +302,12 @@ impl Log {
             }
             LogLine::PoweringOff => self.say(now, Info, format_args!("powering off")),
             LogLine::Level(level) => self.set_level(level),
+            LogLine::Summary { counters, time } => self.summary(now, counters, time),
+            LogLine::Frame { bytes, is_sent } => {
+                if self.shows(UsbLog::Details) {
+                    self.frame(now, bytes, is_sent);
+                }
+            }
             // Each line of this kind begins with the time since the start.
             LogLine::Status {
                 uptime: _,
@@ -378,7 +402,7 @@ impl Log {
     }
 
     fn note(&self, now: Instant, note: &Note) {
-        use UsbLog::{Info, Packets, Warnings};
+        use UsbLog::{Details, Info, Packets, Warnings};
 
         match *note {
             Note::Packet {
@@ -417,6 +441,29 @@ impl Log {
                 self.record(now, format_args!("event=damaged airtime_ms={airtime}"));
             }
             Note::Damaged { .. } => {}
+            Note::Waited { hash, waited } if self.shows(Details) => {
+                let (hash, waited) = (Hex(&hash.0), waited.as_millis());
+                self.record(
+                    now,
+                    format_args!("event=waited hash={hash} waited_ms={waited}"),
+                );
+            }
+            Note::Repeat { hash, of } if self.shows(Details) => {
+                let hash = Hex(&hash.0);
+                let of = match of {
+                    Repeated::Own => "own",
+                    Repeated::Direct => "relayed",
+                    Repeated::Flood(Through::Us) => "relayed through_us=yes",
+                    Repeated::Flood(Through::Others) => "relayed through_us=no",
+                    Repeated::Flood(Through::Unknown) => "relayed through_us=unknown",
+                };
+                self.record(now, format_args!("event=repeat hash={hash} of={of}"));
+            }
+            Note::Signature { hash, good } if self.shows(Details) => {
+                let (hash, good) = (Hex(&hash.0), yes_no(good));
+                self.record(now, format_args!("event=signature hash={hash} good={good}"));
+            }
+            Note::Waited { .. } | Note::Repeat { .. } | Note::Signature { .. } => {}
             Note::TrialBegan(kind) => self.say(now, Info, format_args!("trial of {kind:?} began")),
             Note::TrialKept(kind) => self.say(now, Info, format_args!("trial of {kind:?} kept")),
             Note::TrialReverted { kind, why } => self.say(
@@ -457,7 +504,47 @@ impl Log {
         self.push(format_args!("{role} ID: {}", Hex(&key.0)));
     }
 
-    /// Only logged at the level [`UsbLog::Packets`].
+    /// What has happened since the last one, and why packets were dropped.
+    fn summary(&self, now: Instant, counters: &Counters, time: Duration) {
+        if !self.shows(UsbLog::Info) {
+            return;
+        }
+        let dropped = counters.dropped.iter().copied();
+        self.record(
+            now,
+            format_args!(
+                "event=summary seconds={} heard={} damaged={} dropped={} relayed={} \
+                 relayed_floods={} came_back={} sent={} rx_ms={} tx_ms={}",
+                time.as_secs(),
+                counters
+                    .received_flood
+                    .saturating_add(counters.received_direct),
+                counters.damaged,
+                dropped.fold(0, u32::saturating_add),
+                counters.relayed,
+                counters.relayed_flood,
+                counters.came_back,
+                counters.sent_flood.saturating_add(counters.sent_direct),
+                counters.rx_airtime.as_millis(),
+                counters.tx_airtime.as_millis(),
+            ),
+        );
+        // All of them can be too much for one line.
+        let (reasons, counts) = (
+            DropReason::ALL.chunks(DROPS),
+            counters.dropped.chunks(DROPS),
+        );
+        for drops in reasons
+            .zip(counts)
+            .map(|(reasons, counts)| Drops(reasons, counts))
+        {
+            if drops.1.iter().any(|count| *count > 0) {
+                self.record(now, format_args!("event=drops{drops}"));
+            }
+        }
+    }
+
+    /// Only logged from the level [`UsbLog::Packets`] on.
     fn status(&self, now: Instant, status: &StatusLine) {
         if !self.shows(UsbLog::Packets) {
             return;
@@ -544,6 +631,16 @@ impl fmt::Display for FreeStacks<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut stacks = self.0.iter();
         stacks.try_for_each(|(task, bytes)| write!(f, " free_stack_{}={bytes}", Value(task)))
+    }
+}
+
+/// One field for each reason with a count, such as ` Loop=2`.
+struct Drops<'a>(&'a [DropReason], &'a [u32]);
+
+impl fmt::Display for Drops<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut counts = self.0.iter().zip(self.1).filter(|(_, count)| **count > 0);
+        counts.try_for_each(|(reason, count)| write!(f, " {reason:?}={count}"))
     }
 }
 

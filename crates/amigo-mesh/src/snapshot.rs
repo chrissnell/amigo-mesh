@@ -205,7 +205,8 @@ impl Mesh {
             .unwrap_or(Status::STARTING)
     }
 
-    /// The time, or `None` until the node has learned it. See [`Status::time_source`].
+    /// The time, or `None` until the node has learned it. That can be so again after each start. It
+    /// can also jump, when somebody sets it. See [`Status::time_source`].
     pub fn time(&self) -> Option<EpochSecs> {
         self.with(|tables| tables.common.time)
     }
@@ -255,7 +256,8 @@ impl Mesh {
         }
     }
 
-    /// Says when something changes that a screen may show. At most 4 can listen.
+    /// Says when something changes that a screen may show. At most 4 can listen on a node. They take
+    /// no places of subscriptions.
     pub fn changes(&self) -> Result<Changes, SubscribeError> {
         let place = self.with(|tables| {
             let mut places = tables.common.listeners.iter_mut().enumerate();
@@ -282,7 +284,8 @@ pub struct Changed {
     pub channels: bool,
     /// See [`Mesh::status`].
     pub status: bool,
-    /// A ticket has its outcome, see [`Ticket::try_outcome`](crate::send::Ticket::try_outcome).
+    /// A message has its outcome, also one of this application or of another. See
+    /// [`Ticket::try_outcome`](crate::send::Ticket::try_outcome).
     pub sends: bool,
 }
 

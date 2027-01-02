@@ -263,7 +263,7 @@ fn relay(mut bench: Bench) -> (Bench, Vec<(Instant, Call)>) {
 #[test]
 fn packet_log_changes_no_relay_timing() {
     let (_, without) = relay(run(REPEATER, blank_chip(), false));
-    for level in [UsbLog::Warnings, UsbLog::Packets] {
+    for level in [UsbLog::Warnings, UsbLog::Packets, UsbLog::Details] {
         let settings = [REPEATER.settings, &[SettingOf::UsbLog(level)]].concat();
         let config = NodeConfig {
             settings: settings.leak(),
@@ -271,8 +271,14 @@ fn packet_log_changes_no_relay_timing() {
         };
         let (bench, calls) = relay(run(config, blank_chip(), true));
         assert!(calls == without, "{level:?}");
-        let has_packets = bench.host.take_shown().contains("event=relayed");
-        assert_eq!(has_packets, level == UsbLog::Packets);
+        let shown = bench.host.take_shown();
+        assert_eq!(shown.contains("event=relayed"), level >= UsbLog::Packets);
+        assert_eq!(shown.contains("event=summary "), level >= UsbLog::Info);
+        for event in ["path", "channel", "waited"] {
+            let event = format!("event={event} ");
+            assert_eq!(shown.contains(&event), level == UsbLog::Details, "{event}");
+        }
+        assert!(!shown.contains("lines lost"));
     }
 }
 

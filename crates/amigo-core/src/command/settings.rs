@@ -274,6 +274,7 @@ impl SettingName {
                 UsbLog::Warnings => "warnings",
                 UsbLog::Info => "info",
                 UsbLog::Packets => "packets",
+                UsbLog::Details => "details",
             }),
             Self::FloodSecondChance => reply.push(on_off(settings.relay_later_copy)),
             Self::TextAttempts => {
@@ -501,8 +502,11 @@ impl<'a> Set<'a> {
                 "warnings" => UsbLog::Warnings,
                 "info" => UsbLog::Info,
                 "packets" => UsbLog::Packets,
+                "details" => UsbLog::Details,
                 _ => {
-                    return Err(Refusal::Text("Error, must be: warnings, info, or packets"));
+                    return Err(Refusal::Text(
+                        "Error, must be: warnings, info, packets, or details",
+                    ));
                 }
             }),
             SettingName::FloodSecondChance => SettingOf::RelayLaterCopy(strict()?),
