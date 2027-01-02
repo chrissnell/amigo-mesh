@@ -147,6 +147,17 @@ impl Node {
         node
     }
 
+    /// The same, for tests that own adverts would disturb.
+    pub fn without_adverts(mut boot: BootState) -> Self {
+        let mut node = Self::new(boot.clone());
+        for identity in &mut boot.settings.identities {
+            (identity.advert_interval, identity.flood_advert_interval) = (0, 0);
+        }
+        boot.start = StartKind::Wake;
+        node.core.modules.advert = crate::advert::State::new(&boot, node.now);
+        node
+    }
+
     pub fn just_started(boot: BootState) -> Self {
         let resources = CoreResources::<4, 4, 8, 4, 4, 2, 4, 4, 4, 8>::new();
         let now = Instant::from_micros(1_000_000);

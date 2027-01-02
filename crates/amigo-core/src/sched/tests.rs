@@ -59,7 +59,7 @@ fn result_of_a_send_that_has_ended_is_counted() {
 fn limited(used: Duration, age: Duration) -> Node {
     let mut state = relaying();
     state.settings.legal_limit = LegalLimit::PerMille(1);
-    let mut node = Node::new(state);
+    let mut node = Node::without_adverts(state);
     let now = node.now;
     node.with(|ctx| ctx.tx.log.record(used, now));
     node.pass(age);
@@ -178,7 +178,7 @@ fn legal_limit_ends_our_packet_after_a_minute_and_a_relayed_one_at_once() {
 fn frame_that_the_limit_never_allows_ends_too() {
     let mut state = relaying();
     state.settings.legal_limit = LegalLimit::PerMille(0);
-    let mut node = Node::new(state);
+    let mut node = Node::without_adverts(state);
     queue_plain(&mut node, 1, 20);
     let end = node.now + Duration::from_secs(BLOCKED.into());
     assert_eq!(run_to(&mut node, end), []);

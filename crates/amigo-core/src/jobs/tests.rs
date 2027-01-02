@@ -50,7 +50,7 @@ fn work_for_strangers_is_limited() {
         (PayloadType::Advert, ADVERTS),
         (PayloadType::AnonReq, ANONYMOUS),
     ] {
-        let mut node = Node::new(relaying());
+        let mut node = Node::without_adverts(relaying());
         let to = endpoint(&node);
         let mut packets = many_keys().map(|keys| {
             let payload = match kind {

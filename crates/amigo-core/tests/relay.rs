@@ -127,6 +127,9 @@ impl Ours {
         };
         settings.relay = RelayMode::On;
         settings.multi_acks = options.multi_acks;
+        for identity in &mut settings.identities {
+            (identity.advert_interval, identity.flood_advert_interval) = (0, 0);
+        }
         if !options.delays {
             settings.tx_delay_factor = 0.0;
             settings.direct_tx_delay_factor = 0.0;
@@ -260,7 +263,11 @@ impl Pair {
         let keys = IdentityKeys::from_private(&private.try_into().unwrap()).unwrap();
         assert_eq!(keys.public().0, stock.node.public_key());
 
-        let ours = Ours::boot(keys, stock.node.radio(), options);
+        let mut ours = Ours::boot(keys, stock.node.radio(), options);
+        for _ in 0..30_000 {
+            ours.step();
+        }
+        ours.sent.clear();
         let key = ours.core.public_key(IdentitySlot::Relay).unwrap().0;
         Self {
             stock,

@@ -78,15 +78,17 @@ pub(crate) fn anonymous(from: &IdentityKeys, to: &PublicKey, data: &[u8]) -> Vec
     packet.to_payload().unwrap().as_slice().to_vec()
 }
 
+/// A chat node with a name. One without is of no interest to our endpoint.
+const ADVERT_DATA: &[u8] = b"\x81Bob";
+
 pub(crate) fn signed_advert(from: &IdentityKeys, timestamp: u32) -> Vec<u8> {
-    let data = [1];
-    let message = hash_input::advert_message(from.public(), timestamp, &data).unwrap();
+    let message = hash_input::advert_message(from.public(), timestamp, ADVERT_DATA).unwrap();
     let signature = from.sign(&[message.as_slice()]);
     advert_with(from.public(), timestamp, signature)
 }
 
 fn advert_with(key: &PublicKey, timestamp: u32, signature: Signature) -> Vec<u8> {
-    let advert = Advert::new(*key, timestamp, signature, &[1]).unwrap();
+    let advert = Advert::new(*key, timestamp, signature, ADVERT_DATA).unwrap();
     advert.to_payload().unwrap().as_slice().to_vec()
 }
 
@@ -393,7 +395,7 @@ fn disabled_relay_identity_takes_no_part() {
     for (mode, answers) in [(RelayMode::Paused, true), (RelayMode::Disabled, false)] {
         let mut state = with_channel();
         state.settings.relay = mode;
-        let mut node = Node::new(state);
+        let mut node = Node::without_adverts(state);
         let to = *node.core.public_key(IdentitySlot::Relay).unwrap();
         let login = anonymous(&keys(9), &to, &[1; 9]);
         let result = hear(&mut node, &flood_frame(PayloadType::AnonReq, &[], &login));
