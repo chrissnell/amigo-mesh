@@ -154,6 +154,14 @@ fn packet_that_the_limit_allows_by_now_is_not_ended_for_it() {
     assert_eq!(frame, node.core.frame(slot));
 }
 
+/// What the sender of packet 1 is told.
+fn over_limit() -> Action {
+    Action::Outcome {
+        token: SendToken(1),
+        outcome: Outcome::Failed(FailReason::AirtimeLimit),
+    }
+}
+
 #[test]
 fn legal_limit_ends_our_packet_after_a_minute_and_a_relayed_one_at_once() {
     let mut node = limited(Duration::from_millis(3_500), Duration::ZERO);
@@ -168,7 +176,7 @@ fn legal_limit_ends_our_packet_after_a_minute_and_a_relayed_one_at_once() {
 
     let end = start + Duration::from_secs(BLOCKED.into());
     assert_eq!(node.core.next_deadline(), Some(end));
-    assert_eq!(run_to(&mut node, end), []);
+    assert_eq!(run_to(&mut node, end), [over_limit()]);
     assert!(take_calls().contains(&"send::on_tx_result"));
     assert_eq!(node.core.status().queue, 0);
 }
@@ -181,7 +189,7 @@ fn frame_that_the_limit_never_allows_ends_too() {
     let mut node = Node::without_adverts(state);
     queue_plain(&mut node, 1, 20);
     let end = node.now + Duration::from_secs(BLOCKED.into());
-    assert_eq!(run_to(&mut node, end), []);
+    assert_eq!(run_to(&mut node, end), [over_limit()]);
     assert_eq!(node.core.status().queue, 0);
     assert!(node.core.next_deadline().is_none_or(|due| due > end));
 }

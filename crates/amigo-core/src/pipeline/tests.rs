@@ -409,11 +409,22 @@ fn disabled_relay_identity_takes_no_part() {
         assert_eq!(node.dropped(DropReason::NotForUs), u32::from(!answers));
         for (kind, payload, function) in for_us(&mut node) {
             let result = hear(&mut node, &flood_frame(kind, &[], &payload));
-            assert!(
-                result.called(function) && result.sent.is_empty(),
-                "{kind:?}"
-            );
+            assert!(result.called(function), "{kind:?}");
+            assert_only_answer(kind, &result);
         }
+    }
+}
+
+/// Nothing is relayed. Only for a path, our endpoint sends its own one back.
+fn assert_only_answer(kind: PayloadType, result: &After) {
+    if kind == PayloadType::Path {
+        let packet = result.one();
+        assert_eq!(
+            (packet.route, packet.payload_type),
+            (Route::Direct, PayloadType::Path)
+        );
+    } else {
+        assert!(result.sent.is_empty(), "{kind:?}");
     }
 }
 
@@ -570,7 +581,7 @@ fn flood_for_everybody_is_handled_and_relayed() {
                 (&[7, us][..], &payload[..])
             );
         } else {
-            assert!(result.sent.is_empty(), "{kind:?}");
+            assert_only_answer(kind, &result);
         }
         let before = node.dropped(DropReason::DuplicateFlood);
         let result = hear(&mut node, &flood_frame(kind, &[7, 8], &payload));
