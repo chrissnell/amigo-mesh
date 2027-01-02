@@ -1,7 +1,40 @@
 # Writing an application
 
-An application is a library with one `async` function. It gets a `Mesh`, and what it needs of the
-hardware, from `main`. It does not know the board, and it can run on a computer.
+An application is a library with one `async` function. `main` gives it a `Mesh` and what it needs of
+the hardware. It does not know the board, so it also runs on a computer, in tests.
+
+- [Start a new application](#how-do-i-start-a-new-application)
+- [Receive messages](#how-do-i-receive-messages)
+- [Send messages](#how-do-i-send-messages)
+- [Let the node sleep](#how-do-i-let-the-node-sleep)
+- [Save values](#how-do-i-save-values)
+- [Publish readings and settings](#how-do-i-publish-readings-and-settings)
+- [Do several things at once](#how-do-i-do-several-things-at-once)
+- [Test without a radio](#how-do-i-test-without-a-radio)
+- [Start applications in `main`](#how-do-i-start-applications-in-main)
+
+Every example here is complete, and is compiled with the tests of this library. The names are all
+in `amigo_mesh::handle`, and their documentation has the details. Larger examples:
+
+| Application | Shows |
+|---|---|
+| [`rgb-sign`](../../examples/rgb-sign/src/lib.rs) | Texts of one channel, signed commands, saved values |
+| [`messenger`](../../examples/messenger/src/lib.rs) | Contacts and channels on a screen, and what became of each message |
+| [`sensor`](../../examples/sensor/src/lib.rs) | Reports that are kept until they have arrived, a setting, sleep |
+
+## How do I start a new application?
+
+```toml
+[dependencies]
+amigo-mesh = "0.1"
+embedded-hal-async = "1.0"
+
+[dev-dependencies]
+amigo-mesh = { version = "0.1", features = ["fake"] }
+critical-section = { version = "1.2", features = ["std"] }
+```
+
+`src/lib.rs`, with `#![no_std]` as its first line:
 
 ```rust
 use amigo_mesh::handle::{Filter, Mesh, Outgoing, Sender, SubscribeError};
@@ -18,106 +51,408 @@ pub async fn run(mesh: Mesh) -> Result<(), SubscribeError> {
 }
 ```
 
-There are three complete examples:
+- For hardware, use the traits of `embedded-hal-async`, or write one of your own, like `Panel` in
+  `rgb-sign`. The board implements it.
+- Data and commands need a port. Take one from `0xC000` for a start, and see
+  [the list of ports](../ports.md) before you publish.
+- All applications on a device share the places for subscriptions and sends. Say in your
+  documentation how many you need at most.
 
-| Example | Shows |
-|---|---|
-| [`rgb-sign`](../../examples/rgb-sign/src/lib.rs) | Texts of one channel, signed commands with an answer, saved values |
-| [`messenger`](../../examples/messenger/src/lib.rs) | A screen with contacts and channels, and what became of each message |
-| [`sensor`](../../examples/sensor/src/lib.rs) | Reports that are kept until they have arrived, telemetry, a setting, sleep |
+## How do I receive messages?
 
-## Dependencies
+Subscribe once, before the loop. Messages that come before that are not for you.
 
-An application needs `amigo-mesh`, and if it keeps records, `amigo-outbox`. For hardware it uses
-traits: those of `embedded-hal-async`, such as `DelayNs`, or its own, such as `Panel` in
-`rgb-sign`. The board implements them.
-
-## Rules
-
-- **Send reports to a contact, not to a channel.** Every relay in reach repeats a message in a
-  channel, and nobody confirms it.
-- **Look at the outcome.** `Delivered` means that the other node has the message. If its
-  application must have done something with it, use `want_reply` and look at the answer.
-- **The same message can come twice**, for example if the sender restarted before it saw the
-  confirmation. Put a number in what must be counted once. Only signed commands come once.
-- **For anything that a stranger must not do, use `Filter::from_admin`.** Anyone in a channel can
-  write any name. Signed commands go only to such a subscription, and never to one without it.
-- **Answer every command, also one that you refuse.** Its number is used up, and its sender only
-  knows that it has arrived. That is why `from_admin` cannot be combined with `contact`: look at
-  `sender`, and say no.
-- **A confirmation does not mean that your filter let the message through.** The node confirms it as
-  soon as an application receives texts, or data on this port.
-- **A text from a room can be from any of its members.** `direct()` leaves them out.
-- **Waiting is free, and read your queues.** If one is full, its oldest messages are dropped, and
-  `missed` counts them. Signed commands stay as long as the subscription lives. When there is no
-  room for another, its sender is told that the node is busy.
-- **All applications on a device share the places** for subscriptions and for messages on their way.
-  A message with `hold_until_heard` keeps its place for as long as it is held. Whoever writes `main`
-  adds up what each application needs, and gives the sum to `Resources`. So say in your
-  documentation how many subscriptions and messages you need at most.
-- **Everything except flash is lost at a restart**: queues, tickets, telemetry and messages held
-  with `hold_until_heard`.
-- **Use a port of your own.** See [the list of ports](../ports.md). The private ones, from
-  `0xC000`, are good for a start.
-
-## Sending without waiting
-
-`send_and_wait` can take a minute, and an application that waits for it reads no commands meanwhile.
-If it must do both, let it keep the ticket and wait for everything in one place:
+**Texts to this node:**
 
 ```rust
-let mut report: Option<Ticket> = None;
-loop {
-    let ended = async {
-        match &mut report {
-            Some(ticket) => ticket.outcome().await,
-            None => core::future::pending().await,
+use amigo_mesh::handle::{Filter, Mesh, SubscribeError};
+
+async fn run(mesh: Mesh) -> Result<(), SubscribeError> {
+    let mut texts = mesh.subscribe(Filter::text().direct())?;
+    loop {
+        let message = texts.next().await;
+        show(message.text());
+    }
+}
+
+fn show(_text: &str) {}
+```
+
+**One channel.** An operator can add it later, so look again when the channels change:
+
+```rust
+use amigo_mesh::handle::{Filter, Mesh, Sender, SubscribeError};
+
+async fn run(mesh: Mesh) -> Result<(), SubscribeError> {
+    let mut changes = mesh.changes()?;
+    let channel = loop {
+        // The first time, this returns at once.
+        changes.next().await;
+        if let Some(channel) = mesh.channel_named("weather").await {
+            break channel;
         }
     };
-    match select(commands.next(), ended).await {
-        Either::First(command) => {
-            carry_out(&command).await;
-            report = mesh.send(Outgoing::data(base, PORT, &state())).ok();
+    let mut texts = mesh.subscribe(Filter::text().channel(channel.id))?;
+    loop {
+        let message = texts.next().await;
+        // Anyone in the channel can use any name.
+        if let Sender::Claimed(name) = message.sender() {
+            show(name, message.text());
         }
-        Either::Second(outcome) => {
-            // Look at the outcome, and send again if it must arrive.
-            report = None;
+    }
+}
+
+fn show(_name: &str, _text: &str) {}
+```
+
+**Data on a port, with an answer:**
+
+```rust
+use amigo_mesh::handle::{Filter, Mesh, Port, SubscribeError};
+
+const PORT: Port = Port(0xC000);
+
+async fn run(mesh: Mesh) -> Result<(), SubscribeError> {
+    let mut questions = mesh.subscribe(Filter::port(PORT).direct())?;
+    loop {
+        let question = questions.next().await;
+        let answer: &[u8] = match question.bytes() {
+            [0] => b"21.5",
+            _ => b"?",
+        };
+        // An error if the sender did not ask for an answer. Then there is nobody to tell.
+        let _ = question.reply(answer).await;
+    }
+}
+```
+
+**Signed commands.** For everything that a stranger must not do. Only people on the node's list of
+signers can send them, and each arrives once:
+
+```rust
+use amigo_mesh::handle::{Filter, Mesh, Port, SubscribeError};
+
+const PORT: Port = Port(0xC000);
+
+async fn run(mesh: Mesh) -> Result<(), SubscribeError> {
+    let mut commands = mesh.subscribe(Filter::port(PORT).from_admin())?;
+    loop {
+        let command = commands.next().await;
+        let done = match command.bytes() {
+            [on @ 0..=1] => {
+                switch(*on == 1);
+                true
+            }
+            _ => false,
+        };
+        // Answer also what you refuse. The sender only knows that the command has arrived.
+        let _ = command.reply(&[u8::from(done)]).await;
+    }
+}
+
+fn switch(_on: bool) {}
+```
+
+Rules:
+
+- **Other messages than signed commands can come twice.** Put a number into what must be counted
+  once.
+- **Read your queue.** When it is full, the oldest messages are dropped, and `missed` counts them.
+  Signed commands are not dropped. When there is no room for another, its sender is told so.
+- **The sender gets a confirmation as soon as an application receives texts, or data on this port.**
+  That your filter leaves the message out changes nothing.
+- A text from a room can be from any of its members. `direct()` leaves rooms out.
+- Bytes come from the radio. Check them with `match` or `get`, and never with `[i]`.
+
+## How do I send messages?
+
+**To a contact:**
+
+```rust
+use amigo_mesh::handle::{Mesh, Outcome, Outgoing, PublicKey};
+
+async fn alarm(mesh: Mesh, friend: PublicKey) -> bool {
+    match mesh.send_and_wait(Outgoing::text(friend, "water!")).await {
+        Outcome::Delivered => true,
+        // `outcome` says why in a few words, for a screen or a log.
+        outcome => {
+            log(outcome);
+            false
+        }
+    }
+}
+
+fn log(_what: impl core::fmt::Display) {}
+```
+
+**To a channel.** Nobody confirms it, and every relay in reach repeats it. So send reports to a
+contact instead:
+
+```rust
+use amigo_mesh::handle::{Mesh, Outcome, Outgoing};
+
+async fn announce(mesh: Mesh) -> Option<Outcome> {
+    let channel = mesh.channel_named("weather").await?;
+    let message = Outgoing::channel_text(channel.id, "storm is coming");
+    Some(mesh.send_and_wait(message).await)
+}
+```
+
+**Data that the other application must have stored.** `Delivered` only means that the other node has
+it. So ask for an answer:
+
+```rust
+use amigo_mesh::handle::{Mesh, Outcome, Outgoing, Port, PublicKey};
+
+const PORT: Port = Port(0xC000);
+
+async fn report(mesh: Mesh, base: PublicKey, reading: &[u8]) -> bool {
+    let message = Outgoing::data(base, PORT, reading).want_reply();
+    match mesh.send_and_wait(message).await {
+        Outcome::Replied(answer) => answer.bytes() == b"ok",
+        _ => false,
+    }
+}
+```
+
+`Outgoing::command` is the same with a signature, for a node that has this one on its list. To reach
+a contact that sleeps, add `hold_until_heard(limit)`.
+
+| Message | Most bytes |
+|---|---|
+| `text` | 160 |
+| `channel_text` | `mesh.status().channel_text_limit()`, because the name of the node is in front |
+| `data` | 158 |
+| `command` | 90 |
+| `channel_data` | 158 |
+| `plain_channel_data` | 165 |
+| An answer | `message.reply_limit()` |
+
+| Outcome | Means |
+|---|---|
+| `Delivered` | The other node has it. Only for contacts. |
+| `Replied(answer)` | The other application has answered. Only with `want_reply`. |
+| `Relayed` | Another node has passed it on. The most that is known for a channel. |
+| `Sent` | It was sent, and nobody was heard passing it on |
+| `Failed(NoAck)`, `Failed(NoReply)` | Nobody confirmed or answered. **It can have arrived all the same.** |
+| `Failed(NoListener)`, `Failed(Refused)` | No application there takes it. Sending it again does not help. |
+| `Failed(TooLarge)`, `Failed(NotAllowed)` | A mistake in your application |
+| `Failed(..)` with another reason | It did not work this time. Try again later, and not at once. |
+
+## How do I let the node sleep?
+
+On a battery, say when the node can sleep. **Until you say so, you keep it awake.** It sleeps when all
+applications agree, until the first of them wants to be awake again.
+
+```rust
+use core::time::Duration;
+
+use amigo_mesh::handle::{Either, Filter, Kv, Mesh, Message, Port, SubscribeError, select};
+use embedded_hal_async::delay::DelayNs;
+
+const PORT: Port = Port(0xC000);
+const SECONDS: u32 = 900;
+
+async fn run(mesh: Mesh, kv: Kv, mut delay: impl DelayNs) -> Result<(), SubscribeError> {
+    let mut commands = mesh.subscribe(Filter::port(PORT).from_admin())?;
+    loop {
+        let count = measure().await;
+        // First save, because sleep is a restart.
+        let _ = kv.set("count", &count.to_le_bytes()).await;
+        loop {
+            mesh.can_sleep(Some(Duration::from_secs(SECONDS.into())));
+            // If the node stays awake, this goes on as usual.
+            match select(commands.next(), delay.delay_ms(SECONDS * 1000)).await {
+                Either::First(command) => carry_out(command).await,
+                Either::Second(()) => break,
+            }
+        }
+        mesh.busy();
+    }
+}
+
+async fn measure() -> u32 {
+    7
+}
+
+async fn carry_out(command: Message) {
+    let _ = command.reply(b"ok").await;
+}
+```
+
+- **Everything that is not saved is gone after sleep**: variables, queues, messages on their way,
+  telemetry. `run` starts from its beginning. Wait for the outcome of what you send before you call
+  `can_sleep`.
+- `can_sleep(None)` means that you do not need to be woken.
+- `busy` takes the report back. Taking a message or a request for a setting does it too, so **report
+  again when you have finished with it**.
+- A message that waits in your queue also keeps the node awake.
+- Another application can wake the node earlier. If that matters, save when your turn is, and compare
+  it with `mesh.time()`.
+- Call `can_sleep` also before `run` returns. The last report stays.
+
+Only `main` can put the node to sleep. An application that never reports and a hanging one are its
+business: see `Sleep` in the documentation.
+
+## How do I save values?
+
+`main` gives each application a `Kv` of its own. Keys have up to 16 bytes.
+
+```rust
+use amigo_mesh::handle::{Kv, KvError};
+
+async fn load_level(kv: Kv) -> u8 {
+    let mut buffer = [0; 1];
+    match kv.get("level", &mut buffer).await {
+        Ok(Some([level @ 0..=100])) => *level,
+        // Nothing saved, not readable, or from another version.
+        _ => 50,
+    }
+}
+
+async fn save_level(kv: Kv, level: u8) -> Result<(), KvError> {
+    kv.set("level", &[level]).await
+}
+```
+
+Save when something has changed, and not in every loop: flash wears out. For records that must not be
+lost, such as readings, use `amigo-outbox`, as `sensor` does.
+
+## How do I publish readings and settings?
+
+Any MeshCore app can ask for the readings. An admin can change the setting:
+
+```rust
+use core::time::Duration;
+
+use amigo_mesh::handle::{Mesh, Reading, SettingError};
+
+async fn run(mesh: Mesh) -> Result<(), SettingError> {
+    let mut interval = 60;
+    let mut setting = mesh.telemetry().setting("interval", interval)?;
+    // Channels from 2. After 5 minutes the value is too old to be shown.
+    let temperature = Reading::Temperature(21.5);
+    let _ = mesh.telemetry().set(2, temperature, Some(Duration::from_secs(300)));
+    loop {
+        let request = setting.next().await;
+        match request.value().parse() {
+            // An error if it took you more than 3 seconds. Then the old value stays.
+            Ok(seconds @ 10..=3600) => {
+                if request.accept().is_ok() {
+                    interval = seconds;
+                }
+            }
+            _ => request.refuse(),
+        }
+        use_interval(interval);
+    }
+}
+
+fn use_interval(_seconds: u32) {}
+```
+
+If the setting must outlast a restart, save it before you call `accept`.
+
+## How do I do several things at once?
+
+Wait for all of them in one place, with `select`, `select3` or `select4`. Nothing is lost when one of
+the others comes first.
+
+`send_and_wait` can take a minute. If commands must not wait for it, keep the ticket instead:
+
+```rust
+use core::future::pending;
+
+use amigo_mesh::handle::{
+    Either, Filter, Mesh, Outgoing, Port, PublicKey, SubscribeError, Ticket, select,
+};
+
+const PORT: Port = Port(0xC000);
+
+async fn run(mesh: Mesh, base: PublicKey) -> Result<(), SubscribeError> {
+    let mut commands = mesh.subscribe(Filter::port(PORT).from_admin())?;
+    let mut report: Option<Ticket> = None;
+    loop {
+        let ended = async {
+            match &mut report {
+                Some(ticket) => ticket.outcome().await,
+                None => pending().await,
+            }
+        };
+        match select(commands.next(), ended).await {
+            Either::First(command) => {
+                let _ = command.reply(b"ok").await;
+                // `None` if there is no room. An older report still goes out.
+                report = mesh.send(Outgoing::data(base, PORT, b"new state")).ok();
+            }
+            Either::Second(outcome) => {
+                report = None;
+                if !outcome.arrived() {
+                    // Send it again later, if it must arrive.
+                }
+            }
         }
     }
 }
 ```
 
-Dropping the old ticket does not stop its message. After `QueueFull` there is no ticket: try again
-when `changes()` says that a send has ended.
+After `QueueFull`, try again when `mesh.changes()` says that a send has ended.
 
-## Tests
+## How do I test without a radio?
 
-With the feature `fake`, `amigo-mesh` has a mesh without a radio. A test lets the application run,
-and plays the rest of the world:
-
-```toml
-[dev-dependencies]
-amigo-mesh = { version = "0.1", features = ["fake"] }
-critical-section = { version = "1.2", features = ["std"] }
-```
+`FakeMesh` runs the application, and the test plays the rest of the world. Nothing happens by itself:
 
 ```rust
-let mut fake = FakeMesh::new();
-fake.add_contact(ANN, "Ann", NodeType::CHAT);
-let mut app = pin!(run(fake.mesh()));
-assert!(fake.run(app.as_mut()).is_pending()); // It waits for a text.
+use std::pin::pin;
 
-assert_eq!(fake.receive(Incoming::text(ANN, "hello")), SenderSees::Delivered);
-assert!(fake.run(app.as_mut()).is_pending()); // It waits for the outcome.
-let sent = fake.take_sent();
-assert_eq!(sent[0].text(), "got it");
-fake.end(sent[0].id, Outcome::Failed(FailReason::NoAck));
+use amigo_mesh::fake::{FakeMesh, Incoming, SenderSees};
+use amigo_mesh::handle::{
+    FailReason, Filter, Mesh, NodeType, Outcome, Outgoing, PublicKey, Sender,
+};
+
+async fn run(mesh: Mesh) {
+    let mut texts = mesh.subscribe(Filter::text().direct()).unwrap();
+    loop {
+        if let Sender::Node(key) = texts.next().await.sender() {
+            let _outcome = mesh.send_and_wait(Outgoing::text(key, "got it")).await;
+        }
+    }
+}
+
+const ANN: PublicKey = PublicKey([7; 32]);
+
+// In `tests/`, this has `#[test]` in front, and there is no `main`.
+fn answers_a_text() {
+    let mut fake = FakeMesh::new();
+    fake.add_contact(ANN, "Ann", NodeType::CHAT);
+    let mut app = pin!(run(fake.mesh()));
+    assert!(fake.run(app.as_mut()).is_pending()); // It waits for a text.
+
+    let text = Incoming::text(ANN, "hello");
+    assert_eq!(fake.receive(text), SenderSees::Delivered);
+    assert!(fake.run(app.as_mut()).is_pending()); // It waits for the outcome.
+
+    let sent = fake.take_sent();
+    assert_eq!(sent[0].text(), "got it");
+    fake.end(sent[0].id, Outcome::Failed(FailReason::NoAck));
+    assert!(fake.run(app.as_mut()).is_pending()); // It waits for the next text.
+}
+
+fn main() {
+    answers_a_text();
+}
 ```
 
-`receive` returns what the sender sees, which is worth a look: `NoListener` means that your filter
-does not fit. The fake panics if a test does what a real mesh cannot, such as a message from
-somebody who is not a contact. `FakeKv::hold` lets a save take time.
+- If `receive` returns `NoListener`, your filter does not fit.
+- The fake panics if a test does what a real mesh cannot, such as a text from somebody who is no
+  contact.
+- `FakeKv` is the flash, and `FakeDelay` a delay that ends when the test says so.
+- For sleep, `fake.split()` gives what `main` has. `sleep.shutdown(..)` ends when your application
+  agrees, and the permit has the time.
 
-Test at least these, because they happen: the normal case, `RadioFailed`, a full queue, and a
-restart while a message is on its way. For a restart, drop the application and use
-`FakeMesh::restart`. The examples have all four.
+Test the normal case, a failed radio (`set_radio`), no room (`set_queue_full`), and a restart while a
+message is on its way: drop the application, and call `restart`. The larger examples have all four.
+
+## How do I start applications in `main`?
+
+This section comes with the first firmware that runs applications. Until then, run them in tests.

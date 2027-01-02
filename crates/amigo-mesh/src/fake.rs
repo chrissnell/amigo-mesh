@@ -66,6 +66,11 @@ use crate::send::{FailReason, MAX_REPLY, Outcome, Outgoing, Reply};
 use crate::snapshot::{Area, Channel, Contact, Radio, Status};
 use crate::subscribe::{Direction, RawPacket, Received, ReplyError, Signal};
 
+/// Compiles the examples in the guide.
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/guide/writing-an-app.md")]
+struct Guide;
+
 /// Times that [`FakeMesh::run`] continues an application that always wakes itself.
 const MANY_POLLS: u32 = 10_000;
 
