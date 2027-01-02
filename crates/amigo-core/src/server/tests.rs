@@ -1085,3 +1085,28 @@ fn own_identity_as_a_client() {
     });
     assert!(row);
 }
+
+/// What `sensor list` and `sensor get` read.
+#[test]
+fn commands_read_the_settings_of_sensors() {
+    let mut bench = Bench::new(|_| {});
+    for (name, value) in [
+        ("gps", "1"),
+        ("rate", "60"),
+        ("gps", "0"),
+        ("old", "1"),
+        ("old", ""),
+    ] {
+        let setting = TelemetryUpdate::SensorSetting { name, value };
+        bench.node.handle(Event::Telemetry(setting));
+    }
+    bench.node.with(|ctx| {
+        let state = &ctx.m.server;
+        let all: Vec<_> = sensor_settings(state).collect();
+        assert_eq!(all, [("gps", "0"), ("rate", "60")]);
+        assert_eq!(sensor_setting(state, "gps"), Some("0"));
+        for unknown in ["old", "GPS", "gp", ""] {
+            assert_eq!(sensor_setting(state, unknown), None);
+        }
+    });
+}

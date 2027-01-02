@@ -210,6 +210,12 @@ pub fn sensor_settings(state: &State) -> impl Iterator<Item = (&str, &str)> {
     state.telemetry.settings()
 }
 
+/// The value of one of them, for `sensor get`.
+pub fn sensor_setting<'s>(state: &'s State, name: &str) -> Option<&'s str> {
+    let mut settings = sensor_settings(state);
+    settings.find_map(|(known, value)| (known == name).then_some(value))
+}
+
 /// Where the node is, from a sensor. For adverts.
 pub const fn location(state: &State) -> Option<Location> {
     state.telemetry.location
