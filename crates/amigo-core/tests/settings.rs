@@ -114,8 +114,10 @@ fn settings_defaults_match_stock() {
         assert!(!s.fem_tx_gain);
         assert_eq!((s.latitude, s.longitude), (0.0, 0.0));
         let position = match profile {
-            Profile::Companion => AdvertPosition::None,
-            Profile::Sensor | Profile::Repeater | Profile::Combined(_) => AdvertPosition::Prefs,
+            Profile::Companion | Profile::Combined(EndpointKind::Chat) => AdvertPosition::None,
+            Profile::Sensor | Profile::Repeater | Profile::Combined(EndpointKind::Sensor) => {
+                AdvertPosition::Prefs
+            }
         };
         assert_eq!(s.advert_position, position, "{profile:?}");
         assert_eq!(s.adc_multiplier, 0.0);
