@@ -8,16 +8,17 @@ use rand_chacha::rand_core::Rng;
 
 use crate::advert::sender;
 #[cfg(test)]
-use crate::advert::tests::{reply, send};
+use crate::advert::tests::send;
 use crate::config::BootState;
 use crate::core::{Ctx, Rx, hook};
 use crate::event::{Area, Body, FailReason, Outcome, SendRequest};
 use crate::neighbour::{self, one_byte, random_tag};
+use crate::reply;
+#[cfg(not(test))]
+use crate::send;
 use crate::types::{
     IdentitySlot, InboxKind, InboxRow, TxExpects, TxOwner, TxSlot, TxState, Uptime,
 };
-#[cfg(not(test))]
-use crate::{reply, send};
 
 /// Traces that wait for their return at once.
 const PENDING: usize = 4;

@@ -11,15 +11,13 @@ use amigo_radio::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::config::{BootState, EndpointKind, StartKind};
-use crate::core::{Ctx, FreshContact, Rx};
+use crate::core::{Ctx, FreshContact, Rx, hook};
 use crate::event::{
     Action, Area, Destination, FailReason, Note, Outcome, PersistClass, PersistError, RecordKey,
     RouteChoice, SendRequest,
 };
 use crate::jobs::{Signed, ToSign};
 use crate::neighbour::{self, Found};
-#[cfg(not(test))]
-use crate::reply;
 use crate::sched::TxResult;
 use crate::settings::{AdvertPosition, AutoAdd, RelayMode, Settings};
 use crate::tables::Full;
@@ -28,9 +26,7 @@ use crate::types::{
     PersistOwner, PersistToken, RegionChoice, ShortBytes, TxExpects, TxOwner, TxRow, TxSlot,
     TxState, Uptime,
 };
-use crate::{roles, server};
-#[cfg(test)]
-use tests::reply;
+use crate::{mailbox, reply, roles, server};
 
 /// Before the first advert after a start (`simple_repeater/main.cpp:114`).
 const START_DELAY: Duration = Duration::from_secs(16);
@@ -326,6 +322,7 @@ fn learn(ctx: &mut Ctx<'_, '_>, rx: &Rx<'_>, advert: &Advert<'_>) {
     let sent = EpochSecs(advert.timestamp);
     if let Some(id) = ctx.contacts.find(&advert.key) {
         if ctx.contacts.accept_advert(id, sent, now) {
+            hook!(ctx, 0, mailbox::on_heard(&advert.key));
             save(ctx, id, &data);
         }
         return;
@@ -337,6 +334,7 @@ fn learn(ctx: &mut Ctx<'_, '_>, rx: &Rx<'_>, advert: &Advert<'_>) {
         };
         match ctx.contacts.insert(contact) {
             Ok(placed) => {
+                hook!(ctx, 0, mailbox::on_heard(&advert.key));
                 save(ctx, placed.slot(), &data);
                 return;
             }

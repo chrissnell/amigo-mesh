@@ -8,7 +8,7 @@ use amigo_radio::{Db, Dbm};
 
 use super::*;
 use crate::config::Profile;
-use crate::core::tests::{Node, boot};
+use crate::core::tests::{Node, boot, take_calls};
 use crate::core::{FEW_ACTIONS, HOOK_ACTIONS, RxOrigin, hook};
 use crate::crypto::{packet_hash, verify};
 use crate::event::{Body, Event, RecordRef, SendOptions};
@@ -17,9 +17,8 @@ use crate::types::{
     ContactFlags, IdentityKeys, InboxKind, InboxRow, Link, Origin, SendToken, ShortStr,
     SleepSnapshot, TimeSource,
 };
-use crate::{advert, change};
+use crate::{advert, change, sched};
 
-pub(crate) mod reply;
 pub(crate) mod send;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -127,7 +126,7 @@ impl Heard {
         let hops = [9; 64];
         let path = PathRef::parse(self.hops as u8, &hops[..self.hops]).unwrap();
         let packet = Packet::new(self.route, PayloadType::Advert, path, payload.as_slice());
-        let frame = reply::write(&packet.unwrap());
+        let frame = sched::write(&packet.unwrap()).unwrap();
         let (packet, rx) = received(frame.as_slice());
         f(&rx, &Advert::parse(packet.payload).unwrap())
     }
@@ -236,9 +235,17 @@ fn run(node: &mut Node, time: Duration) -> Vec<(u64, IdentitySlot, Scope)> {
             });
         }
         assert!(queued(node).is_empty());
+        forget_signatures(node);
     }
     node.now = start + time;
     sent
+}
+
+/// Of packets that are gone. They would fill the queue.
+fn forget_signatures(node: &mut Node) {
+    while node.core.work(node.now, &mut node.out) {
+        assert_eq!(node.out.iter().count(), 0);
+    }
 }
 
 pub(crate) fn set(node: &mut Node, setting: Setting<'_>) {
@@ -309,8 +316,12 @@ fn advert_bytes_match_stock() {
         let from = IdentitySlot::Endpoint;
         let made = node.with(|ctx| announce(ctx, from, scope, RegionChoice::Default, None));
         let slot = made.0.unwrap();
-        assert_eq!(sign(&mut node, slot), []);
-        assert_eq!(bytes_in(&mut node, slot), hex("wire"), "{scope:?}");
+        // The node signs it and sends it at once.
+        assert!(node.core.work(node.now, &mut node.out));
+        let is_sent =
+            |action| matches!(action, Action::Transmit { slot: sent, .. } if sent == slot);
+        assert!(node.out.iter().any(is_sent));
+        assert_eq!(node.core.frame(slot), hex("wire"), "{scope:?}");
         compared += 1;
     }
     assert_eq!(compared, 2);
@@ -445,16 +456,14 @@ fn advert_waits_for_room_and_for_a_frequency() {
     let mut node = profile(Profile::Companion);
     let from = IdentitySlot::Endpoint;
     let fill = |ctx: &mut Ctx<'_, '_>| {
-        for _ in 0..4 {
-            announce(ctx, from, Scope::Flood, RegionChoice::Default, None).unwrap();
-        }
+        while announce(ctx, from, Scope::Flood, RegionChoice::Default, None).is_ok() {}
         let rows: Vec<_> = ctx.tx.rows.iter().map(|(slot, _)| slot).collect();
         request(ctx, from, Scope::ZeroHop, Duration::ZERO).unwrap();
         on_timer(ctx);
         rows
     };
     let rows = node.with(fill).0;
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 2);
     let next = node.with(|ctx| next_deadline(&ctx.m.advert)).0;
     assert_eq!(next, Some(node.now + RETRY));
     node.with(|ctx| {
@@ -494,9 +503,16 @@ fn each_token_gets_its_own_advert() {
         node.with(|ctx| hook!(ctx, HOOK_ACTIONS, advert::on_send(&request)))
             .1
     };
-    assert_eq!(ask(&mut node, 1, RouteChoice::Flood), []);
-    assert_eq!(ask(&mut node, 2, RouteChoice::Flood), []);
-    assert_eq!(ask(&mut node, 3, RouteChoice::Auto), []);
+    for (token, route) in [
+        (1, RouteChoice::Flood),
+        (2, RouteChoice::Flood),
+        (3, RouteChoice::Auto),
+    ] {
+        assert_eq!(ask(&mut node, token, route), []);
+        // Only half of the table may wait for signatures.
+        let (slot, _) = *queued(&mut node).last().unwrap();
+        assert_eq!(sign(&mut node, slot), []);
+    }
     let path = PathRef::empty(PathHashSize::One);
     let failed = |token, why| Action::Outcome {
         token: SendToken(token),
@@ -512,7 +528,6 @@ fn each_token_gets_its_own_advert() {
     let times: Vec<_> = (1..)
         .zip(adverts)
         .map(|(token, (slot, _))| {
-            assert_eq!(sign(&mut node, slot), []);
             let row = node.with(|ctx| ctx.tx.rows.get(slot).cloned()).0.unwrap();
             assert_eq!(row.owner, TxOwner::Send(SendToken(token)));
             assert_eq!(row.expects, TxExpects::Nothing);
@@ -617,12 +632,15 @@ fn timers_go_on_after_a_sleep() {
 fn replayed_advert_relayed_not_learned() {
     let mut node = relay_and_chat(|_| {});
     let first = Heard::new(NodeType::CHAT, "a", 100);
+    let is_awake = || take_calls().contains(&"mailbox::on_heard");
     assert_eq!(saves(&first.arrive(&mut node)).len(), 2);
+    assert!(is_awake());
     let before = contact(&mut node, OTHER).unwrap();
     node.now += HOUR;
     for time in [100, 99, 0] {
         let old = Heard::new(NodeType::ROOM, "b", time);
         assert_eq!(old.arrive(&mut node), []);
+        assert!(!is_awake());
         assert_eq!(contact(&mut node, OTHER).as_ref(), Some(&before));
         // It can still go on, so its signature matters.
         assert_eq!(old.precheck(&mut node), Precheck::Verify);

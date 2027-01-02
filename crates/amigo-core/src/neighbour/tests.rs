@@ -3,14 +3,14 @@ extern crate std;
 use std::vec::Vec;
 
 use super::*;
-use crate::advert::tests::{delivered, discovered, received, relay_and_chat, reply as made, set};
+use crate::advert::tests::{delivered, discovered, received, relay_and_chat, set};
 use crate::config::{EndpointKind, Profile};
 use crate::core::tests::Node;
 use crate::core::{HOOK_ACTIONS, hook};
 use crate::event::{Destination, SendOptions};
-use crate::neighbour;
 use crate::settings::SettingOf;
 use crate::types::{TxRow, TxState};
+use crate::{neighbour, sched};
 
 const KEY: PublicKey = PublicKey([0xA1; 32]);
 const REPEATERS: u8 = 1 << 2;
@@ -20,7 +20,7 @@ const SENSORS: u8 = 1 << 4;
 fn hear(node: &mut Node, payload: &[u8]) -> (Vec<Action>, Vec<InboxRow>) {
     let nowhere = PathRef::empty(PathHashSize::One);
     let packet = Packet::new(Route::Direct, PayloadType::Control, nowhere, payload);
-    let frame = made::write(&packet.unwrap());
+    let frame = sched::write(&packet.unwrap()).unwrap();
     let (packet, rx) = received(frame.as_slice());
     let (rows, actions) = node.with(|ctx| {
         hook!(

@@ -7,20 +7,16 @@ use amigo_proto::{
 use amigo_radio::{Db, Duration, Instant};
 use rand_chacha::rand_core::Rng;
 
-#[cfg(test)]
-use crate::advert::tests::reply;
 use crate::advert::{role, sender};
 use crate::config::BootState;
 use crate::core::{Ctx, Rx, RxOrigin};
 use crate::event::{Action, Area, Body, FailReason, Outcome, RouteChoice, SendRequest};
-#[cfg(not(test))]
-use crate::reply;
 use crate::settings::RelayMode;
 use crate::types::{
     EpochSecs, IdentitySlot, InboxKind, InboxRow, InboxSender, InboxState, RxSlot, SendToken,
     ShortBytes, Trust, TxExpects, TxOwner, TxSlot, Uptime,
 };
-use crate::{roles, timing};
+use crate::{reply, roles, timing};
 
 /// How long answers to a search are accepted (`simple_repeater/MyMesh.cpp:988`).
 const SEARCH_TIME: Duration = Duration::from_secs(60);

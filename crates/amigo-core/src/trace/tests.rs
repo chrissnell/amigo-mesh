@@ -38,7 +38,6 @@ fn payload(node: &mut Node, token: u32) -> Vec<u8> {
         let mut rows = ctx.tx.rows.iter();
         let owner = TxOwner::Send(SendToken(token));
         let (_, row) = rows.find(|(_, row)| row.owner == owner).unwrap();
-        assert_eq!(row.expects, TxExpects::Reply);
         let packet = Packet::parse(row.bytes.as_slice()).unwrap();
         assert_eq!(packet.payload_type, PayloadType::Trace);
         assert_eq!(
@@ -135,6 +134,9 @@ fn trace_63_hops() {
     let refused = ask(&mut node, 1, &[5; 64], one);
     assert_eq!(refused, [failed(1, FailReason::TooLarge)]);
     assert_eq!(ask(&mut node, 2, &[5; 63], one), []);
+    let expects = |ctx: &mut Ctx<'_, '_>| ctx.tx.rows.iter().map(|(_, row)| row.expects).collect();
+    let expects: Vec<_> = node.with(expects).0;
+    assert_eq!(expects, [TxExpects::Reply]);
     let refused = ask(&mut node, 3, &[], one);
     assert_eq!(refused, [failed(3, FailReason::NotAllowed)]);
     let refused = ask(&mut node, 4, &[1, 2, 3], TraceHashSize::Two);
@@ -181,6 +183,14 @@ fn four_traces_at_once() {
     let one = TraceHashSize::One;
     for token in 1..=4 {
         assert_eq!(ask(&mut node, token, &[1], one), []);
+        // Of the 4 rows here, only 2 may wait for an answer.
+        node.with(|ctx| {
+            for index in 0..4 {
+                if let Some(slot) = ctx.tx.rows.slot(index) {
+                    ctx.tx.rows.get_mut(slot).unwrap().expects = TxExpects::Nothing;
+                }
+            }
+        });
     }
     let refused = ask(&mut node, 5, &[1], one);
     assert_eq!(refused, [failed(5, FailReason::QueueFull)]);
