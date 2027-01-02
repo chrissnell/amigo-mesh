@@ -449,4 +449,229 @@ mod tests {
         drop(setting);
         assert_eq!(mesh.take_setting_answer(), Some((id, true)));
     }
+
+    /// Runs something else just before one of its locks, as an interrupt can.
+    struct Interrupted {
+        resources: AppResources<16, 4, 2, 1>,
+        /// Locks before that.
+        left: AtomicU32,
+        other: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Cell for Interrupted {
+        fn with(&self, f: &mut dyn FnMut(Tables<'_>)) {
+            if self.left.fetch_sub(1, Ordering::Relaxed) == 0 {
+                let other = self.other.lock().unwrap().take();
+                if let Some(other) = other {
+                    other();
+                }
+            }
+            self.resources.with(f);
+        }
+    }
+
+    /// Runs `test` once for each lock of the operation that it gives to its second argument,
+    /// together with what comes in between.
+    fn at_every_lock(test: impl Fn(Mesh, &dyn Fn(Box<dyn FnOnce() + Send>, &mut dyn FnMut()))) {
+        for lock in 0..1000 {
+            let cell: &'static Interrupted = Box::leak(Box::new(Interrupted {
+                resources: AppResources::new(),
+                left: AtomicU32::new(u32::MAX),
+                other: std::sync::Mutex::new(None),
+            }));
+            let mesh = Mesh {
+                cell,
+                application: 0,
+            };
+            let was_last = std::cell::Cell::new(false);
+            test(mesh, &|other, operation| {
+                *cell.other.lock().unwrap() = Some(other);
+                cell.left.store(lock, Ordering::Relaxed);
+                operation();
+                cell.left.store(u32::MAX, Ordering::Relaxed);
+                // Otherwise it comes after the operation.
+                let other = cell.other.lock().unwrap().take();
+                if let Some(other) = other {
+                    other();
+                    was_last.set(true);
+                }
+            });
+            if was_last.get() {
+                assert!(lock > 1, "only {lock} locks");
+                return;
+            }
+        }
+        panic!("it never ends");
+    }
+
+    #[test]
+    fn message_does_not_reach_the_next_subscription_in_the_same_place() {
+        at_every_lock(|mesh, run| {
+            let commands = Filter::port(Port(0xC000)).from_admin();
+            let first = mesh.subscribe(commands).unwrap();
+            let mut other = mesh.subscribe(commands).unwrap();
+            let next = Arc::new(std::sync::Mutex::new(None));
+            let to = Arc::clone(&next);
+            run(
+                Box::new(move || {
+                    drop(first);
+                    *to.lock().unwrap() = Some(mesh.subscribe(Filter::text()).unwrap());
+                }),
+                &mut || {
+                    mesh.deliver(&command());
+                },
+            );
+            let mut next = next.lock().unwrap().take().unwrap();
+            assert!(next.try_next().is_none() && next.missed() == 0);
+            assert!(other.try_next().is_some() && other.try_next().is_none());
+        });
+    }
+
+    #[test]
+    fn message_does_not_wait_for_a_later_subscription() {
+        at_every_lock(|mesh, run| {
+            let commands = Filter::port(Port(0xC000)).from_admin();
+            let first = mesh.subscribe(commands).unwrap();
+            run(Box::new(move || drop(first)), &mut || {
+                mesh.deliver(&command());
+            });
+            assert!(mesh.subscribe(commands).unwrap().try_next().is_none());
+        });
+    }
+
+    #[test]
+    fn there_are_never_too_many_ports() {
+        use amigo_core::limits::PORTS;
+
+        let ports = || (0xC000..).map(|port| Filter::port(Port(port)));
+        at_every_lock(|mesh, run| {
+            let mut kept: std::vec::Vec<_> = ports()
+                .take(PORTS - 1)
+                .map(|filter| mesh.subscribe(filter).unwrap())
+                .collect();
+            let (mut one, two) = (None, Arc::new(std::sync::Mutex::new(None)));
+            let to = Arc::clone(&two);
+            run(
+                Box::new(move || {
+                    *to.lock().unwrap() = mesh.subscribe(Filter::port(Port(0xD000))).ok();
+                }),
+                &mut || one = mesh.subscribe(Filter::port(Port(0xD001))).ok(),
+            );
+            let two = two.lock().unwrap().take();
+            assert!(one.is_some() != two.is_some(), "there is room for one");
+            // Another one on a known port always fits.
+            kept.push(mesh.subscribe(Filter::port(Port(0xC000))).unwrap());
+
+            drop((kept, one, two));
+            let all: std::vec::Vec<_> =
+                ports().take(PORTS + 1).map(|f| mesh.subscribe(f)).collect();
+            assert!(
+                all[..PORTS].iter().all(Result::is_ok),
+                "all places are back"
+            );
+            assert!(all[PORTS].is_err());
+        });
+    }
+
+    #[test]
+    fn port_has_its_place_until_its_last_subscription_ends() {
+        use amigo_core::limits::PORTS;
+
+        at_every_lock(|mesh, run| {
+            let on = |port| mesh.subscribe(Filter::port(Port(port)));
+            let _kept: std::vec::Vec<_> = (1..PORTS as u16).map(|n| on(0xC000 + n)).collect();
+            let mut first = on(0xC000).ok();
+            let second = Arc::new(std::sync::Mutex::new(None));
+            let to = Arc::clone(&second);
+            run(
+                Box::new(move || {
+                    let port = Filter::port(Port(0xC000));
+                    *to.lock().unwrap() = Some(mesh.subscribe(port).unwrap());
+                }),
+                &mut || drop(first.take()),
+            );
+            assert!(on(0xD000).is_err());
+            drop(second.lock().unwrap().take());
+            assert!(on(0xD000).is_ok());
+        });
+    }
+
+    #[test]
+    fn subscription_without_a_place_keeps_no_port() {
+        let resources: &'static AppResources<1> = Box::leak(Box::new(AppResources::new()));
+        let mesh = Mesh::new(resources);
+        let on = |port| mesh.subscribe(Filter::port(Port(port)));
+        let first = mesh.subscribe(Filter::text()).unwrap();
+        for port in 0xC000..0xC020 {
+            assert!(on(port).is_err());
+        }
+        drop(first);
+        assert!(on(0xD000).is_ok());
+    }
+
+    #[test]
+    fn value_that_is_cleared_and_set_again_stays() {
+        at_every_lock(|mesh, run| {
+            let telemetry = mesh.telemetry();
+            let mut core = std::collections::HashMap::new();
+            let mut take_all = || {
+                while let Some(update) = mesh.take_telemetry() {
+                    match update {
+                        telemetry::Update::Set(channel, reading, _) => {
+                            core.insert(channel, reading);
+                        }
+                        telemetry::Update::Clear(channel, _) => {
+                            core.remove(&channel);
+                        }
+                        telemetry::Update::Setting(..) => {}
+                    }
+                }
+            };
+            for channel in 2..5 {
+                telemetry
+                    .set(channel, Reading::Percentage(1), None)
+                    .unwrap();
+            }
+            take_all();
+            // Now channel 4 moves to a place before its old one.
+            telemetry.clear(2, ReadingKind::Percentage);
+            telemetry.set(3, Reading::Percentage(2), None).unwrap();
+            run(
+                Box::new(move || {
+                    telemetry.clear(4, ReadingKind::Percentage);
+                    telemetry.set(4, Reading::Percentage(3), None).unwrap();
+                }),
+                &mut take_all,
+            );
+            take_all();
+            assert_eq!(core.len(), 2);
+            assert_eq!(core[&3], Reading::Percentage(2));
+            assert_eq!(core[&4], Reading::Percentage(3));
+        });
+    }
+
+    #[test]
+    fn nobody_sleeps_while_an_application_is_busy() {
+        const START: Instant = Instant::from_micros(0);
+        at_every_lock(|mesh, run| {
+            let (mut sleep, applications) = Applications::new(mesh).split::<3>();
+            for application in applications {
+                application.can_sleep(None);
+            }
+            let cx = &mut Context::from_waker(Waker::noop());
+            let mut asked = pin!(sleep.shutdown(Duration::ZERO, None));
+            assert!(asked.as_mut().poll(cx).is_pending());
+            run(Box::new(move || applications[1].busy()), &mut || {
+                if mesh.sleep_request(START).is_some() {
+                    let _ = mesh.answer_sleep(START, Ok(()));
+                }
+            });
+            assert!(asked.as_mut().poll(cx).is_pending());
+            assert!(mesh.sleep_request(START).is_none());
+            applications[1].can_sleep(None);
+            assert!(mesh.sleep_request(START).is_some());
+            assert!(mesh.answer_sleep(START, Ok(())));
+            assert!(asked.poll(cx).is_ready());
+        });
+    }
 }
