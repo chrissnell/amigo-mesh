@@ -14,15 +14,15 @@ use crate::people::add_contact;
 /// How long a phone waits for an acknowledgement.
 const WAIT: u64 = 15;
 
-struct Person {
-    node: NodeId,
-    key: PublicKey,
+pub struct Person {
+    pub node: NodeId,
+    pub key: PublicKey,
     /// Only MeshCore's has one.
-    app: Option<App>,
+    pub app: Option<App>,
 }
 
 /// The people in these two places know each other's keys, but no paths.
-fn people(w: &mut World, mix: &Mix, places: [usize; 2]) -> [Person; 2] {
+pub fn people(w: &mut World, mix: &Mix, places: [usize; 2]) -> [Person; 2] {
     let keys = [1, 2].map(|n| {
         let mut private = [0x40; 64];
         private[2] = n;
@@ -59,7 +59,7 @@ fn people(w: &mut World, mix: &Mix, places: [usize; 2]) -> [Person; 2] {
 }
 
 /// The apps of MeshCore's people get the other one's key. Called when all have started.
-fn introduce(w: &mut World, people: &[Person; 2]) {
+pub fn introduce(w: &mut World, people: &[Person; 2]) {
     for (person, other) in people.iter().zip(people.iter().rev()) {
         if let Some(app) = person.app {
             add_contact(w, app, &other.key, NodeType::CHAT);
@@ -68,7 +68,7 @@ fn introduce(w: &mut World, people: &[Person; 2]) {
 }
 
 /// How often the person was shown this text since the last call.
-fn shown(w: &mut World, person: &Person, text: &str) -> usize {
+pub fn shown(w: &mut World, person: &Person, text: &str) -> usize {
     let bytes = text.as_bytes();
     match person.app {
         Some(app) => {
@@ -103,7 +103,7 @@ fn attempt(w: &mut World, app: App, to: &PublicKey, time: u32, number: u8, text:
 
 /// Sends a text until it is acknowledged: three times along the path, and then as a flood. A phone with
 /// MeshCore's companion has to forget the path itself. It must be read, and with ours only once.
-fn letter(w: &mut World, from: &Person, to: &Person, text: &str) {
+pub fn letter(w: &mut World, from: &Person, to: &Person, text: &str) {
     shown(w, to, text);
     let arrived = match from.app {
         Some(app) => {
