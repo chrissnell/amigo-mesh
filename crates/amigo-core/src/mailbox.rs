@@ -55,9 +55,10 @@ pub fn on_outcome(_ctx: &mut Ctx<'_, '_>, _token: SendToken, _outcome: Outcome) 
     Handled::No
 }
 
-/// This node is awake: it has sent a new advert with a valid signature, or a packet that its key
-/// opened. Only marks what is held for it. [`on_timer`] lets it go, one message in each call. No
-/// actions.
+/// This node is awake. Called by [`advert::on_advert`](crate::advert::on_advert) for a valid
+/// advert that is newer than the last one, because anybody can send an old one again, and by the
+/// pipeline for a packet that the node's key opened. Only marks what is held for it. [`on_timer`]
+/// lets it go, one message in each call. No actions.
 pub fn on_heard(_ctx: &mut Ctx<'_, '_>, _key: &PublicKey) {}
 
 /// Before sleep, held messages end with `ShuttingDown`. Those that do not fit in this call follow

@@ -1,6 +1,6 @@
 //! Relaying.
 
-use amigo_proto::{Ack, Packet, PathBuf, PayloadBuf, PayloadType, Route};
+use amigo_proto::{Multipart, Packet, PathBuf, PayloadBuf, PayloadType, Route};
 use amigo_radio::{Db, Duration};
 
 use crate::core::{Ctx, Rx, RxOrigin};
@@ -118,11 +118,12 @@ pub(crate) fn forward_ack(
         let (payload_type, payload) = if remaining == 0 {
             (PayloadType::Ack, PayloadBuf::from_slice(ack))
         } else {
-            let copy = Ack::parse(ack).map(|ack| ack.to_multipart(remaining));
-            let Ok(Ok(copy)) = copy else {
-                continue;
+            let copy = Multipart {
+                remaining,
+                inner_type: PayloadType::Ack,
+                inner: ack,
             };
-            (PayloadType::Multipart, Ok(copy))
+            (PayloadType::Multipart, copy.to_payload())
         };
         let Ok(payload) = payload else {
             continue;
