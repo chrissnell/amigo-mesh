@@ -1154,7 +1154,7 @@ fn sizes() {
     println!("AppResources: {all}, of these messages: {}", {
         all - size_of::<AppResources<8, 1>>()
     });
-    assert!(all <= 14 * 1024, "{all}");
+    assert!(all <= 15 * 1024, "{all}");
 }
 
 // ---- What a dropped permit, a full table or a second call does ----

@@ -1,5 +1,8 @@
 //! A hand-held device that sends texts to people and channels, and shows what comes in.
 //!
+//! It sends one text after the other: two people who do not hear each other would confirm at the
+//! same moment, and neither would be heard.
+//!
 //! What it shows is only in memory, and gone after a restart.
 //!
 //! It never reports that it can sleep, so it keeps its node awake.
@@ -9,12 +12,15 @@
 use core::time::Duration;
 
 use amigo_mesh::handle::{
-    Channel, Contact, Either3, Filter, Mesh, Message, NodeType, Outcome, Outgoing, Sender,
-    ShortStr, Status, SubscribeError, Ticket, select3,
+    Channel, Contact, Either3, FailReason, Filter, Mesh, Message, NodeType, Outcome, Outgoing,
+    Sender, ShortStr, Status, SubscribeError, Ticket, select3,
 };
 
 /// Lines that are kept.
 pub const LINES: usize = 12;
+
+/// Texts that can wait for the ones before them.
+pub const MOST_HELD: usize = LINES / 2;
 
 /// How long a text waits for somebody who is not there.
 const WAIT_FOR_PEER: Duration = Duration::from_secs(24 * 3600);
@@ -91,7 +97,12 @@ pub enum Line {
 }
 
 pub enum State {
+    /// It is sent when the text before it has ended.
+    Held,
+    /// It is on its way.
     Waiting(Ticket),
+    /// It is sent when the other is heard. Meanwhile other texts go out.
+    WaitingForPeer(Ticket),
     Ended(Outcome),
 }
 
@@ -107,10 +118,8 @@ pub async fn run<T: Terminal>(mesh: Mesh, mut terminal: T) -> Result<(), Subscri
     loop {
         match select3(terminal.next_input(), texts.next(), changes.next()).await {
             Either3::First(Input::NextPeer) => screen.peer = peer(mesh, screen.peer, true).await,
-            Either3::First(Input::Send(text)) => screen.send(mesh, text, None),
-            Either3::First(Input::SendWhenHeard(text)) => {
-                screen.send(mesh, text, Some(WAIT_FOR_PEER));
-            }
+            Either3::First(Input::Send(text)) => screen.hold(text),
+            Either3::First(Input::SendWhenHeard(text)) => screen.send_when_heard(mesh, text),
             Either3::First(Input::Cancel) => screen.cancel(),
             Either3::Second(message) => {
                 let missed = texts.missed();
@@ -133,28 +142,46 @@ pub async fn run<T: Terminal>(mesh: Mesh, mut terminal: T) -> Result<(), Subscri
             }
         }
         screen.status = mesh.status();
-        screen.update();
+        screen.update(mesh);
         terminal.show(&screen).await;
     }
 }
 
 impl Screen {
+    /// The oldest line goes, unless it is still needed to send a text.
     fn add(&mut self, line: Line) {
-        self.lines.rotate_right(1);
+        let can_go = |line: &Option<Line>| {
+            let is_needed = |state: &State| matches!(state, State::Held | State::Waiting(_));
+            !matches!(line, Some(Line::Sent { state, .. }) if is_needed(state))
+        };
+        let Some(last) = self.lines.iter().rposition(can_go) else {
+            return;
+        };
+        if let Some(lines) = self.lines.get_mut(..=last) {
+            lines.rotate_right(1);
+        }
         self.lines[0] = Some(line);
     }
 
-    fn send(&mut self, mesh: Mesh, text: Text, wait: Option<Duration>) {
+    fn hold(&mut self, text: Text) {
         let Some(to) = self.peer else { return };
-        let message = match (&to, wait) {
-            (Peer::Channel(channel), _) => Outgoing::channel_text(channel.id, text.as_str()),
-            (Peer::Person(person), None) => Outgoing::text(person.key, text.as_str()),
-            (Peer::Person(person), Some(limit)) => {
-                Outgoing::text(person.key, text.as_str()).hold_until_heard(limit)
-            }
+        let held = self.sent().filter(|state| matches!(state, State::Held));
+        let state = if held.count() < MOST_HELD {
+            State::Held
+        } else {
+            State::Ended(Outcome::Failed(FailReason::QueueFull))
         };
+        self.add(Line::Sent { to, text, state });
+    }
+
+    fn send_when_heard(&mut self, mesh: Mesh, text: Text) {
+        let Some(to) = self.peer else { return };
+        let Peer::Person(person) = &to else {
+            return self.hold(text);
+        };
+        let message = Outgoing::text(person.key, text.as_str()).hold_until_heard(WAIT_FOR_PEER);
         let state = match mesh.send(message) {
-            Ok(ticket) => State::Waiting(ticket),
+            Ok(ticket) => State::WaitingForPeer(ticket),
             Err(reason) => State::Ended(Outcome::Failed(reason)),
         };
         self.add(Line::Sent { to, text, state });
@@ -173,20 +200,45 @@ impl Screen {
 
     fn cancel(&mut self) {
         for state in self.sent() {
-            if let State::Waiting(ticket) = state {
-                ticket.cancel();
-                return;
+            match state {
+                State::Held => *state = State::Ended(Outcome::Failed(FailReason::Cancelled)),
+                State::Waiting(ticket) | State::WaitingForPeer(ticket) => ticket.cancel(),
+                State::Ended(_) => continue,
             }
+            return;
         }
     }
 
-    /// An ended ticket is dropped here, which makes room for another message.
-    fn update(&mut self) {
+    /// An ended ticket is dropped here, which makes room for another message. Then the next text
+    /// goes out.
+    fn update(&mut self, mesh: Mesh) {
         for state in self.sent() {
-            if let State::Waiting(ticket) = state
+            if let State::Waiting(ticket) | State::WaitingForPeer(ticket) = state
                 && let Some(outcome) = ticket.try_outcome()
             {
                 *state = State::Ended(outcome);
+            }
+        }
+        if self.sent().any(|state| matches!(state, State::Waiting(_))) {
+            return;
+        }
+        for line in self.lines.iter_mut().rev().flatten() {
+            let Line::Sent { to, text, state } = line else {
+                continue;
+            };
+            if !matches!(state, State::Held) {
+                continue;
+            }
+            let message = match to {
+                Peer::Channel(channel) => Outgoing::channel_text(channel.id, text.as_str()),
+                Peer::Person(person) => Outgoing::text(person.key, text.as_str()),
+            };
+            match mesh.send(message) {
+                Ok(ticket) => {
+                    *state = State::Waiting(ticket);
+                    return;
+                }
+                Err(reason) => *state = State::Ended(Outcome::Failed(reason)),
             }
         }
     }

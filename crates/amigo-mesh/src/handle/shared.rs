@@ -15,6 +15,7 @@ use amigo_proto::PublicKey;
 use embassy_sync::blocking_mutex::CriticalSectionMutex;
 
 use super::Mesh;
+use super::kv::{Backend, KvSlot};
 use super::sleep::SleepSlot;
 use super::telemetry::{SettingSlot, ValueSlot};
 use crate::send::{MAX_REPLY, SendSlot};
@@ -69,6 +70,7 @@ pub(crate) struct Common {
     pub values: [ValueSlot; TELEMETRY_VALUES],
     pub settings: [SettingSlot; SENSOR_SETTINGS],
     pub sleep: SleepSlot,
+    pub kv: KvSlot,
     pub raw: RawState,
     pub status: Status,
     pub time: Option<EpochSecs>,
@@ -114,6 +116,7 @@ impl<const SUBSCRIPTIONS: usize, const QUEUE: usize, const SENDS: usize, const R
                     values: [const { ValueSlot::FREE }; TELEMETRY_VALUES],
                     settings: [const { SettingSlot::FREE }; SENSOR_SETTINGS],
                     sleep: SleepSlot::AWAKE,
+                    kv: KvSlot::CLOSED,
                     raw: RawState::FREE,
                     status: Status::STARTING,
                     time: None,
@@ -134,7 +137,7 @@ impl<const SUBSCRIPTIONS: usize, const QUEUE: usize, const SENDS: usize, const R
 }
 
 /// Hides the sizes of [`AppResources`] from [`Mesh`].
-pub(super) trait Cell: Send + Sync {
+pub(super) trait Cell: Backend {
     /// Calls `f` once, with interrupts off.
     fn with(&self, f: &mut dyn FnMut(Tables<'_>));
 }
