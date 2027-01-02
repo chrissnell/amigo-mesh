@@ -46,7 +46,7 @@ pub use crate::subscribe::{
     Signal, SubscribeError, Subscription,
 };
 pub use kv::{Kv, KvError};
-pub use shared::Resources;
+pub use shared::AppResources;
 pub use sleep::{Applications, Sleep, SleepPermit, StayAwake};
 pub use telemetry::{
     Location, Position, Reading, ReadingKind, SensorSetting, SettingError, SettingRequest,
@@ -73,17 +73,13 @@ pub struct Mesh {
 
 impl Mesh {
     /// Two nodes must not share the same resources.
-    #[cfg_attr(
-        not(any(test, feature = "fake")),
-        allow(dead_code, reason = "called when a node starts")
-    )]
     pub(crate) fn new<
         const SUBSCRIPTIONS: usize,
         const QUEUE: usize,
         const SENDS: usize,
         const RAW: usize,
     >(
-        resources: &'static Resources<SUBSCRIPTIONS, QUEUE, SENDS, RAW>,
+        resources: &'static AppResources<SUBSCRIPTIONS, QUEUE, SENDS, RAW>,
     ) -> Self {
         Self {
             cell: resources,
@@ -168,7 +164,7 @@ mod tests {
     /// Otherwise a message would wait until the mesh task has something else to do.
     #[test]
     fn mesh_task_is_woken_for_everything() {
-        let resources: &'static Resources = Box::leak(Box::new(Resources::new()));
+        let resources: &'static AppResources = Box::leak(Box::new(AppResources::new()));
         let mesh = Mesh::new(resources);
         let count = Arc::new(Count(AtomicU32::new(0)));
         let mesh_task = Waker::from(Arc::clone(&count));
@@ -251,7 +247,7 @@ mod tests {
 
     /// Counts how many owners a waker has, before and after each lock.
     struct Watched {
-        resources: Resources<8, 4, 8, 1>,
+        resources: AppResources<8, 4, 8, 1>,
         waker: Arc<Count>,
         dropped: AtomicU32,
     }
@@ -273,7 +269,7 @@ mod tests {
     fn no_waker_is_dropped_in_the_lock() {
         let count = Arc::new(Count(AtomicU32::new(0)));
         let watched: &'static Watched = Box::leak(Box::new(Watched {
-            resources: Resources::new(),
+            resources: AppResources::new(),
             waker: Arc::clone(&count),
             dropped: AtomicU32::new(0),
         }));
@@ -321,7 +317,7 @@ mod tests {
                 assert!(question.as_mut().poll(cx).is_pending());
             }
         }
-        while let Some((id, _)) = mesh.take_question() {
+        while let Some((id, _)) = mesh.take_question(false) {
             mesh.answer(id, Answer::Contact(None));
         }
         assert!(questions[0].as_mut().poll(cx).is_ready());
@@ -380,7 +376,7 @@ mod tests {
         use std::task::Poll;
 
         const START: Instant = Instant::from_micros(0);
-        let resources: &'static Resources = Box::leak(Box::new(Resources::new()));
+        let resources: &'static AppResources = Box::leak(Box::new(AppResources::new()));
         let mesh = Mesh::new(resources);
         let (mut sleep, [_]) = Applications::new(mesh).split();
         mesh.can_sleep(None);
@@ -440,7 +436,7 @@ mod tests {
     /// The handle of an application cannot lose the answer to a request by ending the setting.
     #[test]
     fn accepted_setting_stays_accepted() {
-        let resources: &'static Resources = Box::leak(Box::new(Resources::new()));
+        let resources: &'static AppResources = Box::leak(Box::new(AppResources::new()));
         let mesh = Mesh::new(resources);
         let mut setting = mesh.telemetry().setting("interval", 900).unwrap();
         let id = mesh.request_setting("interval", "60").unwrap();

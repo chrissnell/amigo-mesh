@@ -59,7 +59,7 @@ use amigo_radio::{Db, Dbm, DelayNs, Instant};
 use crate::handle::shared::to_core;
 use crate::handle::telemetry::{SettingId, Update};
 use crate::handle::{
-    Answer, Applications, Backend, Kv, KvError, Mesh, Question, Reading, ReadingKind, Resources,
+    Answer, AppResources, Applications, Backend, Kv, KvError, Mesh, Question, Reading, ReadingKind,
     Sleep, StayAwake,
 };
 use crate::send::{FailReason, MAX_REPLY, Outcome, Outgoing, Reply};
@@ -352,7 +352,7 @@ impl FakeMesh {
     ///
     /// Its memory is never given back, which does not matter in a test.
     pub fn new() -> Self {
-        let resources: Resources<8, 4, 8, 4> = Resources::new();
+        let resources: AppResources<8, 4, 8, 4> = AppResources::new();
         Self::with_resources(Box::leak(Box::new(resources)))
     }
 
@@ -363,10 +363,10 @@ impl FakeMesh {
         const SENDS: usize,
         const RAW: usize,
     >(
-        resources: &'static Resources<SUBSCRIPTIONS, QUEUE, SENDS, RAW>,
+        resources: &'static AppResources<SUBSCRIPTIONS, QUEUE, SENDS, RAW>,
     ) -> Self {
         let empty = || {
-            let resources: Resources<SUBSCRIPTIONS, QUEUE, SENDS, RAW> = Resources::new();
+            let resources: AppResources<SUBSCRIPTIONS, QUEUE, SENDS, RAW> = AppResources::new();
             Mesh::new(Box::leak(Box::new(resources)))
         };
         Self::start(Mesh::new(resources), empty)
@@ -378,7 +378,7 @@ impl FakeMesh {
             radio: Radio::Ready,
             ..Status::STARTING
         };
-        mesh.set_status(status);
+        mesh.set_status(status, true);
         Self {
             mesh,
             empty,
@@ -404,7 +404,7 @@ impl FakeMesh {
     }
 
     /// The node after a restart or after sleep: it still has its contacts, channels and status,
-    /// and [`Resources`] of the same sizes. All else is gone. Drop the applications first, as a
+    /// and [`AppResources`] of the same sizes. All else is gone. Drop the applications first, as a
     /// restart does.
     pub fn restart(self) -> Self {
         let mut new = Self::start((self.empty)(), self.empty);
@@ -480,7 +480,7 @@ impl FakeMesh {
 
     pub fn set_status(&mut self, change: impl FnOnce(&mut Status)) {
         change(&mut self.status);
-        self.mesh.set_status(self.status);
+        self.mesh.set_status(self.status, true);
     }
 
     /// With [`Radio::Failed`], what is on its way fails, and so does everything after it.
@@ -699,7 +699,7 @@ impl FakeMesh {
     fn serve(&mut self) {
         let mesh = self.mesh;
         self.wake_up();
-        while let Some((id, question)) = mesh.take_question() {
+        while let Some((id, question)) = mesh.take_question(false) {
             let answer = self.answer(question);
             mesh.answer(id, answer);
         }

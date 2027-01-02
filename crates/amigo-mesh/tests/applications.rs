@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use amigo_mesh::fake::{FakeDelay, FakeKv, FakeMesh, Incoming, SenderSees, SentId, SentTo, reply};
 use amigo_mesh::handle::{
-    Changed, ChannelId, Db, Dbm, FailReason, Filter, KvError, Message, NodeType, Outcome, Outgoing,
-    Port, PublicKey, Radio, Reading, ReadingKind, ReplyError, Resources, Sender, SettingError,
-    ShortStr, Signal, Sleep, SleepPermit, Status, StayAwake, SubscribeError, Subscription,
-    TelemetryError, Ticket, TooLate, Trust,
+    AppResources, Changed, ChannelId, Db, Dbm, FailReason, Filter, KvError, Message, NodeType,
+    Outcome, Outgoing, Port, PublicKey, Radio, Reading, ReadingKind, ReplyError, Sender,
+    SettingError, ShortStr, Signal, Sleep, SleepPermit, Status, StayAwake, SubscribeError,
+    Subscription, TelemetryError, Ticket, TooLate, Trust,
 };
 
 const ANN: PublicKey = PublicKey([0xA1; 32]);
@@ -231,7 +231,7 @@ fn filter_that_matches_nothing_is_an_error() {
 
 #[test]
 fn places_are_limited_and_come_back() {
-    let fake = FakeMesh::with_resources(Box::leak(Box::new(Resources::<12, 1>::new())));
+    let fake = FakeMesh::with_resources(Box::leak(Box::new(AppResources::<12, 1>::new())));
     let mesh = fake.mesh();
     let port = |number: u16| mesh.subscribe(Filter::port(Port(0xC000 + number)));
     let mut ports: Vec<_> = (0..8).map(|number| port(number).unwrap()).collect();
@@ -713,7 +713,7 @@ fn raw_feed_is_for_one() {
     drop(feed);
     assert!(fake.mesh().raw_feed().is_ok());
 
-    let small = FakeMesh::with_resources(Box::leak(Box::new(Resources::<1, 1, 1>::new())));
+    let small = FakeMesh::with_resources(Box::leak(Box::new(AppResources::<1, 1, 1>::new())));
     assert!(small.mesh().raw_feed().is_err());
 }
 
@@ -1150,9 +1150,9 @@ fn futures_can_be_sent() {
 /// Every application pays for this, so a change must be noticed.
 #[test]
 fn sizes() {
-    let all = size_of::<Resources>();
-    println!("Resources: {all}, of these messages: {}", {
-        all - size_of::<Resources<8, 1>>()
+    let all = size_of::<AppResources>();
+    println!("AppResources: {all}, of these messages: {}", {
+        all - size_of::<AppResources<8, 1>>()
     });
     assert!(all <= 14 * 1024, "{all}");
 }
@@ -1442,7 +1442,7 @@ fn confirmation_from_a_channel_is_a_fault_of_the_test() {
 
 #[test]
 fn restart_keeps_the_sizes() {
-    let fake = FakeMesh::with_resources(Box::leak(Box::new(Resources::<1, 1, 1>::new())));
+    let fake = FakeMesh::with_resources(Box::leak(Box::new(AppResources::<1, 1, 1>::new())));
     let fake = fake.restart();
     let _texts = fake.mesh().subscribe(Filter::text()).unwrap();
     assert!(fake.mesh().subscribe(Filter::text()).is_err());
