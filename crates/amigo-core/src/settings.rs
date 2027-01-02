@@ -590,7 +590,13 @@ impl Settings {
             fem_tx_gain: false,
             latitude: 0.0,
             longitude: 0.0,
-            advert_position: AdvertPosition::Prefs,
+            // As in MeshCore: a companion does not tell where it is (`CompanionNodePrefs.h:35`), and
+            // a server does (`simple_repeater/MyMesh.cpp:1061`).
+            advert_position: if rules.profile == Profile::Companion {
+                AdvertPosition::None
+            } else {
+                AdvertPosition::Prefs
+            },
             adc_multiplier: 0.0,
             discovery_modified: EpochSecs(0),
             relay: if rules.profile == Profile::Repeater && rules.relay_allowed {
