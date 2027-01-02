@@ -529,3 +529,6 @@ fn is_news(told: &Status, status: &Status) -> bool {
 fn from_core(time: Duration) -> core::time::Duration {
     core::time::Duration::from_micros(time.as_micros())
 }
+
+#[cfg(test)]
+mod tests;
