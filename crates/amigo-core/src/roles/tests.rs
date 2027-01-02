@@ -1097,5 +1097,5 @@ fn own_floods_are_not_delivered_to_the_other_identity() {
 
 #[test]
 fn state_is_small() {
-    assert!(size_of::<State>() <= 64, "{}", size_of::<State>());
+    assert!(size_of::<State>() <= 40, "{}", size_of::<State>());
 }
