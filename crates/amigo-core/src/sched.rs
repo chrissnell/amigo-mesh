@@ -4,6 +4,8 @@
 //! ones the one that was queued first (`StaticPoolPacketManager.cpp:22-44`). This is decided anew
 //! at every try, so a more urgent packet can overtake while the channel is busy.
 
+mod trail;
+
 use amigo_proto::{MAX_FRAME, Packet, hash_input};
 use amigo_radio::airtime::time_on_air;
 use amigo_radio::{Access, Duration, Instant};
@@ -21,6 +23,7 @@ use crate::types::{
     SleepSnapshot, TxExpects, TxOwner, TxRow, TxSlot, TxState, TxToken, Uptime,
 };
 use crate::{advert, reply, send, signer};
+use trail::Trail;
 
 /// How the time of an outgoing packet on the radio ended. Its owner gets it, but not if somebody
 /// else was sending: then it is tried again.
@@ -75,6 +78,7 @@ pub struct Outgoing<'r> {
     evicted: [Option<SendToken>; EVICTED],
     /// The relay identity was disabled, and its packets are still here.
     disabled: bool,
+    pub(crate) trail: Trail,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -93,6 +97,8 @@ struct LinkState {
 #[derive(Clone, Copy, Debug)]
 struct OnAir {
     token: TxToken,
+    /// When the radio got it.
+    since: Instant,
     airtime: Duration,
     give_up: Instant,
     flood: bool,
@@ -126,6 +132,7 @@ impl<'r> Outgoing<'r> {
             order: 0,
             evicted: [None; EVICTED],
             disabled: false,
+            trail: Trail::new(),
         }
     }
 
@@ -467,6 +474,7 @@ fn transmit(ctx: &mut Ctx<'_, '_>, slot: TxSlot, busy_since: Option<Instant>) {
     if let Some(state) = ctx.tx.link_mut(link) {
         state.on_air = Some(OnAir {
             token,
+            since: now,
             airtime,
             give_up,
             flood,
@@ -707,29 +715,52 @@ fn end_transmission(ctx: &mut Ctx<'_, '_>, link: Link, on_air: OnAir, result: Tx
         return;
     };
     if done {
-        note_sent(ctx, slot, on_air.airtime);
+        on_sent(ctx, slot, on_air);
     }
     finish(ctx, slot, result);
 }
 
-fn note_sent(ctx: &mut Ctx<'_, '_>, slot: TxSlot, airtime: Duration) {
-    if ctx.cfg.settings().usb_log != UsbLog::Packets {
-        return;
-    }
+/// Counts a packet that was relayed, and tells the log. At most 2 actions.
+fn on_sent(ctx: &mut Ctx<'_, '_>, slot: TxSlot, on_air: OnAir) {
+    let level = ctx.cfg.settings().usb_log;
     let Some(row) = ctx.tx.rows.get(slot) else {
         return;
     };
+    let is_relayed = row.owner == TxOwner::Relay;
+    if is_relayed {
+        let counters = &mut ctx.health.counters;
+        counters.relayed = counters.relayed.saturating_add(1);
+        if on_air.flood {
+            counters.relayed_flood = counters.relayed_flood.saturating_add(1);
+        }
+    }
+    if level < UsbLog::Info {
+        return;
+    }
     let bytes = row.bytes.as_slice();
-    if let (Some(header), Ok(packet)) = (bytes.first(), Packet::parse(bytes)) {
+    let (Some(header), Ok(packet)) = (bytes.first(), Packet::parse(bytes)) else {
+        return;
+    };
+    let hash = packet_hash(&hash_input::packet(&packet));
+    if is_relayed && on_air.flood {
+        ctx.tx.trail.on_relayed(hash, packet.path);
+    }
+    if level >= UsbLog::Packets {
         ctx.out.push(Action::Note(Note::Packet {
-            hash: packet_hash(&hash_input::packet(&packet)),
+            hash,
             header: *header,
             hops: u8::try_from(packet.path.count()).unwrap_or(u8::MAX),
             snr: None,
             rssi: None,
-            airtime,
+            airtime: on_air.airtime,
             fate: Fate::Sent,
         }));
+    }
+    if level >= UsbLog::Details
+        && is_relayed
+        && let Some(waited) = ctx.tx.trail.waited(row.order, on_air.since)
+    {
+        ctx.out.push(Action::Note(Note::Waited { hash, waited }));
     }
 }
 

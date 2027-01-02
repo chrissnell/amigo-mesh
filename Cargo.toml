@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "tools/log-view"]
 # These have lock files of their own: the firmware needs the Xtensa toolchain,
 # and the probe and the fuzz targets need their own build settings.
 exclude = ["apps", "examples", "bootloader", "fuzz", "tools", "target", "scratch"]

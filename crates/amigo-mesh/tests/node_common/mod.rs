@@ -18,6 +18,7 @@ use amigo_core::event::{
 use amigo_core::settings::SettingOf;
 use amigo_core::{ContactRow, EditToken, Event, NodeConfig, QuestionId, SendToken, TxToken};
 use amigo_flash_mock::MockFlash;
+use amigo_mesh::console::Log;
 use amigo_mesh::mesh_task::{Apps, Facts, LogLine};
 use amigo_mesh::radio_task::Time;
 use amigo_mesh::rng::{ChaCha20Rng, NoNoise};
@@ -233,6 +234,8 @@ pub struct ChipState {
     pub restarted: Option<Instant>,
     pub off: bool,
     pub log: Vec<String>,
+    /// Gets the same lines, as in a program.
+    pub usb: Option<&'static Log>,
 }
 
 #[derive(Clone)]
@@ -251,6 +254,7 @@ impl TestChip {
                 restarted: None,
                 off: false,
                 log: Vec::new(),
+                usb: None,
             })),
             time: time.clone(),
         }
@@ -310,8 +314,12 @@ impl Platform for TestChip {
         self.state.borrow_mut().off = true;
     }
 
-    fn log(&mut self, _: Instant, line: LogLine<'_>) {
-        self.state.borrow_mut().log.push(format!("{line:?}"));
+    fn log(&mut self, now: Instant, line: LogLine<'_>) {
+        let mut state = self.state.borrow_mut();
+        if let Some(usb) = state.usb {
+            usb.add(now, &line);
+        }
+        state.log.push(format!("{line:?}"));
     }
 }
 

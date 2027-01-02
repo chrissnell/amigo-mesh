@@ -1401,6 +1401,13 @@ pub struct Counters {
     pub damaged: u32,
     pub sent_flood: u32,
     pub sent_direct: u32,
+    /// Those of the sent ones that were relayed, and how many of these were floods.
+    pub relayed: u32,
+    pub relayed_flood: u32,
+    /// Floods that we relayed and that another node has passed on after us, each counted once. See
+    /// [`Through::Us`](crate::event::Through::Us). Only counted from the level
+    /// [`Info`](crate::settings::UsbLog::Info) of the log on.
+    pub came_back: u32,
     /// Sent although the channel never became free.
     pub forced: u32,
     pub tx_airtime: Duration,
@@ -1416,6 +1423,45 @@ pub struct Counters {
     pub failed_checks: [u32; 2],
     /// The place of a reason is `reason as usize`.
     pub dropped: [u32; DropReason::COUNT],
+}
+
+impl Counters {
+    /// What was counted after `earlier`. All of it if they were cleared since.
+    #[must_use]
+    pub fn since(&self, earlier: &Self) -> Self {
+        const fn one(now: u32, before: u32) -> u32 {
+            match now.checked_sub(before) {
+                Some(more) => more,
+                None => now,
+            }
+        }
+        fn all<const N: usize>(now: [u32; N], before: [u32; N]) -> [u32; N] {
+            let mut before = before.into_iter();
+            now.map(|now| one(now, before.next().unwrap_or(0)))
+        }
+        let time = |now: Duration, before: Duration| {
+            let left = now.as_micros().checked_sub(before.as_micros());
+            left.map_or(now, Duration::from_micros)
+        };
+        Self {
+            received_flood: one(self.received_flood, earlier.received_flood),
+            received_direct: one(self.received_direct, earlier.received_direct),
+            damaged: one(self.damaged, earlier.damaged),
+            sent_flood: one(self.sent_flood, earlier.sent_flood),
+            sent_direct: one(self.sent_direct, earlier.sent_direct),
+            relayed: one(self.relayed, earlier.relayed),
+            relayed_flood: one(self.relayed_flood, earlier.relayed_flood),
+            came_back: one(self.came_back, earlier.came_back),
+            forced: one(self.forced, earlier.forced),
+            tx_airtime: time(self.tx_airtime, earlier.tx_airtime),
+            rx_airtime: time(self.rx_airtime, earlier.rx_airtime),
+            late_tokens: one(self.late_tokens, earlier.late_tokens),
+            lost_results: one(self.lost_results, earlier.lost_results),
+            errors: self.errors,
+            failed_checks: all(self.failed_checks, earlier.failed_checks),
+            dropped: all(self.dropped, earlier.dropped),
+        }
+    }
 }
 
 #[cfg(test)]

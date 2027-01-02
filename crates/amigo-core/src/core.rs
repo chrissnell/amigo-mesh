@@ -67,6 +67,9 @@ const _: () = {
     assert!(2 * FEW_ACTIONS + HOOK_ACTIONS + 2 <= RECEIVE_ACTIONS);
     // A path with something else: `path::on_path`, then `ack::on_ack` or `send::on_response`.
     assert!(FEW_ACTIONS + HOOK_ACTIONS + 2 <= RECEIVE_ACTIONS);
+    // An advert has one note more, about its signature, and a repeat one about what it repeats.
+    assert!(HOOK_ACTIONS + 3 <= RECEIVE_ACTIONS);
+    assert!(2 * FEW_ACTIONS + 3 <= RECEIVE_ACTIONS);
     // `server::on_text` and `signer::on_persisted`: `command::on_line`, `trial::on_confirm`, and
     // what they need themselves.
     assert!(HOOK_ACTIONS + 2 * FEW_ACTIONS <= MANY_ACTIONS);
@@ -814,8 +817,8 @@ fn on_event(ctx: &mut Ctx<'_, '_>, event: Event<'_>) {
 }
 
 fn on_tx_result(ctx: &mut Ctx<'_, '_>, token: TxToken, result: TxResult) {
-    // The result for its owner, and a note for the log.
-    hook!(ctx, HOOK_ACTIONS + 1, sched::on_result(token, result));
+    // The result for its owner, and two notes for the log.
+    hook!(ctx, HOOK_ACTIONS + 2, sched::on_result(token, result));
 }
 
 fn on_send(ctx: &mut Ctx<'_, '_>, request: &SendRequest<'_>) {

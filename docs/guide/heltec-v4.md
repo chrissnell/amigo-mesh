@@ -91,6 +91,106 @@ password another-password
 use endpoint
 ```
 
+## Reading the log
+
+The node writes a log to its USB port, between the answers to your commands. `set usb.log LEVEL` says how
+much. Each level also shows everything from the levels above it:
+
+| Level | What it shows |
+|---|---|
+| `warnings` | Only what is wrong. A new node has this level. |
+| `info` | Also changes, restarts, and a summary every 5 minutes |
+| `packets` | Also one line for each packet that it hears, passes on, drops or sends, and its state every minute |
+| `details` | Also the path of each packet, and what can be read in it without a key |
+
+**No level ever shows the text of a message, a password or a key that is secret.** But `details` does show
+who sends packets to whom, as far as anybody with a radio can see it too. Think of that before you publish a
+log.
+
+### With the program `log-view`
+
+`log-view` makes sentences of the log. In this repository:
+
+```
+cargo run -p log-view -- /dev/cu.usbmodem101
+```
+
+It only reads: it sends nothing to the node, and needs no internet. So set the level first, in your terminal
+program, and then close that program, because only one can use the port. It can also read a saved log: give
+the name of the file instead of the port. Packets look like this, with the time of day, or for a saved log
+the time since the node started:
+
+```
+14:03:22  #24AF Text between two people, from E5 to B2 (Pier?), came through 2 repeaters: A1 (one of 2: Hill, Lake) > D4. We pass it on. [-100.00 dBm, SNR 5.00 dB]
+14:03:22  #24AF We passed it on after 0.4 s: text between two people, from E5 to B2 (Pier?).
+```
+
+`#24AF` is the same for all lines about one packet. The other options:
+
+| Option | What it does |
+|---|---|
+| `--explain` | Explains each type of packet, each route and each reason for a drop when it comes for the first time |
+| `--map FILE` | Takes names from a saved copy of the public map. Save it with `curl -L -o map.json https://map.meshcore.io/api/v1/nodes` |
+| `--near 12.5,-45.25` | Leaves out nodes that are more than 100 km from this place. `--within 30` makes it 30 km. |
+
+**Names are often not certain.** A packet names its repeaters only by the first one, two or three bytes of
+their keys. Many nodes have the same first byte. So `Pier?` means: of the nodes that are known here, only Pier
+fits, but it can be another one that is not known. `one of 2` means that two known nodes fit. A name without
+a question mark belongs to at least six bytes of a key. Names come from the map and from adverts with a good
+signature, and anybody can choose any name.
+
+### The lines themselves
+
+Lines that begin with `@1` are for programs. After it are the time since the start in milliseconds, and then
+fields as `name=value`. All lines about one packet have the same `hash`. New fields and events can be added
+later, so a program must skip what it does not know.
+
+| `event=` | Level | What it says |
+|---|---|---|
+| `start` | always | The version, and why the node has started |
+| `heard`, `relayed`, `dropped`, `sent` | `packets` | What became of a packet: `heard` is handled here, `relayed` will be passed on, `dropped` has a `reason`, and `sent` has gone out. An advert or a login can have a second line once it is checked. |
+| `damaged` | `packets` | A packet that could not be received whole |
+| `status` | `packets` | Battery, noise, faults and free memory, every minute |
+| `path` | `details` | `way` is `received` or `sent`. `payload` is the length in bytes. `path` has the prefixes of the repeaters one after the other, each with `path_size` bytes. In a flood they are those it came through, in this order. In a direct packet they are those it still has to go through. `region` has the codes of a region. They are calculated anew for each packet, so they do not tell its name. |
+| `advert` | `details` | The first six bytes of the key, the type, the name, the position and the time that a node announces. Spaces in the name are shown as `_`. |
+| `signature` | `details` | Whether the signature of that advert is good. Without this line, it was not checked. |
+| `address` | `details` | The first byte of the keys of receiver and sender. A login has more of the sender's key. |
+| `channel` | `details` | One byte that is calculated from the key of the channel. Several channels can have the same. |
+| `trace` | `details` | The route of a trace, and the SNR at each repeater so far. `..` means that the rest did not fit. |
+| `search`, `found` | `details` | A search for the nodes nearby, and an answer to one |
+| `waited` | `details` | How long a packet waited here from the decision to pass it on until the radio began with it |
+| `repeat` | `details` | A packet that this node sent before, heard again: see below |
+| `summary`, `drops` | `info` | What was counted in the last 5 minutes, and why packets were dropped |
+| `stacks` | `info` | Memory that was never used, after 5 minutes and then every hour |
+
+If the node has more to say than the computer reads, it throws lines away and says how many:
+`[3 log lines lost]`.
+
+### Is this repeater useful?
+
+When another repeater passes on a flood, this node often hears it again. The log then has `event=repeat`,
+with `of=own` for a packet that this node made, and `of=relayed` for one that it passed on. For a flood that
+it passed on, `through_us` says more:
+
+- `yes`: the path begins with exactly the path that this node sent, with its own prefix at the end, and then
+  goes on. So the next repeater had the packet from here.
+- `no`: the packet took another way.
+- `unknown`: the copy came before this node had sent the packet itself, or it is too long ago.
+
+`came_back` in the summary counts the packets with at least one `yes`, and `relayed_floods` is the number of
+floods that were passed on. Direct packets are in neither, because repeaters leave no mark in them.
+
+What this count **can** tell you: if it goes up, other repeaters take packets from this one. What it
+**cannot** tell you:
+
+- **It is not proof.** With prefixes of one byte, one node in 256 has the same prefix as yours. If such a
+  node stands at the same place in the same path, its packets are counted too. That is rare with one byte,
+  and much rarer with two or three.
+- **A low number does not mean that the repeater is useless.** It only counts what this node hears again. A
+  person who got the message from you directly does not repeat it, and a repeater that hears you may be too
+  weak for you to hear.
+- **It does not say that you were needed.** The packet may also have arrived some other way.
+
 ## If something is wrong
 
 | You see | Try |
@@ -98,5 +198,5 @@ use endpoint
 | `Error, no frequency` | Step 4, and then `reboot` |
 | `Error, invalid radio params` | The board can use 863 to 928 MHz, and the four numbers must fit together |
 | Nothing arrives | Compare `get radio` with a node that works. All four numbers must be equal. |
-| The node does not say why | `set usb.log info` shows more, and `set usb.log packets` every packet |
+| The node does not say why | `set usb.log info` shows more, and `set usb.log packets` every packet. See [Reading the log](#reading-the-log). |
 | You want to begin again | `erase confirm` deletes all settings, contacts and **the key of the node**. To others it is then a new node. |

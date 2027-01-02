@@ -5,6 +5,7 @@
 
 mod administration;
 mod channel;
+mod log;
 mod p3_1;
 mod p3_2;
 mod p3_3;
