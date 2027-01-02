@@ -10,7 +10,7 @@
 //! milliseconds, and an application may take as long as it likes.
 
 use core::cell::RefCell;
-use core::future::Future;
+use core::future::{Future, pending};
 use core::ops::Range;
 
 use amigo_core::config::StartKind;
@@ -19,6 +19,7 @@ use amigo_core::event::{BoardState, CommandReply, RebootReason};
 use amigo_core::{BootState, CoreResources, NodeConfig, ReplyText, ShortStr, TxToken};
 use amigo_proto::PublicKey;
 use amigo_radio::{Duration, Instant, Radio, RadioState};
+use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::Mutex;
 pub use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex as Raw;
 use embassy_sync::signal::Signal;
@@ -26,6 +27,8 @@ use heapless::{Deque, String, Vec};
 use rand_chacha::rand_core::SeedableRng;
 
 use crate::gate::{RadioGate, Supply};
+use crate::handle::KvRequests;
+use crate::kv_store::{self, AfterSaves};
 use crate::mesh_task::{Apps, LogLine, MeshTask, NoApps, Parts, run_with_storage};
 use crate::radio_task::{RadioPort, RadioTask, RunnerSide, Time};
 use crate::rng::{ChaCha20Rng, NoNoise};
@@ -475,6 +478,11 @@ pub trait Interface {
     /// The side of the mesh task.
     type Apps;
 
+    /// What applications ask of their store of values. `None` if they have none.
+    fn kv_requests(&self) -> Option<KvRequests> {
+        None
+    }
+
     /// `start` is why the node started, as in [`StartReport::kind`].
     fn split(self, start: StartKind, board: &'static BoardCell) -> (Self::Handle, Self::Apps);
 }
@@ -616,6 +624,9 @@ pub struct Setup<R, D, T, P, I> {
     pub flash: D,
     /// Where the stores are. See [`store_ranges`].
     pub stores: Partitions<Range<u32>>,
+    /// Where the applications' values are: the `kv` partition. It must not be in `stores`. A
+    /// factory reset erases it too.
+    pub key_value: Range<u32>,
     /// From [`seed`](crate::rng::seed). Without noise the node creates no keys and sends nothing.
     pub rng: Result<ChaCha20Rng, NoNoise>,
     pub time: T,
@@ -627,7 +638,7 @@ pub struct Setup<R, D, T, P, I> {
     pub config: NodeConfig,
 }
 
-/// The stores of the node in this partition table.
+/// The stores of the node in this partition table, without [`Setup::key_value`].
 #[must_use]
 pub fn store_ranges(layout: &Layout) -> Partitions<Range<u32>> {
     Partitions {
@@ -636,9 +647,7 @@ pub fn store_ranges(layout: &Layout) -> Partitions<Range<u32>> {
         last_known_good: layout.last_known_good.range(),
         contacts: layout.contacts.range(),
         diagnostics: layout.diagnostics.range(),
-        others: [layout.key_value.range(), layout.outbox.range()]
-            .into_iter()
-            .collect(),
+        others: [layout.outbox.range()].into_iter().collect(),
     }
 }
 
@@ -789,6 +798,9 @@ pub struct MeshRunner<
     const CONTACT_KEYS: usize,
 > {
     task: MeshTask<'static, Core<'static>, A, StorePart<D>, T, P, CONTACTS, CONTACT_KEYS>,
+    saver: &'static NodeSaver<D, CONTACTS, CONTACT_KEYS>,
+    time: T,
+    values: Option<(KvRequests, StorePart<D>)>,
 }
 
 impl<A, D, T, P, const CONTACTS: usize, const CONTACT_KEYS: usize>
@@ -800,7 +812,22 @@ where
     P: Platform,
 {
     pub async fn run(self) -> ! {
-        run_with_storage(self.task).await
+        let Self {
+            task,
+            saver,
+            time,
+            values,
+        } = self;
+        let values = async {
+            let Some((requests, flash)) = values else {
+                return pending().await;
+            };
+            let flash = AfterSaves::new(flash, saver, time.clone());
+            kv_store::run(requests, flash, &time).await
+        };
+        match select(run_with_storage(task), values).await {
+            Either::First(never) | Either::Second(never) => never,
+        }
     }
 }
 
@@ -862,7 +889,8 @@ where
         radio,
         calibrated,
         flash,
-        stores,
+        mut stores,
+        key_value,
         mut rng,
         time,
         mut platform,
@@ -879,6 +907,9 @@ where
     let (link, port, permission) = resources.port.split();
     let gate = RadioGate::new(permission, board.supply());
     let arbiter = resources.flash.insert(FlashArbiter::new(flash, gate));
+    let kv_part = arbiter.partition(kv_store::used(&key_value))?;
+    // Cannot fail if `stores` is from `store_ranges`.
+    stores.others.push(key_value).map_err(|_| BadRange)?;
     let saver = resources.saver.insert(Saver::new(open(arbiter, stores)?));
 
     platform.feed_watchdog();
@@ -935,11 +966,16 @@ where
     platform.log(time.now(), LogLine::Started(&report));
 
     let (console, console_port) = resources.console.port();
-    let (mesh, apps) = if is_safe {
-        (None, None)
+    let (mesh, apps, values) = if is_safe {
+        (None, None, None)
     } else {
+        let requests = interface.kv_requests();
+        if let Some(requests) = requests {
+            requests.open();
+        }
+        let values = requests.map(|requests| (requests, kv_part));
         let (mesh, apps) = interface.split(kind, board);
-        (Some(mesh), Some(apps))
+        (Some(mesh), Some(apps), values)
     };
     let task = MeshTask::new(Parts {
         logic: core,
@@ -963,10 +999,15 @@ where
         radio: RadioRunner {
             parts: radio,
             port,
-            time,
+            time: time.clone(),
             calibrated,
         },
-        runner: MeshRunner { task },
+        runner: MeshRunner {
+            task,
+            saver,
+            time,
+            values,
+        },
     };
     Ok(match mesh {
         Some(mesh) => Boot::Normal(Node { mesh, common }),

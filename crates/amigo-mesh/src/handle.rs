@@ -45,7 +45,7 @@ pub use crate::subscribe::{
     Direction, Everything, Filter, Matches, Message, RawFeed, RawPacket, ReplyError, Sender,
     Signal, SubscribeError, Subscription,
 };
-pub use kv::{Kv, KvError};
+pub use kv::{Kv, KvError, KvRequests};
 pub use shared::AppResources;
 pub use sleep::{Applications, Sleep, SleepPermit, StayAwake};
 pub use telemetry::{
@@ -53,8 +53,9 @@ pub use telemetry::{
     Telemetry, TelemetryError, TooLate,
 };
 
+pub(crate) use kv::Operation;
 #[cfg(any(test, feature = "fake"))]
-pub(crate) use kv::Backend;
+pub(crate) use kv::{Backend, Bytes, Call};
 pub(crate) use shared::{Answer, LISTENERS, Question, Tables};
 
 use shared::Cell;
@@ -85,6 +86,10 @@ impl Mesh {
             cell: resources,
             application: 0,
         }
+    }
+
+    fn backend(self) -> &'static dyn kv::Backend {
+        self.cell
     }
 
     /// Runs `f` with interrupts off. It must be short, and never call code of the application,

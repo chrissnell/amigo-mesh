@@ -196,6 +196,7 @@ fn run(config: NodeConfig, flash: MockFlash, with_console: bool) -> Bench {
             calibrated: false,
             flash: driver,
             stores: stores(),
+            key_value: KEY_VALUE,
             rng: Ok(ChaCha20Rng::seed_from_u64(1)),
             time: time.clone(),
             platform: Chip(chip.clone(), log),

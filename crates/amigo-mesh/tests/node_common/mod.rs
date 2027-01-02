@@ -471,6 +471,8 @@ pub fn share(flash: MockFlash) -> (FlashCell, Driver) {
     (cell, Simulated(Shared(cell, skip)))
 }
 
+pub const KEY_VALUE: Range<u32> = OTHER;
+
 pub fn stores() -> Partitions<Range<u32>> {
     Partitions {
         core_a: CORE_A,
@@ -478,7 +480,7 @@ pub fn stores() -> Partitions<Range<u32>> {
         last_known_good: GOOD,
         contacts: CONTACT,
         diagnostics: DIAGNOSTICS,
-        others: [OTHER].into_iter().collect(),
+        others: Default::default(),
     }
 }
 
@@ -526,6 +528,7 @@ impl Begin {
                 calibrated: false,
                 flash: driver,
                 stores: stores(),
+                key_value: KEY_VALUE,
                 rng: self.noise.then_some(rng).ok_or(NoNoise),
                 time: time.clone(),
                 platform: chip.clone(),

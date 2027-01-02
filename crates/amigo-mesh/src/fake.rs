@@ -59,8 +59,8 @@ use amigo_radio::{Db, Dbm, DelayNs, Instant};
 use crate::handle::shared::to_core;
 use crate::handle::telemetry::{SettingId, Update};
 use crate::handle::{
-    Answer, AppResources, Applications, Backend, Kv, KvError, Mesh, Question, Reading, ReadingKind,
-    Sleep, StayAwake,
+    Answer, AppResources, Applications, Backend, Bytes, Call, Kv, KvError, Mesh, Operation,
+    Question, Reading, ReadingKind, Sleep, StayAwake,
 };
 use crate::send::{FailReason, MAX_REPLY, Outcome, Outgoing, Reply};
 use crate::snapshot::{Area, Channel, Contact, Radio, Status};
@@ -857,7 +857,8 @@ impl Sent {
 
 // ---- Storage ----
 
-/// The key-value store. It outlasts the applications and [`FakeMesh::restart`].
+/// The key-value store, without the limits of a real one on the number of values and their size
+/// together. It outlasts the applications and [`FakeMesh::restart`].
 #[derive(Clone, Copy)]
 pub struct FakeKv(&'static KvState);
 
@@ -871,7 +872,7 @@ struct KvState {
 
 impl FakeKv {
     /// Longest value.
-    pub const MAX_VALUE: usize = 256;
+    pub const MAX_VALUE: usize = Kv::MAX_VALUE;
 
     /// Empty. Its memory is never given back.
     pub fn new() -> Self {
@@ -920,40 +921,34 @@ impl KvState {
 }
 
 impl Backend for KvState {
-    fn poll_get(
+    fn poll(
         &self,
         cx: &mut Context<'_>,
-        (app, key): (&str, &str),
-        buffer: &mut [u8],
+        _: &mut Option<u32>,
+        call: &mut Call<'_>,
     ) -> Poll<Result<Option<usize>, KvError>> {
         ready!(self.poll_ready(cx))?;
-        let values = self.values.lock().expect("no test panicked");
-        let value = values.get(&(app.to_owned(), key.to_owned()));
-        if let Some(value) = value
-            && let Some(target) = buffer.get_mut(..value.len())
-        {
-            target.copy_from_slice(value);
-        }
-        Poll::Ready(Ok(value.map(Vec::len)))
-    }
-
-    fn poll_set(
-        &self,
-        cx: &mut Context<'_>,
-        (app, key): (&str, &str),
-        value: Option<&[u8]>,
-    ) -> Poll<Result<(), KvError>> {
-        ready!(self.poll_ready(cx))?;
         let mut values = self.values.lock().expect("no test panicked");
-        let name = (app.to_owned(), key.to_owned());
-        match value {
-            Some(value) if value.len() > FakeKv::MAX_VALUE => {
-                return Poll::Ready(Err(KvError::TooLong));
+        let name = (call.app.to_owned(), call.key.to_owned());
+        Poll::Ready(Ok(match (call.operation, &mut call.value) {
+            (Operation::Set, Bytes::In(value)) => {
+                values.insert(name, value.to_vec());
+                None
             }
-            Some(value) => values.insert(name, value.to_owned()),
-            None => values.remove(&name),
-        };
-        Poll::Ready(Ok(()))
+            (Operation::Remove, _) => {
+                values.remove(&name);
+                None
+            }
+            (_, buffer) => {
+                let value = values.get(&name);
+                if let (Some(value), Bytes::Out(buffer)) = (value, buffer)
+                    && let Some(target) = buffer.get_mut(..value.len())
+                {
+                    target.copy_from_slice(value);
+                }
+                value.map(Vec::len)
+            }
+        }))
     }
 }
 
