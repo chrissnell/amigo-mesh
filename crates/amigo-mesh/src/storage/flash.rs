@@ -33,6 +33,8 @@ pub enum FlashError<E> {
     OutOfBounds,
     /// The gate did not permit it. Of a long request, the first operations may be done.
     Refused,
+    /// Somebody else goes first. Nothing was done. Only the store of the applications gets this.
+    NotNow,
     Driver(E),
 }
 
@@ -42,6 +44,7 @@ impl<E: fmt::Debug> fmt::Display for FlashError<E> {
             Self::NotAligned => f.write_str("address or length is not aligned"),
             Self::OutOfBounds => f.write_str("outside the partition"),
             Self::Refused => Refused.fmt(f),
+            Self::NotNow => f.write_str("somebody else uses the flash"),
             Self::Driver(error) => write!(f, "flash error: {error:?}"),
         }
     }
@@ -54,7 +57,7 @@ impl<E: fmt::Debug> NorFlashError for FlashError<E> {
         match self {
             Self::NotAligned => NorFlashErrorKind::NotAligned,
             Self::OutOfBounds => NorFlashErrorKind::OutOfBounds,
-            Self::Refused | Self::Driver(_) => NorFlashErrorKind::Other,
+            Self::Refused | Self::NotNow | Self::Driver(_) => NorFlashErrorKind::Other,
         }
     }
 }
@@ -141,10 +144,12 @@ impl<M: RawMutex, D: FlashDriver, G: QuietGate> Partition<'_, M, D, G> {
             .ok_or(FlashError::OutOfBounds)
     }
 
-    /// Waits for the permit first, so that others can use the flash until it is there.
+    /// Waits for the permit first, so that others can use the flash until it is there. `may` is
+    /// asked when nobody else can change the flash any more before this operation is done.
     async fn change(
         &self,
         op: FlashOp,
+        may: impl Fn() -> bool,
         run: impl FnOnce(&mut Shared<D>) -> Result<(), D::Error>,
     ) -> Result<(), FlashError<D::Error>> {
         let _permit = self
@@ -154,7 +159,57 @@ impl<M: RawMutex, D: FlashDriver, G: QuietGate> Partition<'_, M, D, G> {
             .await
             .map_err(|Refused| FlashError::Refused)?;
         let mut shared = self.arbiter.shared.lock().await;
+        if !may() {
+            return Err(FlashError::NotNow);
+        }
         run(&mut shared).map_err(FlashError::Driver)
+    }
+
+    /// Like `erase`, but asks `may` before each sector, and ends with [`FlashError::NotNow`] if it
+    /// says no.
+    pub(crate) async fn erase_if(
+        &self,
+        from: u32,
+        to: u32,
+        may: impl Fn() -> bool,
+    ) -> Result<(), FlashError<D::Error>> {
+        let length = to.checked_sub(from).ok_or(FlashError::OutOfBounds)?;
+        let start = self.check(from, length as usize, SECTOR)?;
+        // One request for 64 KB would make the driver erase a whole block in one long stall.
+        for address in (start..start + length).step_by(SECTOR) {
+            self.change(FlashOp::Erase, &may, |shared| {
+                shared.driver.erase_sector(address)
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// The same for `write`, before each operation.
+    pub(crate) async fn write_if(
+        &self,
+        offset: u32,
+        bytes: &[u8],
+        may: impl Fn() -> bool,
+    ) -> Result<(), FlashError<D::Error>> {
+        let mut address = self.check(offset, bytes.len(), WORD_SIZE)?;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            // Up to the end of the chip's page, so that it programs only one each time.
+            let in_page = address as usize % MAX_TRANSFER;
+            let (part, later) = rest.split_at(rest.len().min(MAX_TRANSFER - in_page));
+            self.change(FlashOp::Write, &may, |Shared { driver, buffer }| {
+                let (words, _) = buffer.split_at_mut(part.len() / WORD_SIZE);
+                copy_to_words(part, words);
+                let result = driver.write(address, words);
+                words.zeroize();
+                result
+            })
+            .await?;
+            address += part.len() as u32;
+            rest = later;
+        }
+        Ok(())
     }
 }
 
@@ -193,35 +248,11 @@ impl<M: RawMutex, D: FlashDriver, G: QuietGate> NorFlash for Partition<'_, M, D,
     const ERASE_SIZE: usize = SECTOR;
 
     async fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
-        let length = to.checked_sub(from).ok_or(FlashError::OutOfBounds)?;
-        let start = self.check(from, length as usize, SECTOR)?;
-        // One request for 64 KB would make the driver erase a whole block in one long stall.
-        for address in (start..start + length).step_by(SECTOR) {
-            self.change(FlashOp::Erase, |shared| shared.driver.erase_sector(address))
-                .await?;
-        }
-        Ok(())
+        self.erase_if(from, to, || true).await
     }
 
     async fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
-        let mut address = self.check(offset, bytes.len(), WORD_SIZE)?;
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            // Up to the end of the chip's page, so that it programs only one each time.
-            let in_page = address as usize % MAX_TRANSFER;
-            let (part, later) = rest.split_at(rest.len().min(MAX_TRANSFER - in_page));
-            self.change(FlashOp::Write, |Shared { driver, buffer }| {
-                let (words, _) = buffer.split_at_mut(part.len() / WORD_SIZE);
-                copy_to_words(part, words);
-                let result = driver.write(address, words);
-                words.zeroize();
-                result
-            })
-            .await?;
-            address += part.len() as u32;
-            rest = later;
-        }
-        Ok(())
+        self.write_if(offset, bytes, || true).await
     }
 }
 
