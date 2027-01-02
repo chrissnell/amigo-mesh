@@ -613,8 +613,25 @@ fn tempradio_begins_after_the_reply_and_ends() {
     talk.pass(Duration::from_millis(1));
     assert_eq!((radio(&talk), configured(&talk)), (RADIO, 1));
     assert!(!talk.node.cfg().is_radio_temporary());
+    let deadline = |ctx: &mut Ctx<'_, '_>| next_deadline(&ctx.m.command);
+    assert_eq!(talk.node.with(deadline).0, None);
     talk.pass(seconds(600));
     assert_eq!(radio(&talk), RADIO);
+}
+
+#[test]
+fn the_first_deadline_counts() {
+    let mut talk = Talk::new();
+    let deadline = |ctx: &mut Ctx<'_, '_>| next_deadline(&ctx.m.command);
+    assert_eq!(talk.node.with(deadline).0, None);
+    talk.line(USB, "crash");
+    let answer = talk.node.now + ANSWER_TIME;
+    assert_eq!(talk.node.with(deadline).0, Some(answer));
+    talk.line(ADMIN, "tempradio 910.525,125,7,5,2");
+    let radio = talk.node.now + TIME_TO_REPLY;
+    assert_eq!(talk.node.with(deadline).0, Some(radio));
+    talk.pass(TIME_TO_REPLY);
+    assert_eq!(talk.node.with(deadline).0, Some(answer));
 }
 
 #[test]
@@ -1001,7 +1018,10 @@ proptest! {
         let (mut saves, mut questions) = (Vec::new(), Vec::new());
         let mut waiting = Vec::new();
         let mut steps = steps.into_iter();
+        let mut left = 1000;
         loop {
+            left -= 1;
+            prop_assert!(left > 0, "no reply for {waiting:?}");
             let (who, what, which, good) = match steps.next() {
                 Some(step) => step,
                 None if waiting.is_empty() => break,
