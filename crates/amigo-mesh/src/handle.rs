@@ -18,7 +18,8 @@
 //! }
 //! ```
 //!
-//! There is no way to make a [`Mesh`]. A node gives it to `main`, unless it started in safe mode:
+//! There is no way to make a [`Mesh`]. A node gives [`Applications`] to `main`, unless it started in
+//! safe mode, and `main` gives a [`Mesh`] to each application:
 //!
 //! ```compile_fail
 //! let mesh = amigo_mesh::handle::Mesh {};
@@ -46,7 +47,7 @@ pub use crate::subscribe::{
 };
 pub use kv::{Kv, KvError};
 pub use shared::Resources;
-pub use sleep::{SleepPermit, StayAwake};
+pub use sleep::{Applications, Sleep, SleepPermit, StayAwake};
 pub use telemetry::{
     Location, Position, Reading, ReadingKind, SensorSetting, SettingError, SettingRequest,
     Telemetry, TelemetryError, TooLate,
@@ -60,12 +61,14 @@ use shared::Cell;
 
 /// An application's connection to the mesh.
 ///
-/// It is small, and every task may have a copy, whatever its priority. An application cannot
+/// It is small, and every task of the application may have a copy, whatever its priority. An application cannot
 /// hold up the mesh with it: everything that waits for the application waits in a queue of fixed
 /// length.
 #[derive(Clone, Copy)]
 pub struct Mesh {
     cell: &'static dyn Cell,
+    /// Its place in what [`Applications::split`] returned.
+    pub(crate) application: usize,
 }
 
 impl Mesh {
@@ -82,7 +85,10 @@ impl Mesh {
     >(
         resources: &'static Resources<SUBSCRIPTIONS, QUEUE, SENDS, RAW>,
     ) -> Self {
-        Self { cell: resources }
+        Self {
+            cell: resources,
+            application: 0,
+        }
     }
 
     /// Runs `f` with interrupts off. It must be short, and never call code of the application,
@@ -129,6 +135,8 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::task::{Context, Wake, Waker};
     use std::time::Duration;
+
+    use amigo_radio::Instant;
 
     use super::*;
 
@@ -229,9 +237,14 @@ mod tests {
         wakes("end of setting", 1);
 
         {
-            let mut shutdown = pin!(mesh.shutdown(Duration::ZERO, Duration::ZERO));
+            let (mut sleep, [_]) = Applications::new(mesh).split();
+            let mut shutdown = pin!(sleep.shutdown(Duration::ZERO, None));
             assert!(shutdown.as_mut().poll(cx).is_pending());
             wakes("shutdown", 1);
+            mesh.can_sleep(None);
+            wakes("can sleep", 1);
+            mesh.busy();
+            wakes("busy", 1);
         }
         wakes("end of shutdown", 1);
     }
@@ -264,7 +277,10 @@ mod tests {
             waker: Arc::clone(&count),
             dropped: AtomicU32::new(0),
         }));
-        let mesh = Mesh { cell: watched };
+        let mesh = Mesh {
+            cell: watched,
+            application: 0,
+        };
         let waker = Waker::from(count);
         let cx = &mut Context::from_waker(&waker);
         let clean = |what: &str| {
@@ -327,6 +343,7 @@ mod tests {
         mesh.request_setting("interval", "60").unwrap();
         assert!(pin!(setting.next()).poll(cx).is_ready());
         drop(setting);
+        assert!(mesh.take_setting_answer().is_some());
         clean("setting");
 
         let mut feed = mesh.raw_feed().unwrap();
@@ -340,11 +357,13 @@ mod tests {
         clean("raw feed");
 
         {
-            let mut shutdown = pin!(mesh.shutdown(Duration::ZERO, Duration::ZERO));
+            let (mut sleep, [_]) = Applications::new(mesh).split();
+            mesh.can_sleep(None);
+            let mut shutdown = pin!(sleep.shutdown(Duration::ZERO, None));
             for _ in 0..2 {
                 assert!(shutdown.as_mut().poll(cx).is_pending());
             }
-            assert!(mesh.answer_sleep(Ok(())));
+            assert!(mesh.answer_sleep(Instant::from_micros(0), Ok(())));
             assert!(shutdown.poll(cx).is_ready());
         }
         clean("sleep");
@@ -358,45 +377,64 @@ mod tests {
     /// The mesh task learns of every way in which nobody puts the node to sleep.
     #[test]
     fn mesh_task_learns_that_the_node_goes_on() {
+        use std::task::Poll;
+
+        const START: Instant = Instant::from_micros(0);
         let resources: &'static Resources = Box::leak(Box::new(Resources::new()));
         let mesh = Mesh::new(resources);
+        let (mut sleep, [_]) = Applications::new(mesh).split();
+        mesh.can_sleep(None);
         let cx = &mut Context::from_waker(Waker::noop());
-        let shutdown = || Box::pin(mesh.shutdown(Duration::ZERO, Duration::ZERO));
 
-        // Dropped before the answer: the answer has nobody to go to.
-        let mut asked = shutdown();
-        assert!(asked.as_mut().poll(cx).is_pending());
-        drop(asked);
-        assert!(mesh.sleep_request().is_none() && !mesh.goes_on());
-        assert!(!mesh.answer_sleep(Ok(())));
+        // Dropped before the answer, which then has nobody to go to.
+        {
+            let mut asked = pin!(sleep.shutdown(Duration::ZERO, None));
+            assert!(asked.as_mut().poll(cx).is_pending());
+            assert!(mesh.sleep_request(START).is_some());
+        }
+        assert!(mesh.sleep_request(START).is_none() && !mesh.goes_on());
+        assert!(!mesh.answer_sleep(START, Ok(())));
 
         // Dropped after it.
-        let mut asked = shutdown();
-        assert!(asked.as_mut().poll(cx).is_pending());
-        assert!(mesh.answer_sleep(Ok(())));
-        drop(asked);
+        {
+            let mut asked = pin!(sleep.shutdown(Duration::ZERO, None));
+            assert!(asked.as_mut().poll(cx).is_pending());
+            assert!(mesh.answer_sleep(START, Ok(())));
+        }
         assert!(mesh.goes_on() && !mesh.goes_on());
 
         // A refusal changes nothing, seen or not.
-        let mut asked = shutdown();
-        assert!(asked.as_mut().poll(cx).is_pending());
-        assert!(mesh.answer_sleep(Err(StayAwake::Relaying)));
-        drop(asked);
+        {
+            let mut asked = pin!(sleep.shutdown(Duration::ZERO, None));
+            assert!(asked.as_mut().poll(cx).is_pending());
+            assert!(mesh.answer_sleep(START, Err(StayAwake::Relaying)));
+        }
         assert!(!mesh.goes_on());
 
-        // The permit is dropped, and somebody asks again at once.
-        let mut asked = shutdown();
-        assert!(asked.as_mut().poll(cx).is_pending());
-        assert!(mesh.answer_sleep(Ok(())));
-        let std::task::Poll::Ready(permit) = asked.as_mut().poll(cx) else {
-            panic!("no answer");
+        // Taken back between the answer and its reader, who waits on.
+        let permit = {
+            let mut asked = pin!(sleep.shutdown(Duration::ZERO, None));
+            assert!(asked.as_mut().poll(cx).is_pending());
+            assert!(mesh.answer_sleep(START, Ok(())));
+            mesh.busy();
+            assert!(asked.as_mut().poll(cx).is_pending());
+            assert!(mesh.goes_on() && mesh.sleep_request(START).is_none());
+            // Busy again just before the answer.
+            assert!(!mesh.answer_sleep(START, Ok(())));
+            mesh.can_sleep(None);
+            assert!(mesh.answer_sleep(START, Ok(())));
+            let Poll::Ready(Ok(permit)) = asked.as_mut().poll(cx) else {
+                panic!("no permit");
+            };
+            permit
         };
-        drop(asked);
+
+        // The main program asks again although it has a permit. Its end changes nothing then.
         assert!(!mesh.goes_on());
-        drop(permit);
-        let mut again = shutdown();
+        let mut again = pin!(sleep.shutdown(Duration::ZERO, None));
         assert!(again.as_mut().poll(cx).is_pending());
-        assert!(mesh.goes_on() && mesh.sleep_request().is_some());
+        drop(permit);
+        assert!(mesh.goes_on() && mesh.sleep_request(START).is_some());
     }
 
     /// The handle of an application cannot lose the answer to a request by ending the setting.

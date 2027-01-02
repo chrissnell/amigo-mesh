@@ -54,11 +54,13 @@ use amigo_core::{
     Slot, Trust,
 };
 use amigo_proto::{NodeType, PublicKey};
-use amigo_radio::{Db, Dbm, DelayNs};
+use amigo_radio::{Db, Dbm, DelayNs, Instant};
 
+use crate::handle::shared::to_core;
 use crate::handle::telemetry::{SettingId, Update};
 use crate::handle::{
-    Answer, Backend, Kv, KvError, Mesh, Question, Reading, ReadingKind, Resources, StayAwake,
+    Answer, Applications, Backend, Kv, KvError, Mesh, Question, Reading, ReadingKind, Resources,
+    Sleep, StayAwake,
 };
 use crate::send::{FailReason, MAX_REPLY, Outcome, Outgoing, Reply};
 use crate::snapshot::{Area, Channel, Contact, Radio, Status};
@@ -80,6 +82,7 @@ pub struct FakeMesh {
     keep_listening: bool,
     stay_awake: Option<StayAwake>,
     asleep: bool,
+    now: Instant,
     sent: Vec<Sent>,
     /// What has no outcome yet.
     open: Vec<Open>,
@@ -382,6 +385,7 @@ impl FakeMesh {
             keep_listening: false,
             stay_awake: None,
             asleep: false,
+            now: Instant::from_micros(0),
             sent: Vec::new(),
             open: Vec::new(),
             waiting: Vec::new(),
@@ -395,7 +399,8 @@ impl FakeMesh {
     }
 
     /// The node after a restart or after sleep: it still has its contacts, channels and status,
-    /// and [`Resources`] of the same sizes. All else is gone. Drop the application first, as a restart does.
+    /// and [`Resources`] of the same sizes. All else is gone. Drop the applications first, as a
+    /// restart does.
     pub fn restart(self) -> Self {
         let mut new = Self::start((self.empty)(), self.empty);
         new.contacts = self.contacts;
@@ -405,7 +410,15 @@ impl FakeMesh {
         new
     }
 
-    /// The handle for the application.
+    /// The handles for several applications, and the right to put the node to sleep, as `main` gets
+    /// them from [`Applications::split`]. Call it once, before the applications run.
+    ///
+    /// After [`Sleep::shutdown`] has returned a permit, call [`restart`](Self::restart).
+    pub fn split<const N: usize>(&self) -> (Sleep, [Mesh; N]) {
+        Applications::new(self.mesh).split()
+    }
+
+    /// The handle for an application that is alone.
     pub const fn mesh(&self) -> Mesh {
         self.mesh
     }
@@ -653,7 +666,13 @@ impl FakeMesh {
 
     // ---- Sleep ----
 
-    /// Lets [`Mesh::shutdown`] go on listening, until this is called with `false`.
+    /// Lets time pass for [`Sleep::shutdown`] and [`Mesh::can_sleep`]. It sees this when something
+    /// [runs](Self::run) again. What an application itself waits for is in [`FakeDelay`].
+    pub fn advance(&mut self, time: Duration) {
+        self.now += to_core(time);
+    }
+
+    /// Lets [`Sleep::shutdown`] go on listening, until this is called with `false`.
     pub const fn keep_listening(&mut self, listen: bool) {
         self.keep_listening = listen;
     }
@@ -665,7 +684,7 @@ impl FakeMesh {
 
     // ---- The part of the mesh task ----
 
-    /// If the application has dropped its permit to sleep.
+    /// If somebody has dropped the permit to sleep.
     fn wake_up(&mut self) {
         if self.mesh.goes_on() {
             self.asleep = false;
@@ -712,20 +731,14 @@ impl FakeMesh {
                 }
             }
         }
-        if mesh.sleep_request().is_some() {
-            let refusal = if self.stay_awake.is_some() {
-                self.stay_awake
-            } else if mesh.command_waits() || mesh.setting_waits() {
-                Some(StayAwake::CommandWaits)
-            } else {
-                None
-            };
-            if let Some(reason) = refusal {
+        self.take_setting_answers();
+        if mesh.sleep_request(self.now).is_some() {
+            if let Some(reason) = self.stay_awake {
                 // If nobody waits for it, nothing has changed.
-                let _ = mesh.answer_sleep(Err(reason));
-            } else if !self.keep_listening {
+                let _ = mesh.answer_sleep(self.now, Err(reason));
+            } else if !self.keep_listening && mesh.answer_sleep(self.now, Ok(())) {
+                self.asleep = true;
                 self.end_all(FailReason::ShuttingDown);
-                self.asleep = mesh.answer_sleep(Ok(()));
             }
         }
     }
