@@ -683,8 +683,8 @@ async fn run_node<R: IntoRadio, D: FlashDriver, T: Time + Clone, P: Platform>(
             let applications = join(run_answers(answers), run_display(display, saved));
             join4(radio.run(), mesh.run(), run_console(console), applications).await;
         }
-        // The storage cannot be read. The console can still repair the node, but there is nothing
-        // to give to an application.
+        // The node has crashed several times in a row, or the storage cannot be read. It can still
+        // be reached over the mesh and the console, but there is nothing to give to an application.
         Ok(Boot::Safe(node)) => {
             let (console, radio, mesh) = node.split();
             join3(radio.run(), mesh.run(), run_console(console)).await;
@@ -720,5 +720,10 @@ async fn run_console(mut console: ConsolePort<'static>) {
   executor, and the mesh in a thread with a higher priority than the applications. An application
   can then calculate for as long as it likes, and the node goes on.
 - A `Mesh` can be used from every priority, and by several tasks at once.
+- On the ESP32-S3, call `start::after_panic` in your panic handler. It writes down where the program
+  stopped, and an admin can read that over the mesh with `crash`. After three crashes in a row the
+  node starts in safe mode, without your application, until somebody types `reboot` or 6 hours have
+  passed. Of the message of a panic, only a fixed text is kept: `panic!("no screen")` is, and
+  `panic!("no screen: {error}")` is not. Never put a secret in a fixed text.
 - `main` keeps `Sleep`. `sleep.shutdown(..)` waits until all applications agree. This version of the
   library cannot sleep yet, and answers `StayAwake::NotAllowed`.
