@@ -12,6 +12,7 @@
 use core::cell::RefCell;
 use core::future::{Future, pending};
 use core::ops::Range;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use amigo_core::config::StartKind;
 use amigo_core::core::{Core, LeftOut};
@@ -220,6 +221,7 @@ impl ConsolePort<'_> {
 pub struct BoardCell {
     state: Mutex<Raw, RefCell<BoardState>>,
     supply: Supply,
+    image_confirmed: AtomicBool,
 }
 
 impl Default for BoardCell {
@@ -244,6 +246,7 @@ impl BoardCell {
                 storage_fault: false,
             })),
             supply: Supply::new(),
+            image_confirmed: AtomicBool::new(false),
         }
     }
 
@@ -259,6 +262,18 @@ impl BoardCell {
 
     pub const fn supply(&self) -> &Supply {
         &self.supply
+    }
+
+    /// To be called when the running firmware has been marked as valid, if [`Setup`] said that it
+    /// was not. From then on, within a second, the radio can be changed over the mesh. Before,
+    /// that is refused, because the change needs a restart, which would undo the update.
+    pub fn confirm_image(&self) {
+        self.image_confirmed.store(true, Ordering::Release);
+    }
+
+    /// True once after each call of [`confirm_image`](Self::confirm_image).
+    pub(crate) fn take_confirmed(&self) -> bool {
+        self.image_confirmed.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -529,6 +544,7 @@ pub struct Resources<
     beats: Beats,
     flash: Option<FlashArbiter<Raw, D, RadioGate<'static, Raw, TxToken>>>,
     saver: Option<NodeSaver<D, CONTACTS, CONTACT_KEYS>>,
+    logic: Option<Core<'static>>,
     loading: LoadingSpace,
 }
 
@@ -577,6 +593,7 @@ impl<
             beats: Beats::new(),
             flash: None,
             saver: None,
+            logic: None,
             loading: LoadingSpace::new(),
         }
     }
@@ -633,7 +650,7 @@ pub struct Setup<R, D, T, P, I> {
     pub platform: P,
     pub interface: I,
     /// The running firmware has proved itself. While it is false, no change of the radio is
-    /// accepted from the mesh.
+    /// accepted from the mesh. See [`BoardCell::confirm_image`].
     pub image_confirmed: bool,
     pub config: NodeConfig,
 }
@@ -811,30 +828,40 @@ where
     T: Time + Clone,
     P: Platform,
 {
-    pub async fn run(self) -> ! {
-        let Self {
-            task,
-            saver,
-            time,
-            values,
-        } = self;
-        let values = async {
-            let Some((requests, flash)) = values else {
-                return pending().await;
+    /// Runs for ever. A task that returns this future, and does not await it, is smaller.
+    #[allow(
+        clippy::manual_async_fn,
+        reason = "an `async fn` would keep a second copy of `self`"
+    )]
+    pub fn run(mut self) -> impl Future<Output = !> {
+        async move {
+            let Self {
+                task,
+                saver,
+                time,
+                values,
+            } = &mut self;
+            let values = async {
+                let Some((requests, flash)) = values.take() else {
+                    return pending().await;
+                };
+                let flash = AfterSaves::new(flash, *saver, time.clone());
+                kv_store::run(requests, flash, &*time).await
             };
-            let flash = AfterSaves::new(flash, saver, time.clone());
-            kv_store::run(requests, flash, &time).await
-        };
-        match select(run_with_storage(task), values).await {
-            Either::First(never) | Either::Second(never) => never,
+            match select(run_with_storage(task), values).await {
+                Either::First(never) | Either::Second(never) => never,
+            }
         }
     }
 }
 
 /// Starts a node. Returns when everything is loaded, repaired and, on a new node, created.
 ///
-/// This blocks for as long as that takes, and needs about 20 KB of stack. The watchdog is fed
-/// meanwhile, and must have been started right after the chip was set up.
+/// This blocks for as long as that takes. The watchdog is fed meanwhile, and must have been
+/// started right after the chip was set up.
+///
+/// On the ESP32-S3, with the default sizes of the tables, it needs about 25 KB of stack, and
+/// interrupts need more on top. That is calculated from the compiled code, and not yet measured.
 ///
 /// # Errors
 ///
@@ -954,7 +981,13 @@ where
     let has_keys = public_keys.iter().any(Option::is_some);
     let is_safe = storage.safe_mode || storage.reset_failed;
     let starts = storage.starts;
-    let core = new_core(&mut resources.core, boot, rng, time.now());
+    let core = new_core(
+        &mut resources.logic,
+        &mut resources.core,
+        boot,
+        rng,
+        time.now(),
+    );
     let report = StartReport {
         kind,
         storage,
@@ -1050,6 +1083,9 @@ fn open<D: FlashDriver>(
 }
 
 /// `boot` says itself if there was no noise. Then the numbers are never used for anything secret.
+///
+/// Never inlined, so that the stack that this needs is not added to that of the whole start.
+#[inline(never)]
 fn new_core<
     'r,
     const CONTACTS: usize,
@@ -1063,6 +1099,7 @@ fn new_core<
     const CHANNELS: usize,
     const SENT: usize,
 >(
+    place: &'r mut Option<Core<'r>>,
     tables: &'r mut CoreResources<
         CONTACTS,
         CLIENTS,
@@ -1078,9 +1115,9 @@ fn new_core<
     boot: BootState,
     rng: Result<ChaCha20Rng, NoNoise>,
     now: Instant,
-) -> Core<'r> {
+) -> &'r mut Core<'r> {
     let rng = rng.unwrap_or_else(|NoNoise| ChaCha20Rng::from_seed([0; 32]));
-    Core::new(tables, boot, rng, now)
+    place.insert(Core::new(tables, boot, rng, now))
 }
 
 // ---- Loading ----

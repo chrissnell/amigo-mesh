@@ -11,7 +11,7 @@ use amigo_core::limits::{SENSOR_NAME, SENSOR_VALUE};
 pub use amigo_proto::Position;
 
 use super::Mesh;
-use super::shared::wake;
+use super::shared::{few, wake};
 
 /// Values that the node reports when it is asked, such as a temperature. The official MeshCore
 /// apps can show them.
@@ -46,38 +46,20 @@ impl core::error::Error for TelemetryError {}
 /// The newest value of one kind on one channel, until the mesh task has taken it. The place stays
 /// in use after that, so this table is full exactly when the core's is.
 pub(crate) struct ValueSlot {
-    state: ValueState,
+    /// The channel and the kind. `None` if the place is free.
+    name: Option<(u8, ReadingKind)>,
+    /// With its `max_age`. `None` if the core has it.
+    value: Option<(Reading, Option<Duration>)>,
     /// What was here before, which the core must forget. It has not heard of the new value then.
     cleared: Option<(u8, ReadingKind)>,
 }
 
-#[derive(Clone, Copy)]
-enum ValueState {
-    Free,
-    Set(Value, Option<Duration>),
-    /// The core has it.
-    Known(u8, ReadingKind),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Value {
-    channel: u8,
-    reading: Reading,
-}
-
 impl ValueSlot {
     pub(crate) const FREE: Self = Self {
-        state: ValueState::Free,
+        name: None,
+        value: None,
         cleared: None,
     };
-
-    const fn name(&self) -> Option<(u8, ReadingKind)> {
-        match self.state {
-            ValueState::Free => None,
-            ValueState::Set(value, _) => Some((value.channel, value.reading.kind())),
-            ValueState::Known(channel, kind) => Some((channel, kind)),
-        }
-    }
 }
 
 impl Mesh {
@@ -101,13 +83,23 @@ impl Telemetry {
         if channel < 2 {
             return Err(TelemetryError::BadChannel);
         }
-        let name = Some((channel, reading.kind()));
+        let name = (channel, reading.kind());
+        let value = Some((reading, max_age));
         let stored = self.mesh.hand_over(|tables| {
-            let values = &mut tables.common.values;
-            let place = values.iter().position(|slot| slot.name() == name);
-            let place = place.or_else(|| values.iter().position(|slot| slot.name().is_none()));
-            let slot = place.and_then(|place| values.get_mut(place));
-            slot.map(|slot| slot.state = ValueState::Set(Value { channel, reading }, max_age))
+            let mut place = None;
+            for slot in few(&mut tables.common.values) {
+                if slot.name == Some(name) {
+                    place = Some(slot);
+                    break;
+                }
+                if slot.name.is_none() && place.is_none() {
+                    place = Some(slot);
+                }
+            }
+            place.map(|slot| {
+                slot.name = Some(name);
+                slot.value = value;
+            })
         });
         stored.ok_or(TelemetryError::Full)
     }
@@ -115,9 +107,10 @@ impl Telemetry {
     /// Removes a value, which makes room for another.
     pub fn clear(&self, channel: u8, kind: ReadingKind) {
         self.mesh.hand_over(|tables| {
-            let mut values = tables.common.values.iter_mut();
-            if let Some(slot) = values.find(|slot| slot.name() == Some((channel, kind))) {
-                slot.state = ValueState::Free;
+            let mut values = few(&mut tables.common.values).iter_mut();
+            if let Some(slot) = values.find(|slot| slot.name == Some((channel, kind))) {
+                slot.name = None;
+                slot.value = None;
                 slot.cleared = slot.cleared.or(Some((channel, kind)));
             }
         });
@@ -140,7 +133,7 @@ impl Telemetry {
             .ok_or(SettingError::BadName)?;
         let value = shown(value)?;
         let place = self.mesh.hand_over(|tables| {
-            let settings = &mut tables.common.settings;
+            let settings = few(&mut tables.common.settings);
             if settings.iter().any(|slot| slot.used && slot.name == name) {
                 return Some(Err(SettingError::NameInUse));
             }
@@ -426,32 +419,36 @@ pub(crate) enum Update {
 /// The side of the mesh task.
 impl Mesh {
     pub(crate) fn take_telemetry(self) -> Option<Update> {
-        self.with(|tables| {
+        let (cleared, value) = self.with(|tables| {
             // First all that goes, so that the core has room. A value can also have moved to
-            // another place.
-            let mut slots = tables.common.values.iter_mut();
-            if let Some((channel, kind)) = slots.find_map(|slot| slot.cleared.take()) {
-                return Some(Update::Clear(channel, kind));
+            // another place, so this must be the same lock.
+            let mut found = None;
+            for slot in few(&mut tables.common.values) {
+                if slot.cleared.is_some() {
+                    return (slot.cleared.take(), None);
+                }
+                if slot.value.is_some() && found.is_none() {
+                    found = Some(slot);
+                }
             }
-            let value = tables.common.values.iter_mut().find_map(|slot| {
-                let ValueState::Set(Value { channel, reading }, max_age) = slot.state else {
-                    return None;
-                };
-                slot.state = ValueState::Known(channel, reading.kind());
-                Some(Update::Set(channel, reading, max_age))
-            });
-            value.or_else(|| {
-                let mut settings = tables.common.settings.iter_mut();
-                let slot = settings.find(|slot| slot.changed)?;
-                slot.changed = false;
-                let value = if slot.used {
-                    slot.value
-                } else {
-                    ShortStr::EMPTY
-                };
-                Some(Update::Setting(slot.name, value))
-            })
-        })
+            (
+                None,
+                found.and_then(|slot| slot.name.zip(slot.value.take())),
+            )
+        });
+        if let Some((channel, kind)) = cleared {
+            return Some(Update::Clear(channel, kind));
+        }
+        if let Some(((channel, _), (reading, max_age))) = value {
+            return Some(Update::Set(channel, reading, max_age));
+        }
+        let (name, value) = self.with(|tables| {
+            let mut settings = few(&mut tables.common.settings).iter_mut();
+            let slot = settings.find(|slot| slot.changed)?;
+            slot.changed = false;
+            Some((slot.name, slot.used.then_some(slot.value)))
+        })?;
+        Some(Update::Setting(name, value.unwrap_or(ShortStr::EMPTY)))
     }
 
     /// `None` if nobody offers this setting, the last request for it has no answer yet, or the node
@@ -463,7 +460,7 @@ impl Mesh {
             if tables.common.sleep.refuses_commands() {
                 return (None, None);
             }
-            let mut settings = tables.common.settings.iter_mut().enumerate();
+            let mut settings = few(&mut tables.common.settings).iter_mut().enumerate();
             let slot = settings.find(|(_, slot)| slot.used && slot.name.as_str() == name);
             match slot {
                 Some((place, slot)) if matches!(slot.request, Request::None) => {
@@ -493,7 +490,7 @@ impl Mesh {
     /// Whether a request was accepted, once the application has answered it.
     pub(crate) fn take_setting_answer(self) -> Option<(SettingId, bool)> {
         self.with(|tables| {
-            let mut settings = tables.common.settings.iter_mut().enumerate();
+            let mut settings = few(&mut tables.common.settings).iter_mut().enumerate();
             settings.find_map(|(place, slot)| {
                 let Request::Answered(accepted) = slot.request else {
                     return None;

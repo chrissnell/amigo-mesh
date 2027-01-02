@@ -5,15 +5,15 @@ use core::future::poll_fn;
 use core::task::{Poll, Waker};
 use core::time::Duration;
 
-use amigo_radio::Instant;
+use amigo_radio::{Duration as CoreDuration, Instant};
 
-use super::shared::{Tables, to_core, wake};
+use super::shared::{Tables, few, to_core, wake};
 use super::{Kv, Mesh};
 
 /// Most applications on a node.
 const APPLICATIONS: usize = 8;
 /// The chip cannot sleep for less.
-const SHORTEST: Duration = Duration::from_secs(1);
+const SHORTEST: CoreDuration = CoreDuration::from_secs(1);
 
 /// What a node gives to the main program, which [splits](Self::split) it. There is one for each
 /// node, and no other way to a [`Mesh`].
@@ -85,7 +85,7 @@ impl fmt::Debug for Applications {
 enum Report {
     Busy,
     /// It can sleep. The mesh task has not seen it yet, so the time begins now.
-    New(Option<Duration>),
+    New(Option<CoreDuration>),
     /// It can sleep, and wants to be awake again at this time.
     Until(Option<Instant>),
 }
@@ -140,9 +140,10 @@ impl Mesh {
     /// The time counts from this call. The last report stays when the application ends, so call
     /// this before you return. Two tasks of one application share its report.
     pub fn can_sleep(&self, wake_after: Option<Duration>) {
+        let new = Report::New(wake_after.map(to_core));
         self.hand_over(|tables| {
             if let Some(report) = tables.common.sleep.reports.get_mut(self.application) {
-                *report = Report::New(wake_after);
+                *report = new;
             }
         });
     }
@@ -214,6 +215,7 @@ impl Sleep {
         listen_at_most: Duration,
         limit: Option<Duration>,
     ) -> Result<SleepPermit, StayAwake> {
+        let limit = limit.map(to_core);
         self.ask(listen_at_most, How::WhenAllCan { limit }).await
     }
 
@@ -229,6 +231,7 @@ impl Sleep {
         listen_at_most: Duration,
         wake_after: Duration,
     ) -> Result<SleepPermit, StayAwake> {
+        let wake_after = to_core(wake_after);
         self.ask(listen_at_most, How::Anyway { wake_after }).await
     }
 
@@ -251,7 +254,7 @@ impl Sleep {
             number,
             wake_after: None,
         };
-        permit.wake_after = poll_fn(|cx| {
+        let wake_after = poll_fn(|cx| {
             let mut waker = Some(cx.waker().clone());
             let answer = mesh.with(|tables| {
                 let slot = &mut tables.common.sleep;
@@ -273,6 +276,7 @@ impl Sleep {
             answer.map_or(Poll::Pending, Poll::Ready)
         })
         .await?;
+        permit.wake_after = wake_after.map(from_core);
         Ok(permit)
     }
 }
@@ -369,7 +373,7 @@ enum State {
     /// The main program has not seen it yet.
     Ready {
         asked: Asked,
-        wake_after: Option<Duration>,
+        wake_after: Option<CoreDuration>,
     },
     Refused(StayAwake),
     /// There is a [`SleepPermit`].
@@ -386,8 +390,8 @@ struct Asked {
 
 #[derive(Clone, Copy)]
 enum How {
-    WhenAllCan { limit: Option<Duration> },
-    Anyway { wake_after: Duration },
+    WhenAllCan { limit: Option<CoreDuration> },
+    Anyway { wake_after: CoreDuration },
 }
 
 /// What the node has to do now.
@@ -417,7 +421,15 @@ impl SleepSlot {
         if let Some(report) = self.reports.get_mut(application) {
             *report = Report::Busy;
         }
-        // At the last moment: the main program has no permit yet, and waits on.
+        if matches!(self.state, State::Ready { .. }) {
+            self.take_back();
+        }
+    }
+
+    /// At the last moment: the main program has no permit yet, and waits on.
+    #[cold]
+    #[inline(never)]
+    fn take_back(&mut self) {
         if let State::Ready { asked, .. } = self.state
             && matches!(asked.how, How::WhenAllCan { .. })
         {
@@ -440,48 +452,49 @@ impl SleepSlot {
 
     /// From here on, the time of new reports counts.
     fn see_reports(&mut self, now: Instant) {
-        for report in &mut self.reports {
-            if let Report::New(wake_after) = report {
-                *report = Report::Until(wake_after.map(|time| now + to_core(time)));
+        for report in few(&mut self.reports) {
+            if let Report::New(wake_after) = *report {
+                *report = Report::Until(wake_after.map(|time| now + time));
             }
         }
     }
 
     /// The time until the first application must be awake.
-    fn wake_after(&self, asked: &Asked, now: Instant) -> Option<Duration> {
-        let limit = match asked.how {
-            How::Anyway { wake_after } => Some(wake_after.max(SHORTEST)),
-            How::WhenAllCan { .. } => None,
-        };
-        let reports = self.reports.iter().take(self.applications);
-        let times = reports.filter_map(|report| match report {
-            Report::Until(Some(time)) => Some(left(*time, now)).filter(|left| *left >= SHORTEST),
+    fn wake_after(&mut self, now: Instant) -> Option<CoreDuration> {
+        let mut first = match self.state {
+            State::Asked(Asked {
+                how: How::Anyway { wake_after },
+                ..
+            }) => Some(wake_after.max(SHORTEST)),
             _ => None,
-        });
-        times.chain(limit).min()
+        };
+        for report in few(&mut self.reports) {
+            if let Report::Until(Some(time)) = *report {
+                let left = time.since(now);
+                if left >= SHORTEST && first.is_none_or(|first| left < first) {
+                    first = Some(left);
+                }
+            }
+        }
+        first
     }
 }
 
-fn left(until: Instant, now: Instant) -> Duration {
-    Duration::from_micros(until.since(now).as_micros())
+fn from_core(time: CoreDuration) -> Duration {
+    Duration::from_micros(time.as_micros())
 }
 
-/// The first application that keeps the node awake.
-fn busy_application(tables: &Tables<'_>, now: Instant) -> Option<usize> {
-    let sleep = &tables.common.sleep;
-    let mut reports = sleep.reports.iter().take(sleep.applications).enumerate();
-    let busy = reports.find(|(application, report)| {
-        let said = match report {
-            Report::Busy => true,
-            Report::New(_) | Report::Until(None) => false,
-            Report::Until(Some(time)) => left(*time, now) < SHORTEST,
-        };
-        let mut subscriptions = tables.subscriptions.iter();
-        let mut settings = tables.common.settings.iter();
-        said || subscriptions.any(|slot| slot.keeps_awake(*application))
-            || settings.any(|slot| slot.keeps_awake(*application))
-    });
-    busy.map(|(application, _)| application)
+/// Whether this application keeps the node awake.
+fn is_busy(tables: &mut Tables<'_>, application: usize, now: Instant) -> bool {
+    let said = match tables.common.sleep.reports.get(application) {
+        Some(Report::Busy) => true,
+        Some(Report::Until(Some(time))) => time.since(now) < SHORTEST,
+        _ => false,
+    };
+    let mut subscriptions = few(tables.subscriptions).iter();
+    let mut settings = few(&mut tables.common.settings).iter();
+    said || subscriptions.any(|slot| slot.keeps_awake(application))
+        || settings.any(|slot| slot.keeps_awake(application))
 }
 
 /// The side of the mesh task.
@@ -499,51 +512,64 @@ impl Mesh {
     /// Call it each time there is work and at least once a second, also if nobody wants to sleep:
     /// it starts the time of each report and ends a limit.
     pub(crate) fn sleep_request(self, now: Instant) -> Option<SleepRequest> {
+        // Mostly it ends here.
+        let applications = self.with(|tables| {
+            let slot = &mut tables.common.sleep;
+            slot.see_reports(now);
+            matches!(slot.state, State::Asked(_)).then_some(slot.applications)
+        })?;
+        // Each in a lock of its own. Whoever reports something else meanwhile wakes the mesh task,
+        // which calls this again, and `answer_sleep` looks at all of them at once.
+        let busy = (0..applications)
+            .find(|application| self.with(|mut tables| is_busy(&mut tables, *application, now)));
         let (request, waker) = self.with(|tables| {
-            tables.common.sleep.see_reports(now);
-            let busy = busy_application(&tables, now);
             let slot = &mut tables.common.sleep;
             let State::Asked(asked) = &mut slot.state else {
                 return (None, None);
             };
             if let (How::WhenAllCan { limit }, Some(place)) = (asked.how, busy) {
                 let since = *asked.busy_since.get_or_insert(now);
-                if limit.is_some_and(|limit| now.since(since) >= to_core(limit)) {
+                if limit.is_some_and(|limit| now.since(since) >= limit) {
                     slot.state = State::Refused(StayAwake::ApplicationBusy { place });
                     return (None, slot.waker.take());
                 }
                 return (None, None);
             }
             asked.busy_since = None;
-            let asked = *asked;
-            let request = SleepRequest {
-                listen_at_most: asked.listen_at_most,
-                wake_after: slot.wake_after(&asked, now),
-            };
-            (Some(request), None)
+            (Some(asked.listen_at_most), None)
         });
         wake(waker);
-        request
+        let listen_at_most = request?;
+        let wake_after = self.with(|tables| tables.common.sleep.wake_after(now));
+        Some(SleepRequest {
+            listen_at_most,
+            wake_after: wake_after.map(from_core),
+        })
     }
 
     /// `Ok` when everything is saved and the radio is off. False if the node must go on after all,
     /// because nobody waits for the answer, or an application has become busy.
     #[must_use]
     pub(crate) fn answer_sleep(self, now: Instant, answer: Result<(), StayAwake>) -> bool {
-        let (taken, waker) = self.with(|tables| {
-            tables.common.sleep.see_reports(now);
-            let busy = busy_application(&tables, now);
-            let slot = &mut tables.common.sleep;
-            let State::Asked(asked) = slot.state else {
+        let (taken, waker) = self.with(|mut tables| {
+            let State::Asked(asked) = tables.common.sleep.state else {
                 return (false, None);
             };
-            slot.state = match answer {
-                Ok(()) if matches!(asked.how, How::WhenAllCan { .. }) && busy.is_some() => {
+            if answer.is_ok() {
+                // All at the same moment. That takes long, but the radio is off.
+                tables.common.sleep.see_reports(now);
+                let applications = tables.common.sleep.applications;
+                if matches!(asked.how, How::WhenAllCan { .. })
+                    && (0..applications).any(|place| is_busy(&mut tables, place, now))
+                {
                     return (false, None);
                 }
+            }
+            let slot = &mut tables.common.sleep;
+            slot.state = match answer {
                 Ok(()) => State::Ready {
                     asked,
-                    wake_after: slot.wake_after(&asked, now),
+                    wake_after: slot.wake_after(now),
                 },
                 Err(reason) => State::Refused(reason),
             };

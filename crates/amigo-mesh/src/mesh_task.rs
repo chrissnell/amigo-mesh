@@ -306,7 +306,8 @@ impl Pace {
 
 /// What the loop is made of. All but the first two are shared with other parts of the node.
 pub struct Parts<'a, L, A, F, T, P, const CONTACTS: usize, const CONTACT_KEYS: usize> {
-    pub logic: L,
+    /// Only lent, because it is large and the rest is moved several times.
+    pub logic: &'a mut L,
     /// `None` in safe mode.
     pub apps: Option<A>,
     pub radio: RadioLink<'a, Raw, TxToken>,
@@ -570,6 +571,10 @@ where
         }
         if core::mem::take(&mut self.board_changed) {
             self.tell(Event::Board(self.board));
+            return true;
+        }
+        if self.parts.board.take_confirmed() {
+            self.tell(Event::ImageConfirmed);
             return true;
         }
         self.tell_request()
@@ -852,11 +857,7 @@ where
         }
 
         let radio = self.parts.radio.report();
-        let repairs = radio
-            .counters
-            .restarts
-            .saturating_add(radio.counters.resets);
-        if self.reboots.repairs(now, repairs) {
+        if self.reboots.repairs(now, radio.repairs()) {
             self.keep_reboots(None);
         }
 
@@ -1031,7 +1032,7 @@ pub(crate) async fn run_with_storage<
     const CONTACTS: usize,
     const CONTACT_KEYS: usize,
 >(
-    mut task: MeshTask<'_, L, A, F, T, P, CONTACTS, CONTACT_KEYS>,
+    task: &mut MeshTask<'_, L, A, F, T, P, CONTACTS, CONTACT_KEYS>,
 ) -> !
 where
     L: Logic,

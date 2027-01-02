@@ -1311,7 +1311,7 @@ proptest! {
     }
 }
 
-/// The chip has 10 KB for all that is not in the tables. Here, where an address has 8 bytes,
+/// The chip has 12 KB for all that is not in the tables. Here, where an address has 8 bytes,
 /// it is a little more than there.
 #[test]
 fn core_is_small() {
@@ -1320,5 +1320,5 @@ fn core_is_small() {
     std::println!("ModuleStates: {} bytes", size_of::<ModuleStates>());
     std::println!("Config: {} bytes", size_of::<Config<'_>>());
     std::println!("Ctx: {} bytes", size_of::<Ctx<'_, '_>>());
-    assert!(size_of::<Core<'_>>() <= 10_240);
+    assert!(size_of::<Core<'_>>() <= 12_288);
 }

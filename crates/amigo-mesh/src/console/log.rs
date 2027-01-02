@@ -11,7 +11,7 @@ use amigo_proto::{Header, PublicKey, RouteType};
 use amigo_radio::{Dbm, Instant};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::signal::Signal;
-use heapless::{Deque, String, Vec};
+use heapless::{String, Vec};
 
 use super::editor::printable;
 use crate::mesh_task::LogLine;
@@ -31,9 +31,22 @@ const STACKS: usize = 4;
 /// The version of the lines for programs. They begin with `@` and this.
 const FORMAT: u8 = 1;
 
+/// What [`Queue::pop`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// That many lines had to go.
+    Lost(u32),
+    /// A line of this length.
+    Line(usize),
+}
+
+/// A ring. It is used with interrupts off, so bytes are copied in whole pieces, and texts are made
+/// and checked outside.
 struct Queue {
     /// Each line has its length in front.
-    bytes: Deque<u8, LOG_SIZE>,
+    bytes: [u8; LOG_SIZE],
+    first: usize,
+    len: usize,
     /// Lines that had to go since the last one was taken.
     lost: u32,
     level: UsbLog,
@@ -41,39 +54,71 @@ struct Queue {
 }
 
 impl Queue {
+    const EMPTY: Self = Self {
+        bytes: [0; LOG_SIZE],
+        first: 0,
+        len: 0,
+        lost: 0,
+        level: UsbLog::Warnings,
+        stacks: Vec::new(),
+    };
+
     fn push(&mut self, line: &str) {
         let Ok(len) = u8::try_from(line.len()) else {
             return;
         };
-        while self.bytes.capacity() - self.bytes.len() <= line.len() {
-            self.drop_oldest();
+        while LOG_SIZE - self.len <= line.len() {
+            let oldest = self.length();
+            self.skip(1 + oldest);
             self.lost = self.lost.saturating_add(1);
         }
-        for byte in core::iter::once(len).chain(line.bytes()) {
-            // Cannot fail: there is room.
-            let _ = self.bytes.push_back(byte);
-        }
+        self.put(&[len]);
+        self.put(line.as_bytes());
     }
 
-    fn drop_oldest(&mut self) {
-        for _ in 0..self.bytes.pop_front().unwrap_or_default() {
-            self.bytes.pop_front();
-        }
+    /// Of the oldest line, if there is one.
+    fn length(&self) -> usize {
+        self.bytes.get(self.first).copied().map_or(0, usize::from)
     }
 
-    fn pop(&mut self) -> Option<Text> {
-        let mut text = Text::new();
+    fn skip(&mut self, count: usize) {
+        self.first = (self.first + count) % LOG_SIZE;
+        self.len = self.len.saturating_sub(count);
+    }
+
+    /// There must be room.
+    fn put(&mut self, bytes: &[u8]) {
+        let end = (self.first + self.len) % LOG_SIZE;
+        let until_end = bytes.len().min(LOG_SIZE - end);
+        let (front, back) = bytes.split_at_checked(until_end).unwrap_or_default();
+        for (at, piece) in [(end, front), (0, back)] {
+            if let Some(to) = self.bytes.get_mut(at..at + piece.len()) {
+                to.copy_from_slice(piece);
+            }
+        }
+        self.len += bytes.len();
+    }
+
+    /// Puts the oldest line into `line`.
+    fn pop(&mut self, line: &mut [u8; MAX_LOG_LINE]) -> Option<Next> {
         if self.lost > 0 {
-            let lost = core::mem::take(&mut self.lost);
-            let _ = write!(text, "[{lost} log lines lost]");
-            return Some(text);
+            return Some(Next::Lost(core::mem::take(&mut self.lost)));
         }
-        let len = self.bytes.pop_front()?;
-        let mut line = [0; MAX_LOG_LINE];
-        let line = line.get_mut(..usize::from(len))?;
-        line.fill_with(|| self.bytes.pop_front().unwrap_or_default());
-        let _ = text.push_str(str::from_utf8(line).unwrap_or_default());
-        Some(text)
+        if self.len == 0 {
+            return None;
+        }
+        let len = self.length();
+        self.skip(1);
+        let until_end = len.min(LOG_SIZE - self.first);
+        let line = line.get_mut(..len)?;
+        let (front, back) = line.split_at_mut_checked(until_end).unwrap_or_default();
+        for (at, piece) in [(self.first, front), (0, back)] {
+            if let Some(from) = self.bytes.get(at..at + piece.len()) {
+                piece.copy_from_slice(from);
+            }
+        }
+        self.skip(len);
+        Some(Next::Line(len))
     }
 }
 
@@ -104,12 +149,7 @@ impl Log {
     pub const fn new(config: NodeConfig) -> Self {
         Self {
             config,
-            queue: Mutex::new(RefCell::new(Queue {
-                bytes: Deque::new(),
-                lost: 0,
-                level: UsbLog::Warnings,
-                stacks: Vec::new(),
-            })),
+            queue: Mutex::new(RefCell::new(Queue::EMPTY)),
             added: Signal::new(),
         }
     }
@@ -446,7 +486,18 @@ impl Log {
     }
 
     pub(super) fn try_next(&self) -> Option<Text> {
-        self.with(Queue::pop)
+        let mut line = [0; MAX_LOG_LINE];
+        let next = self.with(|queue| queue.pop(&mut line))?;
+        let mut text = Text::new();
+        // Both always fit.
+        let _ = match next {
+            Next::Lost(lost) => write!(text, "[{lost} log lines lost]"),
+            Next::Line(len) => {
+                let line = line.get(..len).unwrap_or_default();
+                text.write_str(str::from_utf8(line).unwrap_or_default())
+            }
+        };
+        Some(text)
     }
 
     /// The next line. May be dropped at any time.
@@ -559,5 +610,83 @@ impl fmt::Display for Record {
             RecordKey::Replay => "times of the clients",
             RecordKey::Contact(_) | RecordKey::ContactMeta(_) => "a contact",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use std::collections::VecDeque;
+    use std::string::String;
+
+    use super::*;
+
+    fn pop(queue: &mut Queue) -> Option<Result<String, u32>> {
+        let mut line = [0; MAX_LOG_LINE];
+        Some(match queue.pop(&mut line)? {
+            Next::Lost(lost) => Err(lost),
+            Next::Line(len) => Ok(str::from_utf8(&line[..len]).unwrap().into()),
+        })
+    }
+
+    fn line(len: usize, seed: usize) -> String {
+        let letters = (b'a'..=b'z').cycle().skip(seed % 26);
+        letters.take(len).map(char::from).collect()
+    }
+
+    /// A line that goes over the end of the ring at each of its bytes, and just before and after.
+    #[test]
+    fn a_line_survives_every_place_in_the_ring() {
+        for len in [0, 1, 2, 100, MAX_LOG_LINE] {
+            for first in 0..LOG_SIZE {
+                let mut queue = Queue {
+                    first,
+                    ..Queue::EMPTY
+                };
+                let (one, two) = (line(len, first), line(MAX_LOG_LINE - len, first + 1));
+                queue.push(&one);
+                queue.push(&two);
+                assert_eq!(pop(&mut queue), Some(Ok(one)), "{len} at {first}");
+                assert_eq!(pop(&mut queue), Some(Ok(two)), "{len} at {first}");
+                assert_eq!(pop(&mut queue), None);
+                assert_eq!(queue.len, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_log_loses_only_the_oldest_lines_and_counts_them() {
+        let mut queue = Queue::EMPTY;
+        // What it should be.
+        let (mut lines, mut lost) = (VecDeque::<String>::new(), 0);
+        let mut seed = 1_usize;
+        let mut full = 0;
+        for turn in 0..100_000 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7FFF_FFFF;
+            let random = seed >> 8;
+            // By turns mostly written and mostly read, with short and with long lines.
+            if random % 8 < if turn / 500 % 2 == 0 { 6 } else { 2 } {
+                let most = if turn / 1000 % 2 == 0 {
+                    MAX_LOG_LINE
+                } else {
+                    20
+                };
+                let new = line(random / 8 % (most + 1), turn);
+                queue.push(&new);
+                lines.push_back(new);
+                while lines.iter().map(|line| line.len() + 1).sum::<usize>() > LOG_SIZE {
+                    lines.pop_front();
+                    lost += 1;
+                }
+                full += usize::from(queue.len == LOG_SIZE);
+            } else if lost > 0 {
+                assert_eq!(pop(&mut queue), Some(Err(lost)));
+                lost = 0;
+            } else {
+                assert_eq!(pop(&mut queue), lines.pop_front().map(Ok));
+            }
+        }
+        assert!(full > 10, "every byte was used only {full} times");
     }
 }

@@ -24,7 +24,7 @@ use amigo_proto::PublicKey;
 use amigo_proto::build::{MAX_DATAGRAM, MAX_GROUP_DATA, MAX_TEXT};
 
 use crate::handle::Mesh;
-use crate::handle::shared::{to_core, wake};
+use crate::handle::shared::{few, to_core, wake};
 
 /// In front of an application's bytes: tag, kind, port, flags and length.
 const DATA_HEADER: usize = 9;
@@ -511,7 +511,7 @@ impl Mesh {
     pub fn send(&self, message: Outgoing<'_>) -> Result<Ticket, FailReason> {
         let request = message.check()?;
         let token = self.hand_over(|tables| {
-            let mut rows = (0..=u8::MAX).zip(tables.sends.iter_mut());
+            let mut rows = (0..=u8::MAX).zip(few(tables.sends));
             let (row, slot) = rows.find(|(_, slot)| matches!(slot.state, SendState::Free))?;
             slot.number = slot.number.wrapping_add(1) & 0x00FF_FFFF;
             slot.state = SendState::Asked(request);
@@ -598,27 +598,27 @@ impl Mesh {
     /// The next message to send. Every one needs [`end_send`](Self::end_send) later.
     pub(crate) fn take_send(self) -> Option<(SendToken, Request)> {
         self.with(|tables| {
-            (0..=u8::MAX).zip(tables.sends).find_map(|(row, slot)| {
-                let SendState::Asked(request) = &slot.state else {
-                    return None;
-                };
-                let request = request.clone();
-                slot.state = SendState::Open;
-                Some((slot.token(row), request))
-            })
+            let mut rows = (0..=u8::MAX).zip(few(tables.sends));
+            let (row, slot) = rows.find(|(_, slot)| matches!(slot.state, SendState::Asked(_)))?;
+            match core::mem::replace(&mut slot.state, SendState::Open) {
+                SendState::Asked(request) => Some((slot.token(row), request)),
+                _ => None,
+            }
         })
     }
 
     /// A message to cancel, after [`take_send`](Self::take_send) has returned it.
     pub(crate) fn take_cancel(self) -> Option<SendToken> {
         self.with(|tables| {
-            (0..=u8::MAX).zip(tables.sends).find_map(|(row, slot)| {
-                let cancel = slot.cancel && matches!(slot.state, SendState::Open);
-                cancel.then(|| {
-                    slot.cancel = false;
-                    slot.token(row)
+            (0..=u8::MAX)
+                .zip(few(tables.sends))
+                .find_map(|(row, slot)| {
+                    let cancel = slot.cancel && matches!(slot.state, SendState::Open);
+                    cancel.then(|| {
+                        slot.cancel = false;
+                        slot.token(row)
+                    })
                 })
-            })
         })
     }
 

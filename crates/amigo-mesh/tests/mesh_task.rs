@@ -243,7 +243,7 @@ impl Bench {
             always_due: false,
             usb_log: Rc::new(Cell::new(UsbLog::Warnings)),
         }));
-        let logic = StandIn {
+        let logic = Box::leak(Box::new(StandIn {
             script: Rc::clone(&script),
             calls: 0,
             said: Said {
@@ -252,7 +252,7 @@ impl Bench {
                 more: false,
                 to: Origin::Usb,
             },
-        };
+        }));
         let console: &'static mut ConsoleCell = Box::leak(Box::default());
         let (console, console_port) = console.port();
         let chip = TestChip::new(&time, ResetCause::PowerOn, [0; Kept::WORDS]);
