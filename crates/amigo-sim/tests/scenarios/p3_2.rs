@@ -248,6 +248,7 @@ impl Mail {
                 self.read.push((i, String::from_utf8(text).unwrap()));
             }
             Said::Reply(text) => panic!("{text}"),
+            Said::Edited { .. } => panic!("nothing was changed"),
         }
     }
 

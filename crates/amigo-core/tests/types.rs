@@ -318,6 +318,25 @@ fn short_texts_are_never_cut() {
 }
 
 #[test]
+fn cut_text_keeps_whole_characters() {
+    let cut = |text| ShortStr::<4>::cut(text).as_str().to_owned();
+    assert_eq!(cut(""), "");
+    assert_eq!(cut("abcd"), "abcd");
+    assert_eq!(cut("abcde"), "abcd");
+    assert_eq!(cut("abcé"), "abc");
+    assert_eq!(cut("éé€"), "éé");
+    assert_eq!(ShortStr::<2>::cut("€").as_str(), "");
+}
+
+#[test]
+fn name_of_a_contact_in_code_fits_in_an_advert() {
+    let name = "x".repeat(32).leak();
+    let new = |name| CodeContact::new(name, PublicKey([0; 32]), NodeType::CHAT, ContactFlags(0));
+    assert_eq!(new(&name[..31]).name.len(), 31);
+    assert!(std::panic::catch_unwind(|| new(name)).is_err());
+}
+
+#[test]
 fn stored_reply_reads_back_whole() {
     for (framed, more) in [(true, false), (false, true)] {
         let stored = ReplyText {

@@ -12,7 +12,8 @@ use crate::types::{ClockMark, EpochSecs, PersistOwner, PersistToken, TimeSource}
 
 /// With less time than this up to the mark, it is moved.
 const BLOCK: u32 = 10 * 60;
-/// How far ahead the mark is set.
+/// How far ahead the mark is set, of the time or of the newest timestamp if that is later. So a mark
+/// that is further ahead of the time shows that the time has been set back.
 const AHEAD: u32 = 2 * BLOCK;
 /// After a failed save.
 const RETRY: Duration = Duration::from_secs(10 * 60);
@@ -40,14 +41,22 @@ pub struct TimeState {
     mark: ClockMark,
     saving: Option<(PersistToken, ClockMark)>,
     retry: Option<Instant>,
-    /// After a start without a clock, until the first save of a mark has ended.
+    /// After a start at the old mark, until the first save of a new one has ended.
     unsaved: bool,
+    /// The time was set back. Either the mark does not show that there are later timestamps, or it
+    /// is for ones that were never used.
+    set_back: bool,
     build: EpochSecs,
 }
 
 impl TimeState {
     /// Without a clock that went on, time starts at the mark, because nothing later was ever
     /// sent. `last` is the newest timestamp before a sleep.
+    ///
+    /// After a crash the clock can have gone on while `last` is lost. The newest timestamp was not
+    /// later than the time then, unless the time had been set back. In that case only the mark
+    /// tells where they may go on. More than one timestamp a second can still put a few of them
+    /// ahead of the time, which the mark does not show.
     pub fn new(
         clock: Option<(EpochSecs, TimeSource)>,
         mark: ClockMark,
@@ -57,15 +66,18 @@ impl TimeState {
     ) -> Self {
         let (time, source) = clock.unwrap_or((mark.time, TimeSource::Unknown));
         let time = time.max(build);
+        let set_back = last.is_none() && mark.time.0 > time.0.saturating_add(AHEAD);
+        let newest = if set_back { mark.time } else { time };
         Self {
             time,
             at: now,
             source,
-            last: last.unwrap_or(time),
+            last: last.unwrap_or(newest),
             mark,
             saving: None,
             retry: None,
-            unsaved: clock.is_none(),
+            unsaved: clock.is_none() || set_back,
+            set_back: false,
             build,
         }
     }
@@ -90,8 +102,8 @@ impl TimeState {
     /// A new timestamp for a packet, higher than all before. To be taken only for a packet that
     /// is sent, because each one can be a second ahead of the time (`MeshCore.h:119`).
     ///
-    /// After a start without a clock, there is none until the first save of a mark has ended. The
-    /// time began at the old mark, so a loss of power before that would make timestamps repeat.
+    /// After a start at the old mark, there is none until the first save of a new one has ended. A
+    /// loss of power before that would make timestamps repeat.
     /// If that save fails, there are timestamps all the same.
     pub fn unique(&mut self, now: Instant) -> Result<EpochSecs, FailReason> {
         if self.unsaved {
@@ -124,6 +136,11 @@ impl TimeState {
             return Err(TimeRefused::BetterKnown);
         }
         (self.time, self.at, self.source) = (time, now, source);
+        // The usual correction by a second is not worth a save.
+        let (mark, newest) = (self.mark().time.0, self.last.max(time));
+        let hidden = self.last > time && mark <= time.0.saturating_add(AHEAD);
+        let unused = mark > newest.0.saturating_add(AHEAD + BLOCK);
+        self.set_back = hidden || unused;
         Ok(())
     }
 
@@ -136,7 +153,7 @@ impl TimeState {
         }
         self.last = self.calendar(now);
         self.mark = ClockMark::default();
-        (self.saving, self.retry) = (None, None);
+        (self.saving, self.retry, self.set_back) = (None, None, false);
     }
 
     /// The mark to save, or the saved one.
@@ -150,7 +167,7 @@ impl TimeState {
             return None;
         }
         let limit = self.mark.time.0.saturating_sub(BLOCK);
-        if self.retry.is_some() || self.last.0 >= limit {
+        if self.retry.is_some() || self.last.0 >= limit || self.set_back {
             return self.retry.or(Some(self.at));
         }
         let left = limit.saturating_sub(self.time.0);
@@ -177,13 +194,14 @@ pub(super) fn reserve(ctx: &mut Ctx<'_, '_>, for_time: Duration) {
         source: ctx.time.source,
     };
     // Until it is saved, a loss of power makes timestamps repeat.
-    let class = if now >= ctx.time.mark.time || for_time > Duration::ZERO {
+    let urgent = now >= ctx.time.mark.time || ctx.time.set_back;
+    let class = if urgent || for_time > Duration::ZERO {
         PersistClass::Critical
     } else {
         PersistClass::Prompt
     };
     let token = ctx.persist(PersistOwner::Core, RecordKey::ClockMark, class);
-    ctx.time.saving = Some((token, mark));
+    (ctx.time.saving, ctx.time.set_back) = (Some((token, mark)), false);
 }
 
 /// If a save fails, also the first one, the node sends all the same: one that falls silent is
@@ -289,6 +307,78 @@ mod tests {
         assert_eq!(time.next_deadline(), Some(at(2)));
         time.unique(at(0)).unwrap();
         assert_eq!(time.next_deadline(), Some(at(0)));
+    }
+
+    /// The clock goes on through a crash, and nothing else does.
+    fn crashed(before: &TimeState, mark: u32, now: u64) -> TimeState {
+        let known = Some((before.calendar(at(now)), before.source()));
+        clock(known, mark)
+    }
+
+    /// What `reserve` saves.
+    fn mark_for(time: &TimeState, now: u64) -> u32 {
+        time.steady(at(now)).0 + AHEAD
+    }
+
+    #[test]
+    fn timestamps_rise_over_a_crash_after_the_time_was_set_back() {
+        for back in [1, 60, 1000, 1_000_000] {
+            let start = EpochSecs(BUILD.0 + 2_000_000);
+            let mut time = clock(Some((start, TimeSource::Gps)), 0);
+            let newest = time.unique(at(5)).unwrap();
+            time.set(EpochSecs(start.0 + 5 - back), TimeSource::Gps, at(5))
+                .unwrap();
+            assert!(time.next_deadline() <= Some(at(5)), "a new mark is due");
+
+            let mut after = crashed(&time, mark_for(&time, 5), 5);
+            assert_eq!(
+                after.unique(at(1)),
+                Err(FailReason::TimeUnknown),
+                "the old mark could be passed"
+            );
+            assert!(after.next_deadline() <= Some(at(0)));
+            after.unsaved = false;
+            assert!(after.unique(at(1)).unwrap() > newest, "{back}");
+            assert_eq!(after.calendar(at(0)).0, start.0 + 5 - back);
+        }
+    }
+
+    #[test]
+    fn crash_with_the_right_time_does_not_move_timestamps_ahead() {
+        let start = EpochSecs(BUILD.0 + 2_000_000);
+        let mut time = clock(Some((start, TimeSource::Gps)), 0);
+        time.unique(at(0)).unwrap();
+        let mark = mark_for(&time, 0);
+        for passed in [1, 600, 5000] {
+            let mut after = crashed(&time, mark, passed);
+            let now = after.calendar(at(0));
+            assert!(after.unique(at(0)).unwrap().0 <= now.0 + 1);
+        }
+    }
+
+    #[test]
+    fn small_corrections_save_nothing() {
+        let start = BUILD.0 + 2_000_000;
+        let mut time = clock(Some((EpochSecs(start), TimeSource::Gps)), start + AHEAD);
+        for n in 1..100 {
+            let back = EpochSecs(start + 5 * n - 1);
+            time.set(back, TimeSource::Gps, at((5 * n).into())).unwrap();
+            assert!(time.next_deadline() > Some(at((5 * n).into())), "{n}");
+        }
+    }
+
+    /// Nothing was sent with the wrong time, so the far mark goes away with it.
+    #[test]
+    fn wrong_time_that_was_never_used_leaves_nothing() {
+        let start = EpochSecs(BUILD.0 + 1000);
+        let mut time = clock(Some((start, TimeSource::Gps)), start.0 + AHEAD);
+        time.set(EpochSecs(start.0 + 1_000_000), TimeSource::Gps, at(0))
+            .unwrap();
+        assert!(time.next_deadline() <= Some(at(0)));
+        time.mark.time = EpochSecs(start.0 + 1_000_000 + AHEAD);
+        time.set(start, TimeSource::Gps, at(0)).unwrap();
+        assert!(time.next_deadline() <= Some(at(0)));
+        assert_eq!(mark_for(&time, 0), start.0 + AHEAD);
     }
 
     #[test]

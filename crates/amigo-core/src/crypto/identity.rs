@@ -55,6 +55,10 @@ impl IdentityKeys {
     /// The key is only as secret as the seed of `rng`.
     ///
     /// Does one public-key operation.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "callers of this are checked themselves"
+    )]
     pub fn try_create(rng: &mut impl CryptoRng, avoid: Option<NodeHash>) -> Option<Self> {
         let mut seed = Zeroizing::new([0; 32]);
         rng.fill_bytes(seed.as_mut_slice());

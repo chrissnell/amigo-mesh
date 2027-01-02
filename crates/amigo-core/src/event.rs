@@ -303,12 +303,14 @@ macro_rules! readings {
         /// A measured value (`LPPDataHelpers.h:5`).
         #[derive(Clone, Copy, Debug, PartialEq)]
         #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+        #[non_exhaustive]
         pub enum Reading { $($(#[$doc])* $name($value),)+ }
 
         /// The kinds of [`Reading`], with the numbers they have on air.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
         #[repr(u8)]
+        #[non_exhaustive]
         pub enum ReadingKind { $($name = $code,)+ }
 
         impl Reading {
