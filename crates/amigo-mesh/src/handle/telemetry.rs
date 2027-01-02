@@ -47,6 +47,8 @@ impl core::error::Error for TelemetryError {}
 /// in use after that, so this table is full exactly when the core's is.
 pub(crate) struct ValueSlot {
     state: ValueState,
+    /// What was here before, which the core must forget. It has not heard of the new value then.
+    cleared: Option<(u8, ReadingKind)>,
 }
 
 #[derive(Clone, Copy)]
@@ -55,8 +57,6 @@ enum ValueState {
     Set(Value, Option<Duration>),
     /// The core has it.
     Known(u8, ReadingKind),
-    /// The core must still be told.
-    Cleared(u8, ReadingKind),
 }
 
 #[derive(Clone, Copy)]
@@ -68,15 +68,14 @@ pub(crate) struct Value {
 impl ValueSlot {
     pub(crate) const FREE: Self = Self {
         state: ValueState::Free,
+        cleared: None,
     };
 
     const fn name(&self) -> Option<(u8, ReadingKind)> {
         match self.state {
             ValueState::Free => None,
             ValueState::Set(value, _) => Some((value.channel, value.reading.kind())),
-            ValueState::Known(channel, kind) | ValueState::Cleared(channel, kind) => {
-                Some((channel, kind))
-            }
+            ValueState::Known(channel, kind) => Some((channel, kind)),
         }
     }
 }
@@ -118,7 +117,8 @@ impl Telemetry {
         self.mesh.hand_over(|tables| {
             let mut values = tables.common.values.iter_mut();
             if let Some(slot) = values.find(|slot| slot.name() == Some((channel, kind))) {
-                slot.state = ValueState::Cleared(channel, kind);
+                slot.state = ValueState::Free;
+                slot.cleared = slot.cleared.or(Some((channel, kind)));
             }
         });
     }
@@ -144,11 +144,14 @@ impl Telemetry {
             if settings.iter().any(|slot| slot.used && slot.name == name) {
                 return Some(Err(SettingError::NameInUse));
             }
-            let mut places = settings.iter_mut().enumerate();
-            let (place, slot) = places.find(|(_, slot)| {
-                // The mesh task must have seen the end of the last one.
+            // The same place again, or the mesh task would see the end of the last one after the
+            // start of this one. Any other place must not be waiting for it.
+            let same = settings.iter().position(|slot| slot.name == name);
+            let free = |slot: &SettingSlot| {
                 !slot.used && !slot.changed && matches!(slot.request, Request::None)
-            })?;
+            };
+            let place = same.or_else(|| settings.iter().position(free))?;
+            let slot = settings.get_mut(place)?;
             slot.used = true;
             slot.changed = true;
             slot.name = name;
@@ -226,7 +229,16 @@ pub(crate) struct SettingSlot {
     name: ShortStr<SENSOR_NAME>,
     value: ShortStr<SENSOR_VALUE>,
     request: Request,
+    /// Of the request, so that a late answer does not reach the next one.
+    number: u32,
     waker: Option<Waker>,
+}
+
+/// Names a request to change a setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SettingId {
+    place: usize,
+    number: u32,
 }
 
 enum Request {
@@ -239,12 +251,18 @@ enum Request {
 }
 
 impl SettingSlot {
+    /// Whether the application still owes the answer to this request.
+    const fn waits_for(&self, number: u32) -> bool {
+        self.number == number && matches!(self.request, Request::Seen)
+    }
+
     pub(crate) const FREE: Self = Self {
         used: false,
         changed: false,
         name: ShortStr::EMPTY,
         value: ShortStr::EMPTY,
         request: Request::None,
+        number: 0,
         waker: None,
     };
 }
@@ -254,29 +272,44 @@ impl SettingSlot {
 #[must_use = "dropped, it is refused"]
 pub struct SettingRequest<'a> {
     setting: &'a mut SensorSetting,
+    number: u32,
     value: ShortStr<SENSOR_VALUE>,
 }
+
+/// The admin waits no longer, and was told that it failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TooLate;
+
+impl fmt::Display for TooLate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("too late")
+    }
+}
+
+impl core::error::Error for TooLate {}
 
 impl SensorSetting {
     /// Waits until an admin wants to change it. No request is lost if this is dropped before it
     /// returns.
     pub async fn next(&mut self) -> SettingRequest<'_> {
-        let value = poll_fn(|cx| {
+        let (number, value) = poll_fn(|cx| {
             self.take(Some(cx.waker().clone()))
                 .map_or(Poll::Pending, Poll::Ready)
         })
         .await;
         SettingRequest {
             setting: self,
+            number,
             value,
         }
     }
 
     /// The request that waits, if there is one.
     pub fn try_next(&mut self) -> Option<SettingRequest<'_>> {
-        let value = self.take(None)?;
+        let (number, value) = self.take(None)?;
         Some(SettingRequest {
             setting: self,
+            number,
             value,
         })
     }
@@ -291,29 +324,24 @@ impl SensorSetting {
         Ok(())
     }
 
-    fn take(&self, waker: Option<Waker>) -> Option<ShortStr<SENSOR_VALUE>> {
-        let (value, _old) = self.mesh.with(|tables| {
-            let Some(slot) = tables.common.settings.get_mut(self.place) else {
-                return (None, None);
-            };
+    /// With the number of the request.
+    fn take(&self, mut waker: Option<Waker>) -> Option<(u32, ShortStr<SENSOR_VALUE>)> {
+        self.mesh.with(|tables| {
+            let slot = tables.common.settings.get_mut(self.place)?;
             if let Request::New(value) = slot.request {
                 slot.request = Request::Seen;
-                (Some(value), None)
-            } else if waker.is_some() {
-                (None, core::mem::replace(&mut slot.waker, waker))
-            } else {
-                (None, None)
+                return Some((slot.number, value));
             }
-        });
-        value
+            if waker.is_some() {
+                core::mem::swap(&mut slot.waker, &mut waker);
+            }
+            None
+        })
     }
 
-    fn update(&self, f: impl FnOnce(&mut SettingSlot)) {
-        self.mesh.hand_over(|tables| {
-            if let Some(slot) = tables.common.settings.get_mut(self.place) {
-                f(slot);
-            }
-        });
+    fn update<R>(&self, f: impl FnOnce(&mut SettingSlot) -> R) -> Option<R> {
+        self.mesh
+            .hand_over(|tables| tables.common.settings.get_mut(self.place).map(f))
     }
 }
 
@@ -323,7 +351,7 @@ impl Drop for SensorSetting {
             let slot = tables.common.settings.get_mut(self.place)?;
             slot.used = false;
             slot.changed = true;
-            if !matches!(slot.request, Request::None) {
+            if matches!(slot.request, Request::New(_) | Request::Seen) {
                 slot.request = Request::Answered(false);
             }
             slot.waker.take()
@@ -338,13 +366,20 @@ impl SettingRequest<'_> {
     }
 
     /// Takes the new value and tells the admin. Save it first, if it must outlast a restart.
-    pub fn accept(self) {
-        let value = self.value;
-        self.setting.update(|slot| {
+    ///
+    /// After an error the setting has its old value, and the application should keep it too.
+    pub fn accept(self) -> Result<(), TooLate> {
+        let (value, number) = (self.value, self.number);
+        let accepted = self.setting.update(|slot| {
+            if !slot.waits_for(number) {
+                return Err(TooLate);
+            }
             slot.value = value;
             slot.changed = true;
             slot.request = Request::Answered(true);
+            Ok(())
         });
+        accepted.unwrap_or(Err(TooLate))
     }
 
     /// Keeps the old value and tells the admin.
@@ -354,7 +389,7 @@ impl SettingRequest<'_> {
 impl Drop for SettingRequest<'_> {
     fn drop(&mut self) {
         self.setting.update(|slot| {
-            if matches!(slot.request, Request::Seen) {
+            if slot.waits_for(self.number) {
                 slot.request = Request::Answered(false);
             }
         });
@@ -388,19 +423,18 @@ pub(crate) enum Update {
 impl Mesh {
     pub(crate) fn take_telemetry(self) -> Option<Update> {
         self.with(|tables| {
+            // First all that goes, so that the core has room. A value can also have moved to
+            // another place.
+            let mut slots = tables.common.values.iter_mut();
+            if let Some((channel, kind)) = slots.find_map(|slot| slot.cleared.take()) {
+                return Some(Update::Clear(channel, kind));
+            }
             let value = tables.common.values.iter_mut().find_map(|slot| {
-                let (state, update) = match slot.state {
-                    ValueState::Set(Value { channel, reading }, max_age) => (
-                        ValueState::Known(channel, reading.kind()),
-                        Update::Set(channel, reading, max_age),
-                    ),
-                    ValueState::Cleared(channel, kind) => {
-                        (ValueState::Free, Update::Clear(channel, kind))
-                    }
-                    ValueState::Free | ValueState::Known(..) => return None,
+                let ValueState::Set(Value { channel, reading }, max_age) = slot.state else {
+                    return None;
                 };
-                slot.state = state;
-                Some(update)
+                slot.state = ValueState::Known(channel, reading.kind());
+                Some(Update::Set(channel, reading, max_age))
             });
             value.or_else(|| {
                 let mut settings = tables.common.settings.iter_mut();
@@ -416,35 +450,49 @@ impl Mesh {
         })
     }
 
-    /// False if nobody offers this setting, or the last request for it has no answer yet.
-    pub(crate) fn request_setting(self, name: &str, value: &str) -> bool {
-        let Ok(value) = shown(value) else {
-            return false;
-        };
-        let (asked, waker) = self.with(|tables| {
-            let mut settings = tables.common.settings.iter_mut();
-            let slot = settings.find(|slot| slot.used && slot.name.as_str() == name);
+    /// `None` if nobody offers this setting, or the last request for it has no answer yet. After
+    /// [`ANSWER_TIME`](amigo_core::limits::ANSWER_TIME), call [`end_setting`](Self::end_setting).
+    pub(crate) fn request_setting(self, name: &str, value: &str) -> Option<SettingId> {
+        let value = shown(value).ok()?;
+        let (id, waker) = self.with(|tables| {
+            let mut settings = tables.common.settings.iter_mut().enumerate();
+            let slot = settings.find(|(_, slot)| slot.used && slot.name.as_str() == name);
             match slot {
-                Some(slot) if matches!(slot.request, Request::None) => {
+                Some((place, slot)) if matches!(slot.request, Request::None) => {
                     slot.request = Request::New(value);
-                    (true, slot.waker.take())
+                    slot.number = slot.number.wrapping_add(1);
+                    let number = slot.number;
+                    (Some(SettingId { place, number }), slot.waker.take())
                 }
-                _ => (false, None),
+                _ => (None, None),
             }
         });
         wake(waker);
-        asked
+        id
+    }
+
+    /// The admin waits no longer. Take the answers that are there first. An application that has not seen the request never will, and
+    /// one that accepts it now is told that it is too late.
+    pub(crate) fn end_setting(self, id: SettingId) {
+        self.with(|tables| {
+            let slot = tables.common.settings.get_mut(id.place);
+            if let Some(slot) = slot.filter(|slot| slot.number == id.number) {
+                slot.request = Request::None;
+            }
+        });
     }
 
     /// Whether a request was accepted, once the application has answered it.
-    pub(crate) fn take_setting_answer(self) -> Option<bool> {
+    pub(crate) fn take_setting_answer(self) -> Option<(SettingId, bool)> {
         self.with(|tables| {
-            tables.common.settings.iter_mut().find_map(|slot| {
+            let mut settings = tables.common.settings.iter_mut().enumerate();
+            settings.find_map(|(place, slot)| {
                 let Request::Answered(accepted) = slot.request else {
                     return None;
                 };
                 slot.request = Request::None;
-                Some(accepted)
+                let number = slot.number;
+                Some((SettingId { place, number }, accepted))
             })
         })
     }

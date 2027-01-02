@@ -32,21 +32,24 @@ pub(crate) mod telemetry;
 pub use amigo_core::config::StartKind;
 pub use amigo_core::{ChannelId, EpochSecs, Port, ShortStr, TimeSource, Trust};
 pub use amigo_proto::{NodeType, PublicKey};
-/// Waits for the first of several futures. All futures of this library may be dropped by it.
+pub use amigo_radio::{Db, Dbm};
+/// Waits for the first of several futures. All futures of this library may be dropped by it:
+/// nothing that was received is lost then. What that means for a message on its way is said at
+/// [`Mesh::send_and_wait`] and [`Message::reply`].
 pub use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
 
 pub use crate::send::{FailReason, Outcome, Outgoing, Reply, Ticket};
 pub use crate::snapshot::{Changed, Changes, Channel, Channels, Contact, Contacts, Radio, Status};
 pub use crate::subscribe::{
-    Direction, Filter, Message, RawFeed, RawPacket, ReplyError, Sender, Signal, SubscribeError,
-    Subscription,
+    Direction, Everything, Filter, Matches, Message, RawFeed, RawPacket, ReplyError, Sender,
+    Signal, SubscribeError, Subscription,
 };
 pub use kv::{Kv, KvError};
 pub use shared::Resources;
 pub use sleep::{SleepPermit, StayAwake};
 pub use telemetry::{
     Location, Position, Reading, ReadingKind, SensorSetting, SettingError, SettingRequest,
-    Telemetry, TelemetryError,
+    Telemetry, TelemetryError, TooLate,
 };
 
 #[cfg(any(test, feature = "fake"))]
@@ -204,10 +207,10 @@ mod tests {
         setting.show(60).unwrap();
         wakes("new value of setting", 1);
         for accept in [true, false] {
-            assert!(mesh.request_setting("interval", "70"));
+            let id = mesh.request_setting("interval", "70").unwrap();
             let request = setting.try_next().unwrap();
             if accept {
-                request.accept();
+                request.accept().unwrap();
             } else {
                 drop(request);
             }
@@ -220,7 +223,7 @@ mod tests {
                 mesh.poll_work(&mut Context::from_waker(&mesh_task))
                     .is_pending()
             );
-            assert_eq!(mesh.take_setting_answer(), Some(accept));
+            assert_eq!(mesh.take_setting_answer(), Some((id, accept)));
         }
         drop(setting);
         wakes("end of setting", 1);
@@ -231,5 +234,180 @@ mod tests {
             wakes("shutdown", 1);
         }
         wakes("end of shutdown", 1);
+    }
+
+    /// Counts how many owners a waker has, before and after each lock.
+    struct Watched {
+        resources: Resources<8, 4, 8, 1>,
+        waker: Arc<Count>,
+        dropped: AtomicU32,
+    }
+
+    impl Cell for Watched {
+        fn with(&self, f: &mut dyn FnMut(Tables<'_>)) {
+            self.resources.with(&mut |tables| {
+                let before = Arc::strong_count(&self.waker);
+                f(tables);
+                if Arc::strong_count(&self.waker) < before {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    }
+
+    /// Dropping a waker can run code of the executor, and that must not happen in the lock.
+    #[test]
+    fn no_waker_is_dropped_in_the_lock() {
+        let count = Arc::new(Count(AtomicU32::new(0)));
+        let watched: &'static Watched = Box::leak(Box::new(Watched {
+            resources: Resources::new(),
+            waker: Arc::clone(&count),
+            dropped: AtomicU32::new(0),
+        }));
+        let mesh = Mesh { cell: watched };
+        let waker = Waker::from(count);
+        let cx = &mut Context::from_waker(&waker);
+        let clean = |what: &str| {
+            assert_eq!(watched.dropped.swap(0, Ordering::Relaxed), 0, "{what}");
+        };
+        let key = PublicKey([1; 32]);
+
+        // Each is polled twice without a result, which replaces the waker, and once with one.
+        let mut commands = mesh
+            .subscribe(Filter::port(Port(0xC000)).from_admin())
+            .unwrap();
+        for _ in 0..2 {
+            assert!(pin!(commands.next()).poll(cx).is_pending());
+        }
+        mesh.deliver(&command());
+        mesh.deliver(&command());
+        assert!(pin!(commands.next()).poll(cx).is_ready());
+        assert!(pin!(commands.next()).poll(cx).is_ready());
+        assert!(pin!(commands.next()).poll(cx).is_pending());
+        drop(commands);
+        clean("subscription");
+
+        let mut ticket = mesh.send(Outgoing::text(key, "hello")).unwrap();
+        for _ in 0..2 {
+            assert!(pin!(ticket.outcome()).poll(cx).is_pending());
+        }
+        let (token, _) = mesh.take_send().unwrap();
+        mesh.end_send(token, Outcome::Delivered);
+        assert!(pin!(ticket.outcome()).poll(cx).is_ready());
+        drop(ticket);
+        clean("ticket");
+
+        // The last ones wait for a place.
+        let mut questions: std::vec::Vec<_> =
+            (0..16).map(|_| Box::pin(mesh.contact(key))).collect();
+        for _ in 0..2 {
+            for question in &mut questions {
+                assert!(question.as_mut().poll(cx).is_pending());
+            }
+        }
+        while let Some((id, _)) = mesh.take_question() {
+            mesh.answer(id, Answer::Contact(None));
+        }
+        assert!(questions[0].as_mut().poll(cx).is_ready());
+        drop(questions);
+        clean("question");
+
+        let mut changes = mesh.changes().unwrap();
+        assert!(pin!(changes.next()).poll(cx).is_ready());
+        for _ in 0..2 {
+            assert!(pin!(changes.next()).poll(cx).is_pending());
+        }
+        drop(changes);
+        clean("changes");
+
+        let mut setting = mesh.telemetry().setting("interval", 900).unwrap();
+        for _ in 0..2 {
+            assert!(pin!(setting.next()).poll(cx).is_pending());
+        }
+        mesh.request_setting("interval", "60").unwrap();
+        assert!(pin!(setting.next()).poll(cx).is_ready());
+        drop(setting);
+        clean("setting");
+
+        let mut feed = mesh.raw_feed().unwrap();
+        let packet = RawPacket::new(Direction::Sent, &[1], Duration::ZERO, Duration::ZERO);
+        for _ in 0..2 {
+            assert!(pin!(feed.next()).poll(cx).is_pending());
+        }
+        mesh.feed(packet.unwrap());
+        assert!(pin!(feed.next()).poll(cx).is_ready());
+        drop(feed);
+        clean("raw feed");
+
+        {
+            let mut shutdown = pin!(mesh.shutdown(Duration::ZERO, Duration::ZERO));
+            for _ in 0..2 {
+                assert!(shutdown.as_mut().poll(cx).is_pending());
+            }
+            assert!(mesh.answer_sleep(Ok(())));
+            assert!(shutdown.poll(cx).is_ready());
+        }
+        clean("sleep");
+
+        for _ in 0..3 {
+            let _ = mesh.poll_work(cx);
+        }
+        clean("mesh task");
+    }
+
+    /// The mesh task learns of every way in which nobody puts the node to sleep.
+    #[test]
+    fn mesh_task_learns_that_the_node_goes_on() {
+        let resources: &'static Resources = Box::leak(Box::new(Resources::new()));
+        let mesh = Mesh::new(resources);
+        let cx = &mut Context::from_waker(Waker::noop());
+        let shutdown = || Box::pin(mesh.shutdown(Duration::ZERO, Duration::ZERO));
+
+        // Dropped before the answer: the answer has nobody to go to.
+        let mut asked = shutdown();
+        assert!(asked.as_mut().poll(cx).is_pending());
+        drop(asked);
+        assert!(mesh.sleep_request().is_none() && !mesh.goes_on());
+        assert!(!mesh.answer_sleep(Ok(())));
+
+        // Dropped after it.
+        let mut asked = shutdown();
+        assert!(asked.as_mut().poll(cx).is_pending());
+        assert!(mesh.answer_sleep(Ok(())));
+        drop(asked);
+        assert!(mesh.goes_on() && !mesh.goes_on());
+
+        // A refusal changes nothing, seen or not.
+        let mut asked = shutdown();
+        assert!(asked.as_mut().poll(cx).is_pending());
+        assert!(mesh.answer_sleep(Err(StayAwake::Relaying)));
+        drop(asked);
+        assert!(!mesh.goes_on());
+
+        // The permit is dropped, and somebody asks again at once.
+        let mut asked = shutdown();
+        assert!(asked.as_mut().poll(cx).is_pending());
+        assert!(mesh.answer_sleep(Ok(())));
+        let std::task::Poll::Ready(permit) = asked.as_mut().poll(cx) else {
+            panic!("no answer");
+        };
+        drop(asked);
+        assert!(!mesh.goes_on());
+        drop(permit);
+        let mut again = shutdown();
+        assert!(again.as_mut().poll(cx).is_pending());
+        assert!(mesh.goes_on() && mesh.sleep_request().is_some());
+    }
+
+    /// The handle of an application cannot lose the answer to a request by ending the setting.
+    #[test]
+    fn accepted_setting_stays_accepted() {
+        let resources: &'static Resources = Box::leak(Box::new(Resources::new()));
+        let mesh = Mesh::new(resources);
+        let mut setting = mesh.telemetry().setting("interval", 900).unwrap();
+        let id = mesh.request_setting("interval", "60").unwrap();
+        setting.try_next().unwrap().accept().unwrap();
+        drop(setting);
+        assert_eq!(mesh.take_setting_answer(), Some((id, true)));
     }
 }

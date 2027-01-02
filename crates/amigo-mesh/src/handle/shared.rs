@@ -21,18 +21,27 @@ use crate::send::{MAX_REPLY, SendSlot};
 use crate::snapshot::{Channel, Contact, Listener, Status};
 use crate::subscribe::{RawPacket, RawState, Received, ReplyError, SubscriptionSlot};
 
-/// Questions that can wait for the mesh task at the same time.
-const QUESTIONS: usize = 4;
+/// Questions that can wait for the mesh task at the same time. The last place is only for
+/// [`Question::Reply`], because there is little time for an answer.
+const QUESTIONS: usize = 5;
+/// Futures that are woken when there is a place for another question. If there are more, they take
+/// turns.
+const WAITING: usize = 8;
 /// See [`Mesh::changes`].
 pub const LISTENERS: usize = 4;
 
 /// The memory for all applications of a node. `main` makes one, in a `static`, and lends it to
 /// the node.
 ///
-/// - `SUBSCRIPTIONS`: how many there can be at the same time.
+/// **All applications share these places**, and one that keeps them takes them from the others. So
+/// add up what each needs at most.
+///
+/// - `SUBSCRIPTIONS`: how many there can be at the same time, up to 16.
 /// - `QUEUE`: messages that wait in each. One takes about 250 bytes.
 /// - `SENDS`: messages that are on their way, or whose [`Ticket`](crate::send::Ticket) is still
-///   kept. One takes about 220 bytes.
+///   kept. One takes about 220 bytes. A message with
+///   [`hold_until_heard`](crate::send::Outgoing::hold_until_heard) keeps its place for as long as
+///   it is held, also without a ticket.
 /// - `RAW`: packets that wait in the [raw feed](Mesh::raw_feed). Without any, there is none.
 pub struct Resources<
     const SUBSCRIPTIONS: usize = 8,
@@ -55,6 +64,7 @@ struct Memory<const SUBSCRIPTIONS: usize, const QUEUE: usize, const SENDS: usize
 /// What does not depend on the sizes that `main` chose.
 pub(crate) struct Common {
     pub questions: [QuestionSlot; QUESTIONS],
+    pub waiting: [Option<Waker>; WAITING],
     pub listeners: [Listener; LISTENERS],
     pub values: [ValueSlot; TELEMETRY_VALUES],
     pub settings: [SettingSlot; SENSOR_SETTINGS],
@@ -81,7 +91,9 @@ impl<const SUBSCRIPTIONS: usize, const QUEUE: usize, const SENDS: usize, const R
     Resources<SUBSCRIPTIONS, QUEUE, SENDS, RAW>
 {
     const SIZES: () = {
-        assert!(SUBSCRIPTIONS <= 255 && QUEUE <= 255, "counted in one byte");
+        // The mesh task goes through all of them with interrupts off.
+        assert!(SUBSCRIPTIONS <= 16, "at most 16 subscriptions");
+        assert!(QUEUE <= 255, "counted in one byte");
         assert!(QUEUE > 0, "a subscription needs room for a message");
         assert!(SENDS <= 255, "the number of a send is one byte");
     };
@@ -97,6 +109,7 @@ impl<const SUBSCRIPTIONS: usize, const QUEUE: usize, const SENDS: usize, const R
                 raw: [const { None }; RAW],
                 common: Common {
                     questions: [const { QuestionSlot::FREE }; QUESTIONS],
+                    waiting: [const { None }; WAITING],
                     listeners: [const { Listener::FREE }; LISTENERS],
                     values: [const { ValueSlot::FREE }; TELEMETRY_VALUES],
                     settings: [const { SettingSlot::FREE }; SENSOR_SETTINGS],
@@ -217,46 +230,80 @@ impl Future for Ask {
     type Output = Answer;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Answer> {
-        let waker = cx.waker().clone();
+        let mut waker = Some(cx.waker().clone());
         let Some(id) = self.id else {
             let question = self.question.clone();
             self.id = self.mesh.hand_over(|tables| {
-                let mut places = tables.common.questions.iter_mut().enumerate();
-                let (place, slot) =
-                    places.find(|(_, slot)| matches!(slot.state, QuestionState::Free))?;
+                let (general, for_replies) = tables.common.questions.split_at_mut(QUESTIONS - 1);
+                let (first, places) = match question {
+                    Some(Question::Reply { .. }) => (general.len(), for_replies),
+                    _ => (0, general),
+                };
+                let mut places = (first..).zip(places);
+                let free = places.find(|(_, slot)| matches!(slot.state, QuestionState::Free));
+                let Some((place, slot)) = free else {
+                    wait_for_place(&mut tables.common.waiting, &mut waker);
+                    return None;
+                };
                 slot.number = slot.number.wrapping_add(1);
                 slot.state = QuestionState::Asked(question?);
-                slot.waker = Some(waker);
+                core::mem::swap(&mut slot.waker, &mut waker);
                 Some(QuestionId {
                     place,
                     number: slot.number,
                 })
             });
             if self.id.is_none() {
-                // The mesh task has a higher priority, so there is room soon.
-                cx.waker().wake_by_ref();
+                // One that had to go, so that it asks again.
+                wake(waker.filter(|waker| !waker.will_wake(cx.waker())));
             }
             return Poll::Pending;
         };
-        let (answer, _old) = self.mesh.with(|tables| {
-            let slot = tables.common.questions.get_mut(id.place);
-            slot.map_or((None, None), |slot| match &slot.state {
-                QuestionState::Answered(answer) => (Some(answer.clone()), None),
-                _ => (None, slot.waker.replace(waker)),
-            })
+        let answer = self.mesh.with(|tables| {
+            let slot = tables.common.questions.get_mut(id.place)?;
+            if let QuestionState::Answered(answer) = &slot.state {
+                return Some(answer.clone());
+            }
+            core::mem::swap(&mut slot.waker, &mut waker);
+            None
         });
         answer.map_or(Poll::Pending, Poll::Ready)
+    }
+}
+
+/// Puts `waker` into the list, and takes out one for the same task or, if the list is full, the
+/// oldest.
+fn wait_for_place(waiting: &mut [Option<Waker>; WAITING], waker: &mut Option<Waker>) {
+    let same = |old: &Option<Waker>| match (old, &*waker) {
+        (Some(old), Some(new)) => old.will_wake(new),
+        _ => false,
+    };
+    let place = waiting.iter().position(same);
+    match place.or_else(|| waiting.iter().position(Option::is_none)) {
+        Some(place) => {
+            if let Some(place) = waiting.get_mut(place) {
+                core::mem::swap(place, waker);
+            }
+        }
+        None => {
+            waiting.rotate_left(1);
+            let [.., last] = waiting;
+            core::mem::swap(last, waker);
+        }
     }
 }
 
 impl Drop for Ask {
     fn drop(&mut self) {
         let Some(id) = self.id else { return };
-        let _old = self.mesh.with(|tables| {
-            let slot = tables.common.questions.get_mut(id.place)?;
-            slot.state = QuestionState::Free;
-            slot.waker.take()
+        let (_old, waiting) = self.mesh.with(|tables| {
+            let old = tables.common.questions.get_mut(id.place).and_then(|slot| {
+                slot.state = QuestionState::Free;
+                slot.waker.take()
+            });
+            (old, core::mem::take(&mut tables.common.waiting))
         });
+        waiting.into_iter().for_each(wake);
     }
 }
 
@@ -279,13 +326,14 @@ impl Mesh {
 impl Mesh {
     /// Ready if an application has left something since the last time. The mesh task then looks at
     /// everything: [`port_room`](Self::port_room), [`text_listeners`](Self::text_listeners),
-    /// [`sleep_request`](Self::sleep_request) and all `take_` functions.
+    /// [`goes_on`](Self::goes_on), [`sleep_request`](Self::sleep_request) and all `take_`
+    /// functions.
     #[cfg_attr(not(test), allow(dead_code, reason = "called by the mesh task"))]
     pub(crate) fn poll_work(self, cx: &mut Context<'_>) -> Poll<()> {
-        let waker = cx.waker().clone();
-        let (work, _old) = self.with(|tables| {
-            let old = tables.common.mesh_task.replace(waker);
-            (core::mem::take(&mut tables.common.work), old)
+        let mut waker = Some(cx.waker().clone());
+        let work = self.with(|tables| {
+            core::mem::swap(&mut tables.common.mesh_task, &mut waker);
+            core::mem::take(&mut tables.common.work)
         });
         if work { Poll::Ready(()) } else { Poll::Pending }
     }

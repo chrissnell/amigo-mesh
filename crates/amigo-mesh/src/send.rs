@@ -108,6 +108,9 @@ impl<'a> Outgoing<'a> {
     /// Like [`data`](Self::data), with a signature. The other node passes it on once, and only if
     /// this node is on its list of signers. Its application asks for this with
     /// [`Filter::from_admin`](crate::subscribe::Filter::from_admin).
+    ///
+    /// On [`Port::ADMIN`] the other node itself carries out the bytes as a text command, such as
+    /// `reboot`. **Every application on this device can do that in its name.**
     pub const fn command(to: PublicKey, port: Port, bytes: &'a [u8]) -> Self {
         let kind = Kind::Data {
             port,
@@ -275,7 +278,17 @@ impl Request {
 // ---- Outcomes ----
 
 /// How a send ended.
+///
+/// ```compile_fail
+/// # #![deny(unused_must_use)]
+/// # use amigo_mesh::handle::{Mesh, Outgoing, PublicKey};
+/// # async fn run(mesh: Mesh, base: PublicKey) {
+/// mesh.send_and_wait(Outgoing::text(base, "hello")).await; // Nobody looks at the outcome.
+/// # }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[must_use = "it says whether the message arrived"]
 pub enum Outcome {
     /// The other node has it. That does not mean that its application has done anything with it:
     /// for that, use [`Outgoing::want_reply`].
@@ -499,6 +512,10 @@ impl Mesh {
     ///
     /// An error means that nothing was sent and there is no ticket. It is one of `QueueFull`,
     /// `TooLarge` and `NotAllowed`. All else comes as the outcome of the ticket.
+    ///
+    /// After `QueueFull`, there is room again when another message has its outcome, which
+    /// [`changes`](Self::changes) tells, and its ticket is dropped. All applications share the
+    /// places.
     pub fn send(&self, message: Outgoing<'_>) -> Result<Ticket, FailReason> {
         let request = message.check()?;
         let token = self.hand_over(|tables| {
@@ -516,6 +533,8 @@ impl Mesh {
 
     /// [`send`](Self::send) and then [`Ticket::outcome`], with the errors of both as an outcome.
     /// It can take a minute or more, and as long as the message may be held.
+    ///
+    /// If this is dropped, the message is sent all the same, and nobody learns its outcome.
     pub async fn send_and_wait(&self, message: Outgoing<'_>) -> Outcome {
         match self.send(message) {
             Ok(mut ticket) => ticket.outcome().await,
@@ -528,12 +547,14 @@ impl Ticket {
     /// Waits until it is known what became of the message. Asked again, it returns the same.
     pub async fn outcome(&mut self) -> Outcome {
         poll_fn(|cx| {
-            let waker = cx.waker().clone();
-            let (outcome, _old) = self.mesh.with(|tables| {
-                find(tables.sends, self.token).map_or((None, None), |slot| match &slot.state {
-                    SendState::Done(outcome) => (Some(outcome.clone()), None),
-                    _ => (None, slot.waker.replace(waker)),
-                })
+            let mut waker = Some(cx.waker().clone());
+            let outcome = self.mesh.with(|tables| {
+                let slot = find(tables.sends, self.token)?;
+                if let SendState::Done(outcome) = &slot.state {
+                    return Some(outcome.clone());
+                }
+                core::mem::swap(&mut slot.waker, &mut waker);
+                None
             });
             outcome.map_or(Poll::Pending, Poll::Ready)
         })

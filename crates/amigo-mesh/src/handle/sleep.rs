@@ -10,12 +10,25 @@ use super::shared::wake;
 
 /// The right to put the chip to sleep: everything is saved and the radio is off.
 ///
-/// Give it to the function of the board that sleeps. Until then, every message to send fails with
-/// [`ShuttingDown`](crate::send::FailReason::ShuttingDown).
-#[derive(Debug, PartialEq, Eq)]
-#[must_use = "the radio stays off until the chip has slept or restarts"]
+/// Give it to the function of the board that sleeps, which never returns. Until then, every
+/// message to send fails with [`ShuttingDown`](crate::send::FailReason::ShuttingDown). If this is
+/// dropped instead, the node turns its radio on again and goes on.
+#[must_use = "dropped, the node stays awake"]
 pub struct SleepPermit {
+    mesh: Mesh,
     wake_after: Duration,
+}
+
+impl Drop for SleepPermit {
+    fn drop(&mut self) {
+        self.mesh.hand_over(|tables| tables.common.sleep.go_on());
+    }
+}
+
+impl fmt::Debug for SleepPermit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SleepPermit({:?})", self.wake_after)
+    }
 }
 
 impl SleepPermit {
@@ -61,6 +74,8 @@ impl core::error::Error for StayAwake {}
 
 pub(crate) struct SleepSlot {
     state: State,
+    /// The node was ready to sleep, and nobody will put it to sleep any more.
+    goes_on: bool,
     waker: Option<Waker>,
 }
 
@@ -68,7 +83,10 @@ pub(crate) struct SleepSlot {
 enum State {
     Awake,
     Asked(SleepRequest),
+    /// The application has not seen it yet.
     Answered(Result<(), StayAwake>),
+    /// There is a [`SleepPermit`].
+    Permitted,
 }
 
 /// What [`Mesh::shutdown`] was called with.
@@ -85,17 +103,25 @@ pub(crate) struct SleepRequest {
 impl SleepSlot {
     pub(crate) const AWAKE: Self = Self {
         state: State::Awake,
+        goes_on: false,
         waker: None,
     };
+
+    fn go_on(&mut self) {
+        self.goes_on |= matches!(self.state, State::Answered(Ok(())) | State::Permitted);
+        self.state = State::Awake;
+    }
 }
 
-/// Ends the request if the application does not wait any more.
+/// Ends the request if the application does not wait any more, also if it has an answer that the
+/// application has not seen.
 struct Asking(Mesh);
 
 impl Drop for Asking {
     fn drop(&mut self) {
         let _old = self.0.hand_over(|tables| {
-            core::mem::replace(&mut tables.common.sleep, SleepSlot::AWAKE).waker
+            tables.common.sleep.go_on();
+            tables.common.sleep.waker.take()
         });
     }
 }
@@ -131,14 +157,25 @@ impl Mesh {
     /// # }
     /// ```
     ///
-    /// If this is dropped before it returns, the node goes on as before.
+    /// If this or the permit is dropped, the node goes on, and turns its radio on again if it was
+    /// off already. What was ended in step 2 stays so.
     pub async fn shutdown(
         &self,
         wake_after: Duration,
         listen_at_most: Duration,
     ) -> Result<SleepPermit, StayAwake> {
+        SleepPermit::ask(*self, wake_after, listen_at_most).await
+    }
+}
+
+impl SleepPermit {
+    async fn ask(
+        mesh: Mesh,
+        wake_after: Duration,
+        listen_at_most: Duration,
+    ) -> Result<Self, StayAwake> {
         let wake_after = wake_after.max(Duration::from_secs(1));
-        let free = self.hand_over(|tables| {
+        let free = mesh.hand_over(|tables| {
             let free = matches!(tables.common.sleep.state, State::Awake);
             if free {
                 tables.common.sleep.state = State::Asked(SleepRequest {
@@ -151,20 +188,27 @@ impl Mesh {
         if !free {
             return Err(StayAwake::Busy);
         }
-        let asking = Asking(*self);
+        let asking = Asking(mesh);
         let result = poll_fn(|cx| {
-            let waker = cx.waker().clone();
-            let (answer, _old) = asking.0.with(|tables| {
+            let mut waker = Some(cx.waker().clone());
+            let answer = asking.0.with(|tables| {
                 let slot = &mut tables.common.sleep;
-                match slot.state {
-                    State::Answered(answer) => (Some(answer), None),
-                    _ => (None, slot.waker.replace(waker)),
+                if let State::Answered(answer) = slot.state {
+                    slot.state = match answer {
+                        Ok(()) => State::Permitted,
+                        Err(_) => State::Awake,
+                    };
+                    return Some(answer);
                 }
+                core::mem::swap(&mut slot.waker, &mut waker);
+                None
             });
             answer.map_or(Poll::Pending, Poll::Ready)
         })
         .await;
-        result.map(|()| SleepPermit { wake_after })
+        // From here on, the permit does the same.
+        core::mem::forget(asking);
+        result.map(|()| Self { mesh, wake_after })
     }
 }
 
@@ -174,6 +218,13 @@ impl Mesh {
     allow(dead_code, reason = "called by the mesh task")
 )]
 impl Mesh {
+    /// True once after the node was ready to sleep, if it has to go on after all: the radio must be
+    /// on again and messages accepted. Look at this before [`sleep_request`](Self::sleep_request),
+    /// because the application may have asked again.
+    pub(crate) fn goes_on(self) -> bool {
+        self.with(|tables| core::mem::take(&mut tables.common.sleep.goes_on))
+    }
+
     /// What an application waits for. `None` as soon as it does not wait any more.
     pub(crate) fn sleep_request(self) -> Option<SleepRequest> {
         self.with(|tables| match tables.common.sleep.state {
@@ -182,15 +233,19 @@ impl Mesh {
         })
     }
 
-    pub(crate) fn answer_sleep(self, answer: Result<(), StayAwake>) {
-        let waker = self.with(|tables| {
+    /// False if nobody waits for it any more. After `Ok` the node must then go on, as for
+    /// [`goes_on`](Self::goes_on).
+    #[must_use]
+    pub(crate) fn answer_sleep(self, answer: Result<(), StayAwake>) -> bool {
+        let (waits, waker) = self.with(|tables| {
             let slot = &mut tables.common.sleep;
             if !matches!(slot.state, State::Asked(_)) {
-                return None;
+                return (false, None);
             }
             slot.state = State::Answered(answer);
-            slot.waker.take()
+            (true, slot.waker.take())
         });
         wake(waker);
+        waits
     }
 }

@@ -38,7 +38,7 @@ extern crate std;
 
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::task::{Context, Poll, Waker};
+use core::task::{Context, Poll, Waker, ready};
 use core::time::Duration;
 use std::borrow::ToOwned;
 use std::boxed::Box;
@@ -56,11 +56,11 @@ use amigo_core::{
 use amigo_proto::{NodeType, PublicKey};
 use amigo_radio::{Db, Dbm, DelayNs};
 
-use crate::handle::telemetry::Update;
+use crate::handle::telemetry::{SettingId, Update};
 use crate::handle::{
     Answer, Backend, Kv, KvError, Mesh, Question, Reading, ReadingKind, Resources, StayAwake,
 };
-use crate::send::{FailReason, MAX_REPLY, Outcome, Reply};
+use crate::send::{FailReason, MAX_REPLY, Outcome, Outgoing, Reply};
 use crate::snapshot::{Area, Channel, Contact, Radio, Status};
 use crate::subscribe::{Direction, RawPacket, Received, ReplyError, Signal};
 
@@ -70,6 +70,8 @@ const MANY_POLLS: u32 = 10_000;
 /// The mesh, for one application or for several together. See the [module](self).
 pub struct FakeMesh {
     mesh: Mesh,
+    /// Makes an empty one with the same sizes.
+    empty: fn() -> Mesh,
     contacts: Vec<Contact>,
     channels: Vec<Channel>,
     status: Status,
@@ -80,13 +82,23 @@ pub struct FakeMesh {
     asleep: bool,
     sent: Vec<Sent>,
     /// What has no outcome yet.
-    open: Vec<SendToken>,
+    open: Vec<Open>,
     /// Requests whose sender waits for an answer, by the number in their [`ReplyHandle`].
     waiting: Vec<u16>,
     last_request: u16,
     replies: Vec<Vec<u8>>,
     values: BTreeMap<(u8, u8), (Reading, Option<Duration>)>,
     settings: BTreeMap<String, String>,
+    /// Requests to change a setting that have no answer yet.
+    asked: BTreeMap<String, SettingId>,
+    setting_answers: BTreeMap<String, bool>,
+}
+
+/// A message on its way.
+struct Open {
+    token: SendToken,
+    to: SentTo,
+    wants_reply: bool,
 }
 
 /// A message that the application has sent.
@@ -130,11 +142,14 @@ pub fn reply(bytes: &[u8]) -> Outcome {
 
 /// What the sender of a message gets to know from this node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[must_use = "the message may not have reached the application"]
 pub enum SenderSees {
     /// That it arrived. An answer of the application comes later, see
     /// [`FakeMesh::take_replies`].
     Delivered,
-    /// That no application listens on this port.
+    /// That no application listens on this port. A signed command needs one with
+    /// [`Filter::from_admin`](crate::subscribe::Filter::from_admin).
     NoListener,
     /// That this port needs a signed command.
     Refused,
@@ -230,7 +245,7 @@ impl Incoming {
         }
     }
 
-    /// The sender wants an answer from the application.
+    /// The sender wants an answer from the application. Only for data and commands to this node.
     pub fn wants_reply(mut self) -> Self {
         self.reply_limit = Some(Self::REPLY_LIMIT);
         self
@@ -246,6 +261,30 @@ impl Incoming {
     pub fn from_admin_session(mut self) -> Self {
         self.admin_session = true;
         self
+    }
+
+    /// Panics if no node could have sent this.
+    fn check(&self) {
+        let name = match &self.from {
+            From::Channel(_, name) => name.len() + 2,
+            From::Node(_) => 0,
+        };
+        let (len, max) = match (&self.from, self.port, self.data_type) {
+            (_, None, None) => (name + self.bytes.len(), Outgoing::MAX_TEXT),
+            (_, _, Some(_)) => (self.bytes.len(), Outgoing::MAX_PLAIN_DATA),
+            (From::Channel(..), ..) => (self.bytes.len(), Outgoing::MAX_CHANNEL_DATA),
+            (From::Node(_), ..) if self.signed => (self.bytes.len(), Outgoing::MAX_COMMAND),
+            (From::Node(_), ..) => (self.bytes.len(), Outgoing::MAX_DATA),
+        };
+        assert!(
+            len <= max,
+            "{len} bytes do not fit in a message of this kind, which has at most {max}"
+        );
+        let can_ask = matches!(self.from, From::Node(_)) && self.port.is_some();
+        assert!(
+            can_ask || self.reply_limit.is_none(),
+            "only the sender of data or a command to this node can get an answer"
+        );
     }
 
     fn delivery(&self, reply: Option<ReplyHandle>) -> Delivery<'_> {
@@ -318,14 +357,23 @@ impl FakeMesh {
     >(
         resources: &'static Resources<SUBSCRIPTIONS, QUEUE, SENDS, RAW>,
     ) -> Self {
-        let mesh = Mesh::new(resources);
+        let empty = || {
+            let resources: Resources<SUBSCRIPTIONS, QUEUE, SENDS, RAW> = Resources::new();
+            Mesh::new(Box::leak(Box::new(resources)))
+        };
+        Self::start(Mesh::new(resources), empty)
+    }
+
+    fn start(mesh: Mesh, empty: fn() -> Mesh) -> Self {
         let status = Status {
+            key: Some(PublicKey([0xFA; 32])),
             radio: Radio::Ready,
             ..Status::STARTING
         };
         mesh.set_status(status);
         Self {
             mesh,
+            empty,
             contacts: Vec::new(),
             channels: Vec::new(),
             status,
@@ -341,13 +389,15 @@ impl FakeMesh {
             replies: Vec::new(),
             values: BTreeMap::new(),
             settings: BTreeMap::new(),
+            asked: BTreeMap::new(),
+            setting_answers: BTreeMap::new(),
         }
     }
 
-    /// The node after a restart or after sleep: it still has its contacts, channels and status.
-    /// All else is gone. Drop the application first, as a restart does.
+    /// The node after a restart or after sleep: it still has its contacts, channels and status,
+    /// and [`Resources`] of the same sizes. All else is gone. Drop the application first, as a restart does.
     pub fn restart(self) -> Self {
-        let mut new = Self::new();
+        let mut new = Self::start((self.empty)(), self.empty);
         new.contacts = self.contacts;
         new.channels = self.channels;
         new.set_time(self.time.map(|time| time.0));
@@ -430,23 +480,41 @@ impl FakeMesh {
 
     // ---- Receiving ----
 
-    /// The node hears a message. The application sees it when it [runs](Self::run) again.
+    /// The node hears a message. The application sees it when it [runs](Self::run) again. A node
+    /// that sleeps or has no working radio hears nothing.
+    ///
+    /// Panics if that cannot happen on a real mesh: the message is too long, or its sender is not
+    /// a contact, or the channel is not there. A node cannot read what others send.
     pub fn receive(&mut self, message: Incoming) -> SenderSees {
+        message.check();
+        match &message.from {
+            From::Node(key) => assert!(
+                self.contacts.iter().any(|contact| contact.key == *key),
+                "the sender is not a contact: call `add_contact` first"
+            ),
+            From::Channel(id, _) => assert!(
+                self.channels.iter().any(|channel| channel.id == *id),
+                "there is no such channel: call `add_channel` first"
+            ),
+        }
+        self.wake_up();
         if self.asleep || self.status.radio != Radio::Ready {
             return SenderSees::Nothing;
         }
         let direct = matches!(message.from, From::Node(_));
         if let Some(port) = message.port.filter(|_| direct) {
+            // As the core does it, see `Event::PortRoom`.
             let listeners = self.mesh.port_room(port);
-            let Some(room) = listeners.room else {
-                return SenderSees::NoListener;
-            };
-            if listeners.signed_only && !message.signed {
-                return SenderSees::Refused;
+            match (message.signed, listeners.room) {
+                (true, None) => return SenderSees::NoListener,
+                (true, Some(0)) => return SenderSees::Busy,
+                (true, Some(_)) => {}
+                (false, None) if listeners.signed_only => return SenderSees::NoListener,
+                (false, Some(_)) if listeners.signed_only => return SenderSees::Refused,
+                (false, _) => {}
             }
             let wants_reply = message.reply_limit.is_some();
-            let busy = wants_reply && self.waiting.len() >= amigo_core::limits::PENDING_REPLIES;
-            if busy || (message.signed && room == 0) {
+            if wants_reply && self.waiting.len() >= amigo_core::limits::PENDING_REPLIES {
                 return SenderSees::Busy;
             }
         } else if direct && !self.mesh.text_listeners() {
@@ -504,22 +572,33 @@ impl FakeMesh {
         core::mem::take(&mut self.sent)
     }
 
-    /// Says what became of a message. Panics if that is known already, because every message has
-    /// exactly one outcome.
+    /// Says what became of a message.
+    ///
+    /// Panics if that is known already, because every message has exactly one outcome. Also if
+    /// this kind of message cannot end like this: one to a contact is confirmed, or answered if it
+    /// asked for that. One to a channel is relayed or sent. All can fail.
     pub fn end(&mut self, id: SentId, outcome: Outcome) {
-        let place = self.open.iter().position(|token| *token == id.0);
-        let token = self.open.remove(place.expect("it has an outcome already"));
-        assert!(self.mesh.end_send(token, outcome), "the slot is lost");
+        let place = self.open.iter().position(|open| open.token == id.0);
+        let open = self.open.remove(place.expect("it has an outcome already"));
+        let possible = match (&outcome, open.to) {
+            (Outcome::Failed(_), _) => true,
+            (Outcome::Replied(_), _) => open.wants_reply,
+            (Outcome::Delivered, SentTo::Contact(_)) => true,
+            (Outcome::Relayed | Outcome::Sent, SentTo::Channel(_)) => true,
+            _ => false,
+        };
+        assert!(possible, "this message cannot end with {outcome:?}");
+        assert!(self.mesh.end_send(open.token, outcome), "the slot is lost");
     }
 
     /// Whether a message has no outcome yet.
     pub fn is_open(&self, id: SentId) -> bool {
-        self.open.contains(&id.0)
+        self.open.iter().any(|open| open.token == id.0)
     }
 
     fn end_all(&mut self, reason: FailReason) {
-        for token in core::mem::take(&mut self.open) {
-            self.mesh.end_send(token, Outcome::Failed(reason));
+        for open in core::mem::take(&mut self.open) {
+            self.mesh.end_send(open.token, Outcome::Failed(reason));
         }
     }
 
@@ -538,12 +617,38 @@ impl FakeMesh {
 
     /// An admin sends `sensor set`. False if the node refuses it at once.
     pub fn request_setting(&mut self, name: &str, value: &str) -> bool {
-        self.mesh.request_setting(name, value)
+        let Some(id) = self.mesh.request_setting(name, value) else {
+            return false;
+        };
+        self.setting_answers.remove(name);
+        self.asked.insert(name.to_owned(), id);
+        true
     }
 
-    /// Whether the application has accepted it. `None` while there is no answer.
-    pub fn take_setting_answer(&mut self) -> Option<bool> {
-        self.mesh.take_setting_answer()
+    /// The 3 seconds for an answer are over, for every request that has none. The admins are told
+    /// that it failed.
+    pub fn end_setting_time(&mut self) {
+        self.take_setting_answers();
+        for id in core::mem::take(&mut self.asked).into_values() {
+            self.mesh.end_setting(id);
+        }
+    }
+
+    /// Whether the application has accepted the change of this setting. `None` while there is no
+    /// answer.
+    pub fn take_setting_answer(&mut self, name: &str) -> Option<bool> {
+        self.take_setting_answers();
+        self.setting_answers.remove(name)
+    }
+
+    fn take_setting_answers(&mut self) {
+        while let Some((id, accepted)) = self.mesh.take_setting_answer() {
+            let mut asked = self.asked.iter();
+            if let Some(name) = asked.find_map(|(name, of)| (*of == id).then(|| name.clone())) {
+                self.asked.remove(&name);
+                self.setting_answers.insert(name, accepted);
+            }
+        }
     }
 
     // ---- Sleep ----
@@ -560,15 +665,27 @@ impl FakeMesh {
 
     // ---- The part of the mesh task ----
 
+    /// If the application has dropped its permit to sleep.
+    fn wake_up(&mut self) {
+        if self.mesh.goes_on() {
+            self.asleep = false;
+        }
+    }
+
     fn serve(&mut self) {
         let mesh = self.mesh;
+        self.wake_up();
         while let Some((id, question)) = mesh.take_question() {
             let answer = self.answer(question);
             mesh.answer(id, answer);
         }
         while let Some((token, request)) = mesh.take_send() {
-            self.open.push(token);
             let sent = Sent::from_core(&request.to_core(token));
+            self.open.push(Open {
+                token,
+                to: sent.to,
+                wants_reply: sent.wants_reply,
+            });
             match self.refuses(&sent) {
                 Some(reason) => self.end(sent.id, Outcome::Failed(reason)),
                 None => self.sent.push(sent),
@@ -596,14 +713,19 @@ impl FakeMesh {
             }
         }
         if mesh.sleep_request().is_some() {
-            if self.stay_awake.is_some() {
-                mesh.answer_sleep(self.stay_awake.map_or(Ok(()), Err));
+            let refusal = if self.stay_awake.is_some() {
+                self.stay_awake
             } else if mesh.command_waits() || mesh.setting_waits() {
-                mesh.answer_sleep(Err(StayAwake::CommandWaits));
+                Some(StayAwake::CommandWaits)
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                // If nobody waits for it, nothing has changed.
+                let _ = mesh.answer_sleep(Err(reason));
             } else if !self.keep_listening {
-                self.asleep = true;
                 self.end_all(FailReason::ShuttingDown);
-                mesh.answer_sleep(Ok(()));
+                self.asleep = mesh.answer_sleep(Ok(()));
             }
         }
     }
@@ -725,6 +847,8 @@ pub struct FakeKv(&'static KvState);
 struct KvState {
     values: Mutex<BTreeMap<(String, String), Vec<u8>>>,
     fault: Mutex<Option<KvError>>,
+    /// Who waits while it is held. `None` if it is not.
+    held: Mutex<Option<Vec<Waker>>>,
 }
 
 impl FakeKv {
@@ -741,6 +865,19 @@ impl FakeKv {
         Kv::new(self.0, app)
     }
 
+    /// From now on, reading and saving wait until [`release`](Self::release), as they do for a
+    /// moment on a board. What is dropped meanwhile has changed nothing.
+    pub fn hold(&self) {
+        let mut held = self.0.held.lock().expect("no test panicked");
+        held.get_or_insert_default();
+    }
+
+    /// Ends [`hold`](Self::hold).
+    pub fn release(&self) {
+        let held = self.0.held.lock().expect("no test panicked").take();
+        held.into_iter().flatten().for_each(Waker::wake);
+    }
+
     /// From now on, everything ends with this error.
     pub fn set_fault(&self, fault: Option<KvError>) {
         *self.0.fault.lock().expect("no test panicked") = fault;
@@ -754,22 +891,24 @@ impl Default for FakeKv {
 }
 
 impl KvState {
-    fn check(&self) -> Result<(), KvError> {
-        self.fault
-            .lock()
-            .expect("no test panicked")
-            .map_or(Ok(()), Err)
+    fn poll_ready(&self, cx: &Context<'_>) -> Poll<Result<(), KvError>> {
+        if let Some(waiting) = &mut *self.held.lock().expect("no test panicked") {
+            waiting.push(cx.waker().clone());
+            return Poll::Pending;
+        }
+        let fault = *self.fault.lock().expect("no test panicked");
+        Poll::Ready(fault.map_or(Ok(()), Err))
     }
 }
 
 impl Backend for KvState {
     fn poll_get(
         &self,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         (app, key): (&str, &str),
         buffer: &mut [u8],
     ) -> Poll<Result<Option<usize>, KvError>> {
-        self.check()?;
+        ready!(self.poll_ready(cx))?;
         let values = self.values.lock().expect("no test panicked");
         let value = values.get(&(app.to_owned(), key.to_owned()));
         if let Some(value) = value
@@ -782,11 +921,11 @@ impl Backend for KvState {
 
     fn poll_set(
         &self,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         (app, key): (&str, &str),
         value: Option<&[u8]>,
     ) -> Poll<Result<(), KvError>> {
-        self.check()?;
+        ready!(self.poll_ready(cx))?;
         let mut values = self.values.lock().expect("no test panicked");
         let name = (app.to_owned(), key.to_owned());
         match value {
@@ -803,6 +942,9 @@ impl Backend for KvState {
 // ---- Time ----
 
 /// A delay that ends when the test says so. Give the application a clone.
+///
+/// It holds one wait. For an application that waits in two places at the same time, make two:
+/// a second wait panics.
 #[derive(Clone, Default)]
 pub struct FakeDelay(Arc<Mutex<DelayState>>);
 
@@ -859,7 +1001,17 @@ impl FakeDelay {
                 *self.0.0.lock().expect("no test panicked") = DelayState::default();
             }
         }
-        self.0.lock().expect("no test panicked").waiting = Some(time);
+        // The lock must be free before the panic.
+        let other = {
+            let mut state = self.0.lock().expect("no test panicked");
+            let other = state.waiting;
+            state.waiting = other.or(Some(time));
+            other
+        };
+        assert!(
+            other.is_none(),
+            "somebody waits with this `FakeDelay` already: make one for each"
+        );
         let waiting = Waiting(self);
         core::future::poll_fn(|cx| {
             let mut state = waiting.0.0.lock().expect("no test panicked");

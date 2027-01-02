@@ -10,13 +10,15 @@ use std::time::Duration;
 
 use amigo_mesh::fake::{FakeDelay, FakeKv, FakeMesh, Incoming, SenderSees, SentId, SentTo, reply};
 use amigo_mesh::handle::{
-    Changed, ChannelId, FailReason, Filter, KvError, Mesh, NodeType, Outcome, Outgoing, Port,
-    PublicKey, Radio, Reading, ReadingKind, ReplyError, Resources, Sender, SettingError,
-    SleepPermit, StayAwake, SubscribeError, TelemetryError, Ticket, Trust,
+    Changed, ChannelId, Db, Dbm, FailReason, Filter, KvError, Mesh, Message, NodeType, Outcome,
+    Outgoing, Port, PublicKey, Radio, Reading, ReadingKind, ReplyError, Resources, Sender,
+    SettingError, ShortStr, Signal, SleepPermit, Status, StayAwake, SubscribeError, Subscription,
+    TelemetryError, Ticket, TooLate, Trust,
 };
 
 const ANN: PublicKey = PublicKey([0xA1; 32]);
 const BOB: PublicKey = PublicKey([0xB2; 32]);
+const ROOM: PublicKey = PublicKey([0xD4; 32]);
 const PORT: Port = Port(0xC001);
 
 fn fake() -> FakeMesh {
@@ -49,7 +51,10 @@ fn overflow_drops_oldest_and_counts() {
     let mut fake = fake();
     let mut texts = fake.mesh().subscribe(Filter::text()).unwrap();
     for number in 0..6 {
-        fake.receive(Incoming::text(ANN, &number.to_string()));
+        assert_eq!(
+            fake.receive(Incoming::text(ANN, &number.to_string())),
+            SenderSees::Delivered
+        );
     }
     assert_eq!(texts.missed(), 2);
     assert_eq!(texts.missed(), 0);
@@ -100,7 +105,10 @@ fn command_reaches_all_listeners_or_none() {
         .subscribe(Filter::port(PORT).from_admin())
         .unwrap();
     for _ in 0..3 {
-        fake.receive(Incoming::command(ANN, PORT, b"early"));
+        assert_eq!(
+            fake.receive(Incoming::command(ANN, PORT, b"early")),
+            SenderSees::Delivered
+        );
     }
     let mut second = fake
         .mesh()
@@ -123,8 +131,11 @@ fn two_subscribers_one_message() {
         .mesh()
         .subscribe(Filter::text().channel(channel))
         .unwrap();
-    fake.receive(Incoming::channel_text(channel, "Ann", "hello"));
-    fake.receive(Incoming::text(ANN, "only for you"));
+    let _ = fake.receive(Incoming::channel_text(channel, "Ann", "hello"));
+    assert_eq!(
+        fake.receive(Incoming::text(ANN, "only for you")),
+        SenderSees::Delivered
+    );
     for queue in [&mut all, &mut one] {
         let message = queue.try_next().unwrap();
         assert_eq!(message.text(), "hello");
@@ -148,7 +159,7 @@ fn unsigned_command_is_refused() {
         .subscribe(Filter::port(PORT).from_admin())
         .unwrap();
     assert_eq!(fake.receive(data()), SenderSees::Refused);
-    fake.receive(Incoming::channel_data(channel, PORT, b"1"));
+    let _ = fake.receive(Incoming::channel_data(channel, PORT, b"1"));
 
     // Another application takes what is not signed, and that changes nothing for the first.
     let mut anyone = fake.mesh().subscribe(Filter::port(PORT)).unwrap();
@@ -180,8 +191,8 @@ fn each_part_of_a_filter_leaves_something_out() {
         (text().channel(here), "3"),
         (text().trust(Trust::Contact), "012"),
         (text().from_admin_session(), "2"),
-        (Filter::port(PORT), "567"),
-        (Filter::port(PORT).direct(), "67"),
+        (Filter::port(PORT), "56"),
+        (Filter::port(PORT).direct(), "6"),
         (Filter::port(PORT).from_admin(), "7"),
         (Filter::port(PORT).trust(Trust::Signed), "7"),
         (Filter::data(0x0123), "8"),
@@ -191,7 +202,7 @@ fn each_part_of_a_filter_leaves_something_out() {
         let mut queue = fake.mesh().subscribe(filter).unwrap();
         let mut found = String::new();
         for message in &heard {
-            fake.receive(message.clone());
+            let _ = fake.receive(message.clone());
             found.extend(queue.try_next().map(|message| message.text().to_owned()));
         }
         assert_eq!(found, expected);
@@ -244,7 +255,10 @@ fn new_subscription_does_not_get_what_an_old_one_left() {
     let mut fake = fake();
     let texts = fake.mesh().subscribe(Filter::text()).unwrap();
     for _ in 0..9 {
-        fake.receive(Incoming::text(ANN, "old"));
+        assert_eq!(
+            fake.receive(Incoming::text(ANN, "old")),
+            SenderSees::Delivered
+        );
     }
     drop(texts);
     let mut texts = fake.mesh().subscribe(Filter::text()).unwrap();
@@ -265,7 +279,10 @@ fn matching_runs_only_in_the_task_of_the_application() {
     });
     let mut texts = fake.mesh().subscribe(filter).unwrap();
     for text in ["a", "b", "!c"] {
-        fake.receive(Incoming::text(ANN, text));
+        assert_eq!(
+            fake.receive(Incoming::text(ANN, text)),
+            SenderSees::Delivered
+        );
     }
     assert_eq!(calls.get(), 0);
     let message = now(&mut fake, texts.next());
@@ -287,7 +304,8 @@ fn text_is_confirmed_only_if_somebody_reads_it() {
 #[test]
 fn text_from_a_room_names_the_room_and_its_author() {
     let mut fake = fake();
-    let room = PublicKey([0xD4; 32]);
+    let room = ROOM;
+    fake.add_contact(room, "Room", NodeType::ROOM);
     let mut texts = fake.mesh().subscribe(Filter::text()).unwrap();
     let mut of_room = fake.mesh().subscribe(Filter::text().contact(room)).unwrap();
     let text = Incoming::room_text(room, ANN, "hello all");
@@ -304,8 +322,14 @@ fn text_from_a_room_names_the_room_and_its_author() {
 fn bytes_that_are_no_text_do_no_harm() {
     let mut fake = fake();
     let mut all = fake.mesh().subscribe(Filter::port(PORT)).unwrap();
-    fake.receive(Incoming::data(ANN, PORT, b"caf\xC3"));
-    fake.receive(Incoming::data(ANN, PORT, b""));
+    assert_eq!(
+        fake.receive(Incoming::data(ANN, PORT, b"caf\xC3")),
+        SenderSees::Delivered
+    );
+    assert_eq!(
+        fake.receive(Incoming::data(ANN, PORT, b"")),
+        SenderSees::Delivered
+    );
     assert_eq!(all.try_next().unwrap().text(), "caf");
     assert_eq!(all.try_next().unwrap().text(), "");
 }
@@ -316,7 +340,10 @@ fn bytes_that_are_no_text_do_no_harm() {
 fn reply_goes_out_once_and_within_its_limit() {
     let mut fake = fake();
     let mut all = fake.mesh().subscribe(Filter::port(PORT)).unwrap();
-    fake.receive(Incoming::data(ANN, PORT, b"?").wants_short_reply(91));
+    assert_eq!(
+        fake.receive(Incoming::data(ANN, PORT, b"?").wants_short_reply(91)),
+        SenderSees::Delivered
+    );
     let message = all.try_next().unwrap();
     assert_eq!(message.reply_limit(), Some(91));
     let long = now(&mut fake, message.reply(&[1; 92]));
@@ -333,7 +360,10 @@ fn reply_goes_out_once_and_within_its_limit() {
 fn reply_that_nobody_waits_for_is_an_error() {
     let mut fake = fake();
     let mut all = fake.mesh().subscribe(Filter::port(PORT)).unwrap();
-    fake.receive(Incoming::data(ANN, PORT, b"!"));
+    assert_eq!(
+        fake.receive(Incoming::data(ANN, PORT, b"!")),
+        SenderSees::Delivered
+    );
     let message = all.try_next().unwrap();
     assert_eq!(message.reply_limit(), None);
     assert_eq!(
@@ -341,7 +371,10 @@ fn reply_that_nobody_waits_for_is_an_error() {
         Err(ReplyError::NotAsked)
     );
 
-    fake.receive(Incoming::data(ANN, PORT, b"?").wants_reply());
+    assert_eq!(
+        fake.receive(Incoming::data(ANN, PORT, b"?").wants_reply()),
+        SenderSees::Delivered
+    );
     let message = all.try_next().unwrap();
     fake.end_reply_time();
     assert_eq!(
@@ -355,7 +388,10 @@ fn reply_that_nobody_waits_for_is_an_error() {
 fn reply_dropped_early_is_not_sent() {
     let mut fake = fake();
     let mut all = fake.mesh().subscribe(Filter::port(PORT)).unwrap();
-    fake.receive(Incoming::data(ANN, PORT, b"?").wants_reply());
+    assert_eq!(
+        fake.receive(Incoming::data(ANN, PORT, b"?").wants_reply()),
+        SenderSees::Delivered
+    );
     let message = all.try_next().unwrap();
     {
         let mut answer = pin!(message.reply(b"no"));
@@ -530,7 +566,7 @@ fn no_room_for_another_send() {
     // The messages are still on their way.
     assert_eq!(fake.mesh().send(text()).unwrap_err(), FailReason::QueueFull);
     for sent in fake.take_sent() {
-        fake.end(sent.id, Outcome::Sent);
+        fake.end(sent.id, Outcome::Delivered);
     }
     assert!(fake.mesh().send(text()).is_ok());
 }
@@ -571,9 +607,9 @@ fn reused_slot_never_gets_old_outcome() {
     for number in 0..100_000_u32 {
         match random(4) {
             0 | 1 => {
-                if let Ok(ticket) =
-                    fake.mesh()
-                        .send(Outgoing::data(ANN, PORT, &number.to_le_bytes()))
+                if let Ok(ticket) = fake
+                    .mesh()
+                    .send(Outgoing::data(ANN, PORT, &number.to_le_bytes()).want_reply())
                 {
                     tickets.push((ticket, number));
                 }
@@ -724,20 +760,20 @@ fn admin_changes_a_setting() {
 
     assert!(fake.request_setting("interval", "60"));
     assert!(!fake.request_setting("interval", "70"));
-    assert_eq!(fake.take_setting_answer(), None);
+    assert_eq!(fake.take_setting_answer("interval"), None);
     let request = now(&mut fake, interval.next());
     assert_eq!(request.value(), "60");
-    request.accept();
+    request.accept().unwrap();
     now(&mut fake, async {});
-    assert_eq!(fake.take_setting_answer(), Some(true));
+    assert_eq!(fake.take_setting_answer("interval"), Some(true));
     assert_eq!(fake.setting("interval"), Some("60"));
 
     assert!(fake.request_setting("interval", "never"));
     interval.try_next().unwrap().refuse();
-    assert_eq!(fake.take_setting_answer(), Some(false));
+    assert_eq!(fake.take_setting_answer("interval"), Some(false));
     assert!(fake.request_setting("interval", "5"));
     drop(interval);
-    assert_eq!(fake.take_setting_answer(), Some(false));
+    assert_eq!(fake.take_setting_answer("interval"), Some(false));
     now(&mut fake, async {});
     assert_eq!(fake.setting("interval"), None);
 }
@@ -796,15 +832,18 @@ fn command_while_listening_is_not_lost() {
     {
         let mut shutdown = pin!(shutdown(mesh));
         assert!(fake.run(shutdown.as_mut()).is_pending());
-        fake.receive(Incoming::command(ANN, PORT, b"wait"));
+        assert_eq!(
+            fake.receive(Incoming::command(ANN, PORT, b"wait")),
+            SenderSees::Delivered
+        );
         let Poll::Ready(result) = fake.run(shutdown.as_mut()) else {
             panic!("it sleeps with a command");
         };
-        assert_eq!(result, Err(StayAwake::CommandWaits));
+        assert_eq!(result.unwrap_err(), StayAwake::CommandWaits);
     }
     fake.keep_listening(false);
     let again = now(&mut fake, shutdown(mesh));
-    assert_eq!(again, Err(StayAwake::CommandWaits));
+    assert_eq!(again.unwrap_err(), StayAwake::CommandWaits);
     assert_eq!(commands.try_next().unwrap().bytes(), b"wait");
     assert!(now(&mut fake, shutdown(mesh)).is_ok());
 }
@@ -815,8 +854,11 @@ fn setting_without_an_answer_keeps_the_node_awake() {
     let mesh = fake.mesh();
     let mut interval = mesh.telemetry().setting("interval", "900").unwrap();
     assert!(fake.request_setting("interval", "60"));
-    assert_eq!(now(&mut fake, shutdown(mesh)), Err(StayAwake::CommandWaits));
-    interval.try_next().unwrap().accept();
+    assert_eq!(
+        now(&mut fake, shutdown(mesh)).unwrap_err(),
+        StayAwake::CommandWaits
+    );
+    interval.try_next().unwrap().accept().unwrap();
     assert!(now(&mut fake, shutdown(mesh)).is_ok());
 }
 
@@ -828,14 +870,17 @@ fn dropped_shutdown_changes_nothing() {
     {
         let mut first = pin!(shutdown(mesh));
         assert!(fake.run(first.as_mut()).is_pending());
-        assert_eq!(now(&mut fake, shutdown(mesh)), Err(StayAwake::Busy));
+        assert_eq!(now(&mut fake, shutdown(mesh)).unwrap_err(), StayAwake::Busy);
         assert!(fake.run(first.as_mut()).is_pending());
     }
     fake.keep_listening(false);
     let (ticket, _) = send(&mut fake, Outgoing::text(ANN, "hello"));
     assert_eq!(ticket.try_outcome(), None);
     fake.refuse_sleep(Some(StayAwake::Relaying));
-    assert_eq!(now(&mut fake, shutdown(mesh)), Err(StayAwake::Relaying));
+    assert_eq!(
+        now(&mut fake, shutdown(mesh)).unwrap_err(),
+        StayAwake::Relaying
+    );
     assert_eq!(ticket.try_outcome(), None);
 }
 
@@ -893,7 +938,10 @@ fn whoever_waits_is_woken() {
     let mut texts = mesh.subscribe(Filter::text()).unwrap();
     assert!(pin!(texts.next()).poll(&mut cx).is_pending());
     woken(0);
-    fake.receive(Incoming::text(ANN, "hello"));
+    assert_eq!(
+        fake.receive(Incoming::text(ANN, "hello")),
+        SenderSees::Delivered
+    );
     woken(1);
     assert!(pin!(texts.next()).poll(&mut cx).is_ready());
 
@@ -966,4 +1014,349 @@ fn sizes() {
         all - size_of::<Resources<8, 1>>()
     });
     assert!(all <= 14 * 1024, "{all}");
+}
+
+// ---- What a dropped permit, a full table or a second call does ----
+
+fn send_works(fake: &mut FakeMesh) -> bool {
+    let ticket = fake.mesh().send(Outgoing::text(ANN, "still here")).unwrap();
+    now(fake, async {});
+    let open = ticket.try_outcome().is_none();
+    for sent in fake.take_sent() {
+        fake.end(sent.id, Outcome::Delivered);
+    }
+    open
+}
+
+#[test]
+fn node_goes_on_if_the_permit_is_dropped() {
+    let mut fake = fake();
+    let mesh = fake.mesh();
+    let text = || Incoming::text(ANN, "hello");
+    let permit = now(&mut fake, shutdown(mesh)).unwrap();
+    assert!(!send_works(&mut fake));
+    assert_eq!(fake.receive(text()), SenderSees::Nothing);
+    drop(permit);
+    let _texts = mesh.subscribe(Filter::text()).unwrap();
+    assert_eq!(fake.receive(text()), SenderSees::Delivered);
+    assert!(send_works(&mut fake));
+    assert!(now(&mut fake, shutdown(mesh)).is_ok());
+}
+
+#[test]
+fn node_goes_on_if_the_answer_is_not_fetched() {
+    let mut fake = fake();
+    let mesh = fake.mesh();
+    {
+        let mut sleep = pin!(shutdown(mesh));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(sleep.as_mut().poll(&mut cx).is_pending());
+        // The mesh answers, and something else ends the wait before the next poll.
+        now(&mut fake, async {});
+        assert!(!send_works(&mut fake));
+    }
+    assert!(send_works(&mut fake));
+}
+
+#[test]
+fn signed_commands_go_only_to_who_keeps_them() {
+    for filter in [
+        Filter::port(PORT),
+        Filter::port(PORT).direct(),
+        Filter::port(PORT).trust(Trust::Contact),
+    ] {
+        let mut fake = fake();
+        let command = || Incoming::command(ANN, PORT, b"1");
+        let mut all = fake.mesh().subscribe(filter).unwrap();
+        assert_eq!(fake.receive(command()), SenderSees::NoListener);
+        let mut commands = fake
+            .mesh()
+            .subscribe(Filter::port(PORT).from_admin())
+            .unwrap();
+        for _ in 0..4 {
+            assert_eq!(fake.receive(command()), SenderSees::Delivered);
+        }
+        assert_eq!(fake.receive(command()), SenderSees::Busy);
+        // A full queue of commands does not stop other data, and the other way round.
+        for _ in 0..9 {
+            let data = Incoming::data(ANN, PORT, b"2");
+            assert_eq!(fake.receive(data), SenderSees::Delivered);
+        }
+        assert!(commands.try_next().is_some());
+        assert_eq!(fake.receive(command()), SenderSees::Delivered);
+        let got = std::iter::from_fn(|| all.try_next());
+        assert!(
+            got.map(|message| message.trust())
+                .all(|trust| trust == Trust::Contact)
+        );
+    }
+}
+
+#[test]
+fn listener_in_channels_is_none_for_data_to_this_node() {
+    let mut fake = fake();
+    let channel = fake.add_channel("sign");
+    let mut all = fake
+        .mesh()
+        .subscribe(Filter::port(PORT).on_channel())
+        .unwrap();
+    for message in [
+        Incoming::data(ANN, PORT, b"1"),
+        Incoming::command(ANN, PORT, b"1"),
+    ] {
+        assert_eq!(fake.receive(message), SenderSees::NoListener);
+    }
+    let data = Incoming::channel_data(channel, PORT, b"1");
+    assert_eq!(fake.receive(data), SenderSees::Nothing);
+    assert!(all.try_next().is_some());
+}
+
+#[test]
+fn commands_cannot_be_limited_to_one_signer() {
+    let fake = fake();
+    for filter in [
+        Filter::port(PORT).from_admin().contact(ANN),
+        Filter::port(PORT).contact(ANN).trust(Trust::Signed),
+    ] {
+        let result = fake.mesh().subscribe(filter);
+        assert_eq!(result.unwrap_err(), SubscribeError::OneSigner);
+    }
+}
+
+#[test]
+fn filter_only_gets_narrower() {
+    let mut fake = fake();
+    let (one, two) = (fake.add_channel("one"), fake.add_channel("two"));
+    for filter in [
+        Filter::text().contact(ANN).contact(BOB),
+        Filter::text().channel(one).channel(two),
+        Filter::text().direct().on_channel(),
+        Filter::text().on_channel().direct(),
+        Filter::port(PORT).from_admin_session().from_admin(),
+        Filter::text().from_admin().from_admin_session(),
+    ] {
+        let result = fake.mesh().subscribe(filter);
+        assert_eq!(result.unwrap_err(), SubscribeError::NothingMatches);
+    }
+    let same = Filter::text().contact(ANN).contact(ANN).direct().direct();
+    assert!(fake.mesh().subscribe(same).is_ok());
+
+    let filter = Filter::port(PORT)
+        .trust(Trust::Contact)
+        .trust(Trust::ChannelMember);
+    let mut contacts = fake.mesh().subscribe(filter).unwrap();
+    let _ = fake.receive(Incoming::channel_data(one, PORT, b"1"));
+    assert!(contacts.try_next().is_none());
+    let _ = fake.receive(Incoming::data(ANN, PORT, b"1"));
+    assert!(contacts.try_next().is_some());
+}
+
+#[test]
+fn direct_and_trust_leave_out_rooms() {
+    let mut fake = fake();
+    fake.add_contact(ROOM, "Room", NodeType::ROOM);
+    let mesh = fake.mesh();
+    let mut direct = mesh.subscribe(Filter::text().direct()).unwrap();
+    let mut trusted = mesh
+        .subscribe(Filter::text().trust(Trust::Contact))
+        .unwrap();
+    let mut admin = mesh.subscribe(Filter::text().from_admin_session()).unwrap();
+    let mut of_room = mesh.subscribe(Filter::text().contact(ROOM)).unwrap();
+    let _ = fake.receive(Incoming::room_text(ROOM, BOB, "open").from_admin_session());
+    assert!(direct.try_next().is_none());
+    assert!(trusted.try_next().is_none());
+    assert!(admin.try_next().is_none());
+    assert_eq!(of_room.try_next().unwrap().trust(), Trust::ChannelMember);
+}
+
+#[test]
+fn late_answer_does_not_reach_another_request() {
+    let mut fake = fake();
+    let telemetry = fake.mesh().telemetry();
+    let mut first = telemetry.setting("a", 1).unwrap();
+    let mut second = telemetry.setting("b", 1).unwrap();
+    assert!(fake.request_setting("a", "2"));
+    let slow = first.try_next().unwrap();
+    fake.end_setting_time();
+    assert!(fake.request_setting("b", "3"));
+    assert_eq!(slow.accept(), Err(TooLate));
+    now(&mut fake, async {});
+    assert_eq!(fake.take_setting_answer("a"), None);
+    assert_eq!(fake.take_setting_answer("b"), None);
+    assert_eq!(fake.setting("a"), Some("1"));
+    assert_eq!(second.try_next().unwrap().accept(), Ok(()));
+    assert_eq!(fake.take_setting_answer("b"), Some(true));
+
+    // The next request for the same setting, and one that was never seen.
+    assert!(fake.request_setting("a", "4"));
+    fake.end_setting_time();
+    assert!(first.try_next().is_none());
+    assert!(fake.request_setting("a", "5"));
+    assert_eq!(first.try_next().unwrap().value(), "5");
+}
+
+#[test]
+fn setting_can_be_offered_again() {
+    let mut fake = fake();
+    let telemetry = fake.mesh().telemetry();
+    let first = telemetry.setting("x", 1).unwrap();
+    let second = telemetry.setting("interval", 1).unwrap();
+    now(&mut fake, async {});
+    drop(first);
+    now(&mut fake, async {});
+    drop(second);
+    let _again = telemetry.setting("interval", 2).unwrap();
+    now(&mut fake, async {});
+    assert_eq!(fake.setting("interval"), Some("2"));
+}
+
+#[test]
+fn clear_makes_room_at_once() {
+    let mut fake = fake();
+    let telemetry = fake.mesh().telemetry();
+    let percent = ReadingKind::Percentage;
+    for channel in 2..18 {
+        telemetry
+            .set(channel, Reading::Percentage(1), None)
+            .unwrap();
+    }
+    now(&mut fake, async {});
+    // 17 takes the place of 30, which has taken the place of 2. The old 17 must not take it along.
+    telemetry.clear(2, percent);
+    assert_eq!(telemetry.set(30, Reading::Percentage(2), None), Ok(()));
+    telemetry.clear(30, percent);
+    telemetry.clear(17, percent);
+    assert_eq!(telemetry.set(17, Reading::Percentage(3), None), Ok(()));
+    now(&mut fake, async {});
+    assert_eq!(fake.reading(2, percent), None);
+    assert_eq!(fake.reading(30, percent), None);
+    assert_eq!(fake.reading(17, percent), Some(Reading::Percentage(3)));
+}
+
+#[test]
+fn question_without_a_place_waits_quietly() {
+    let mut fake = fake();
+    let mesh = fake.mesh();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut held: Vec<_> = (0..4).map(|_| Box::pin(mesh.contact(ANN))).collect();
+    for question in &mut held {
+        assert!(question.as_mut().poll(&mut cx).is_pending());
+    }
+    now(&mut fake, async {});
+    // Nobody fetches these answers. The next question waits, and does not turn in circles.
+    let mut fifth = pin!(mesh.contact(BOB));
+    assert!(fake.run(fifth.as_mut()).is_pending());
+
+    // An answer to a request has a place of its own.
+    let mut all = mesh.subscribe(Filter::port(PORT)).unwrap();
+    let _ = fake.receive(Incoming::data(ANN, PORT, b"?").wants_reply());
+    let message = all.try_next().unwrap();
+    assert_eq!(now(&mut fake, message.reply(b"fine")), Ok(()));
+
+    let count = Arc::new(Count(AtomicU32::new(0)));
+    let waker = Waker::from(Arc::clone(&count));
+    assert!(
+        fifth
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    held.pop();
+    assert_eq!(count.0.load(Ordering::Relaxed), 1);
+    assert!(fake.run(fifth).is_ready());
+}
+
+// ---- The fake mesh refuses what cannot happen ----
+
+#[test]
+#[should_panic(expected = "the sender is not a contact")]
+fn stranger_is_a_fault_of_the_test() {
+    let _ = fake().receive(Incoming::text(PublicKey([9; 32]), "hello"));
+}
+
+#[test]
+#[should_panic(expected = "150 bytes do not fit")]
+fn command_that_is_too_long_is_a_fault_of_the_test() {
+    let _ = fake().receive(Incoming::command(ANN, PORT, &[0; 150]));
+}
+
+#[test]
+#[should_panic(expected = "this message cannot end with")]
+fn answer_to_a_text_is_a_fault_of_the_test() {
+    let mut fake = fake();
+    let (_ticket, id) = send(&mut fake, Outgoing::text(ANN, "hello"));
+    fake.end(id, reply(b"x"));
+}
+
+#[test]
+#[should_panic(expected = "this message cannot end with")]
+fn confirmation_from_a_channel_is_a_fault_of_the_test() {
+    let mut fake = fake();
+    let channel = fake.add_channel("sign");
+    let (_ticket, id) = send(&mut fake, Outgoing::channel_text(channel, "hello"));
+    fake.end(id, Outcome::Delivered);
+}
+
+#[test]
+fn restart_keeps_the_sizes() {
+    let fake = FakeMesh::with_resources(Box::leak(Box::new(Resources::<1, 1, 1>::new())));
+    let fake = fake.restart();
+    let _texts = fake.mesh().subscribe(Filter::text()).unwrap();
+    assert!(fake.mesh().subscribe(Filter::text()).is_err());
+}
+
+#[test]
+fn saving_can_take_time() {
+    let mut fake = fake();
+    let flash = FakeKv::new();
+    let kv = flash.handle("one");
+    let mut buffer = [0; 1];
+    flash.hold();
+    assert!(fake.run(pin!(kv.set("key", b"1"))).is_pending());
+    let mut second = pin!(kv.set("key", b"2"));
+    assert!(fake.run(second.as_mut()).is_pending());
+    flash.release();
+    // The first was dropped, so it has saved nothing.
+    assert_eq!(now(&mut fake, kv.get("key", &mut buffer)), Ok(None));
+    assert_eq!(fake.run(second), Poll::Ready(Ok(())));
+    assert_eq!(
+        now(&mut fake, kv.get("key", &mut buffer)),
+        Ok(Some(&b"2"[..]))
+    );
+}
+
+#[test]
+#[should_panic(expected = "make one for each")]
+fn two_waits_with_one_delay_are_a_fault_of_the_test() {
+    let delay = FakeDelay::new();
+    let (mut one, mut two) = (delay.clone(), delay);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut first = pin!(amigo_radio::DelayNs::delay_ms(&mut one, 5));
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    let _ = pin!(amigo_radio::DelayNs::delay_ms(&mut two, 5)).poll(&mut cx);
+}
+
+/// An application outside this crate can name every type of the interface.
+#[test]
+fn types_have_names() {
+    fn snr(signal: Signal) -> (Db, Dbm) {
+        (signal.snr, signal.rssi)
+    }
+    type Rule = fn(&Message) -> bool;
+    struct App {
+        _commands: Option<Subscription>,
+        _few: Option<Subscription<Rule>>,
+        _name: ShortStr<{ Status::NAME }>,
+    }
+    let mut fake = fake();
+    let filter = Filter::text().matching((|_| true) as Rule);
+    let mut app = App {
+        _commands: None,
+        _few: Some(fake.mesh().subscribe(filter).unwrap()),
+        _name: fake.mesh().status().name,
+    };
+    let _ = fake.receive(Incoming::text(ANN, "hello"));
+    let message = app._few.as_mut().unwrap().try_next().unwrap();
+    assert_eq!(snr(message.signal().unwrap()).0, Db::from_whole(8));
+    assert!(fake.mesh().status().key.is_some());
 }

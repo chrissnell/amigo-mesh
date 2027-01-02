@@ -41,8 +41,10 @@ use crate::subscribe::SubscribeError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Status {
+    /// Of this node. `None` if it has no keys, and then it cannot send.
+    pub key: Option<PublicKey>,
     /// Of this node, as others see it.
-    pub name: ShortStr<{ IdentitySettings::NAME }>,
+    pub name: ShortStr<{ Status::NAME }>,
     pub radio: Radio,
     /// `None` if it is unknown.
     pub battery_millivolts: Option<u16>,
@@ -60,7 +62,11 @@ pub struct Status {
 }
 
 impl Status {
+    /// Longest name in bytes.
+    pub const NAME: usize = IdentitySettings::NAME;
+
     pub(crate) const STARTING: Self = Self {
+        key: None,
         name: ShortStr::EMPTY,
         radio: Radio::Starting,
         battery_millivolts: None,
@@ -79,6 +85,7 @@ impl Status {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Radio {
     Starting,
     Ready,
@@ -108,7 +115,8 @@ impl From<RadioState> for Radio {
 #[non_exhaustive]
 pub struct Contact {
     pub key: PublicKey,
-    /// What the node calls itself. Two can have the same name.
+    /// What the node calls itself. Two can have the same name. It is empty if it could not be
+    /// read.
     pub name: ShortStr<{ Contact::NAME }>,
     /// Such as [`NodeType::CHAT`] or [`NodeType::SENSOR`].
     pub node_type: NodeType,
@@ -233,7 +241,8 @@ impl Mesh {
         }
     }
 
-    /// The channel with exactly this name.
+    /// The channel with exactly this name. Look again when [`changes`](Self::changes) tells of
+    /// channels: the operator can remove it, and add it with another number.
     pub async fn channel_named(&self, name: &str) -> Option<Channel> {
         let name = ShortStr::new(name)?;
         match self.ask(Question::ChannelNamed(name)).await {
@@ -308,17 +317,16 @@ impl Changes {
     /// with everything. No change is lost if this is dropped before it returns.
     pub async fn next(&mut self) -> Changed {
         poll_fn(|cx| {
-            let waker = cx.waker().clone();
-            let (changed, _old) = self.mesh.with(|tables| {
+            let mut waker = Some(cx.waker().clone());
+            let changed = self.mesh.with(|tables| {
                 let Some(listener) = tables.common.listeners.get_mut(self.place) else {
-                    return (Changed::default(), None);
+                    return Changed::default();
                 };
                 let changed = core::mem::take(&mut listener.changed);
                 if changed == Changed::default() {
-                    (changed, listener.waker.replace(waker))
-                } else {
-                    (changed, None)
+                    core::mem::swap(&mut listener.waker, &mut waker);
                 }
+                changed
             });
             if changed == Changed::default() {
                 Poll::Pending
