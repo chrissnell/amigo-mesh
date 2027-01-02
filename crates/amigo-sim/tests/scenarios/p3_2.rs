@@ -251,6 +251,7 @@ impl Mail {
             }
             Said::Reply(text) => panic!("{text}"),
             Said::Edited { .. } => panic!("nothing was changed"),
+            Said::Asked { .. } => panic!("nobody has asked for anything"),
         }
     }
 
