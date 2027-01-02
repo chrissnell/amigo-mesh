@@ -9,6 +9,7 @@ mod p3_2;
 mod p3_3;
 mod p3_4;
 mod p3_5;
+mod p3_6;
 mod p3_7;
 mod stock;
 mod world;
