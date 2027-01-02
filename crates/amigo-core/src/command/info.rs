@@ -119,9 +119,9 @@ pub(super) fn sensors(ctx: &Ctx<'_, '_>, start: u32, reply: &mut Reply) {
     }
     reply.push_args(format_args!("{count} vars"));
     for (number, (name, value)) in settings().skip_while(|(number, _)| *number < start) {
-        // With `=` and a line break.
+        // With `=` and a line break. The first one always fits.
         let needed = name.len() + value.len() + 2;
-        if number > start && reply.text().len() + 1 + needed > ROOM {
+        if reply.text().len() + 1 + needed > ROOM {
             return reply.push_args(format_args!("\n... next:{number}"));
         }
         reply.push_args(format_args!("\n{name}={value}"));

@@ -1,8 +1,6 @@
 //! Commands that other modules carry out: rights, signers, the relay, adverts, neighbours and
 //! sensors.
 
-use std::boxed::Box;
-
 use amigo_proto::NodeType;
 
 use super::*;
@@ -239,6 +237,8 @@ fn signers_are_added_listed_removed_and_cleared() {
     talk.expect(ADMIN, "signer", &row);
     talk.expect(SIGNED, "signer", &row);
     talk.expect(USB, "signer", &row);
+    // It is a client without rights.
+    assert_eq!(talk.whole("get acl"), "ACL:");
 
     talk.expect(USB, &format!("signer clear {key}"), "Err - remove it first");
     talk.expect_failed_save(USB, &format!("signer remove {}", &key[..4]));
@@ -345,6 +345,18 @@ fn signers_that_are_refused() {
     assert_eq!(all, rows.join("\n"));
     let first = format!("{}\n... 4 more", rows[..4].join("\n"));
     talk.expect(ADMIN, "signer", &first);
+
+    // Six of these would fit, but not with the count of the others.
+    talk.node.with(|ctx| {
+        for row in ctx.signers.rows.iter_mut().flatten() {
+            (row.source, row.removed) = (SignerSource::Code, false);
+        }
+    });
+    let rows: Vec<_> = (0xA0..0xA5)
+        .map(|n: u8| format!("{} code 4294967295", format!("{n:02X}").repeat(4)))
+        .collect();
+    let first = format!("{}\n... 3 more", rows.join("\n"));
+    talk.expect(ADMIN, "signer", &first);
 }
 
 /// What a signer has begun does not go on for the next one in its row.
@@ -415,6 +427,17 @@ fn a_new_relay_gets_its_key_first() {
     state.random = false;
     talk.node = Node::new(state);
     talk.expect(USB, "relay enable", "Error, no random numbers");
+
+    // No key in all tries that were usable.
+    let mut state = boot();
+    state.keys = [Some(keys(1)), None];
+    talk.node = Node::new(state);
+    assert_eq!(talk.line(USB, "relay enable"), None);
+    talk.node.with(|ctx| {
+        let id = CommandId(ctx.m.command.waiting[0].unwrap().id);
+        on_done(ctx, id, Err(CommandError::Key(KeyError::Reserved)));
+    });
+    assert_eq!(take_done(), [(USB, "Error, no usable key".into())]);
 }
 
 #[test]
@@ -471,6 +494,7 @@ fn a_low_battery_is_named() {
         talk.expect_saved(origin, "set cad on", "OK");
     }
     talk.expect_late(USB, "relay enable", "OK - relay enabled, still paused");
+    talk.expect_late(USB, &format!("setperm {} 3", hex_of(3)), "OK");
     talk.power(PowerState::Normal);
     talk.expect(USB, "relay", "> enabled");
     talk.expect_saved(USB, "set repeat on", "OK - repeat is now ON");
@@ -593,30 +617,44 @@ fn neighbours_are_listed_newest_first() {
 /// No line begins after 134 bytes, and the longest one still fits after that.
 #[test]
 fn a_long_list_of_neighbours_ends_with_a_whole_line() {
-    let row = |n: u8| NeighbourRow {
-        key: PublicKey([n; 32]),
-        last_advert: EpochSecs(0),
-        heard_at: 0,
-        heard_in: NeighbourSource::Advert,
-        snr: Db(-100),
+    let list = |snrs: &[i16]| {
+        let rows: Vec<_> = (0..)
+            .zip(snrs)
+            .map(|(n, snr)| {
+                Some(NeighbourRow {
+                    key: PublicKey([n; 32]),
+                    last_advert: EpochSecs(0),
+                    heard_at: 0,
+                    heard_in: NeighbourSource::Advert,
+                    snr: Db(*snr),
+                })
+            })
+            .collect();
+        let mut talk = Talk::new();
+        talk.pass(seconds(u64::from(u32::MAX) - 1));
+        let (reply, _) = talk.node.with(|ctx| {
+            let mut table = crate::tables::Neighbours::new(Vec::leak(rows));
+            core::mem::swap(ctx.neighbours, &mut table);
+            let mut reply = Reply::new("");
+            nearby::neighbours(ctx, &mut reply);
+            core::mem::swap(ctx.neighbours, &mut table);
+            reply
+        });
+        assert!(!reply.is_cut());
+        reply.text().to_string()
     };
-    let rows: [_; 20] = core::array::from_fn(|n| Some(row(u8::try_from(n).unwrap())));
-    let rows = Box::leak(Box::new(rows));
-    let mut talk = Talk::new();
-    talk.pass(Duration::from_secs(u64::from(u32::MAX) - 1));
-    let (reply, _) = talk.node.with(|ctx| {
-        let mut table = crate::tables::Neighbours::new(rows);
-        core::mem::swap(ctx.neighbours, &mut table);
-        let mut reply = Reply::new("");
-        nearby::neighbours(ctx, &mut reply);
-        core::mem::swap(ctx.neighbours, &mut table);
-        reply
-    });
-    let lines: Vec<_> = (0..6)
-        .map(|n| format!("{}:4294967295:-100", format!("{n:02X}").repeat(4)))
-        .collect();
-    assert_eq!(reply.text(), lines.join("\n"));
-    assert!(!reply.is_cut());
+    let lines = |snrs: &[i16]| {
+        let lines = (0_u8..).zip(snrs);
+        let lines = lines.map(|(n, snr)| format!("{n:02X}{n:02X}{n:02X}{n:02X}:4294967295:{snr}"));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    // 133 bytes after six lines, and then 134.
+    let snrs = [0, 0, 0, 0, 0, -10, -100, 0];
+    assert_eq!(lines(&snrs[..6]).len(), 133);
+    assert_eq!(list(&snrs), lines(&snrs[..7]));
+    let snrs = [0, 0, 0, 0, 0, -100, 0, 0];
+    assert_eq!(lines(&snrs[..6]).len(), 134);
+    assert_eq!(list(&snrs), lines(&snrs[..6]));
 }
 
 // ---- Settings of sensors ----
@@ -659,7 +697,12 @@ fn sensor_settings_come_in_pages() {
         let reply = format!("8 vars\n{}{end}", rows.join("\n"));
         talk.expect(ADMIN, typed, &reply);
     }
-    // Two bytes more in the third line, and it goes to the next page.
+    // One byte more in the third line fits just so, and with two it goes to the next page.
+    talk.sensor("s2", &"x".repeat(42));
+    let Some(reply) = talk.line(ADMIN, "sensor list") else {
+        panic!("no answer");
+    };
+    assert!(reply.ends_with("x\n... next:3"), "{reply}");
     talk.sensor("s2", &"x".repeat(43));
     let rows = [line(0), line(1)].join("\n");
     talk.expect(ADMIN, "sensor list", &format!("8 vars\n{rows}\n... next:2"));
