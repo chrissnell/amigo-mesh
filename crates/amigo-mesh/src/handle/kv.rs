@@ -7,7 +7,7 @@ use core::task::{Context, Poll, Waker};
 use amigo_core::ShortStr;
 
 use super::Mesh;
-use super::shared::{Cell, wake};
+use super::shared::{Cell, few, wake};
 use crate::kv_store::Item;
 
 /// An application's own values in flash. Each application has its own part, named by `main`, so
@@ -235,8 +235,8 @@ impl KvSlot {
         is_open: false,
     };
 
-    fn is_next(&self, number: u32) -> bool {
-        let mut waiting = self.waiting.iter().flatten();
+    fn is_next(&mut self, number: u32) -> bool {
+        let mut waiting = few(&mut self.waiting).iter().flatten();
         matches!(self.state, State::Free) && !waiting.any(|(other, _)| *other < number)
     }
 
@@ -247,7 +247,7 @@ impl KvSlot {
                 .as_ref()
                 .is_some_and(|(waiting, _)| *waiting == number)
         };
-        self.waiting.iter_mut().find(is_own)?.take()
+        few(&mut self.waiting).iter_mut().find(is_own)?.take()
     }
 
     /// Whose turn it is, if the place is free. It keeps its entry until it has the place.
@@ -255,7 +255,7 @@ impl KvSlot {
         if !matches!(self.state, State::Free) {
             return None;
         }
-        let waiting = self.waiting.iter_mut().flatten();
+        let waiting = few(&mut self.waiting).iter_mut().flatten();
         let (_, waker) = waiting.min_by_key(|(number, _)| *number)?;
         // Its entry still has the turn, without doing anything when it is woken again.
         Some(core::mem::replace(waker, Waker::noop().clone()))
@@ -316,7 +316,8 @@ impl<C: Cell> Backend for C {
             } else {
                 let new = waker.take().map(|waker| (number, waker));
                 old = slot.leave(number);
-                match slot.waiting.iter_mut().find(|entry| entry.is_none()) {
+                let mut waiting = few(&mut slot.waiting).iter_mut();
+                match waiting.find(|entry| entry.is_none()) {
                     Some(entry) => *entry = new,
                     None => {
                         waker = new.map(|(_, waker)| waker);

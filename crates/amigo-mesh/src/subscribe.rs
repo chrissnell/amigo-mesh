@@ -15,12 +15,11 @@ use core::task::{Poll, Waker};
 use core::time::Duration;
 
 use amigo_core::event::{Addressing, Delivery, DeliveryBody, Sender as CoreSender};
-use amigo_core::limits::PORTS;
 use amigo_core::{ChannelId, EpochSecs, Port, ReplyHandle, ShortBytes, Trust};
 use amigo_proto::PublicKey;
 use amigo_radio::{Db, Dbm, MAX_FRAME};
 
-use crate::handle::shared::wake;
+use crate::handle::shared::{few, wake};
 use crate::handle::{Answer, Mesh, Question, Tables};
 
 /// Longest contents of a packet, with the name in front of a text in a channel.
@@ -603,6 +602,8 @@ struct Queue {
 pub(crate) struct SubscriptionSlot {
     /// `None` if the place is free.
     rule: Option<Rule>,
+    /// Of the subscription that is here now, so that a message for the last one does not reach it.
+    number: u32,
     first: u8,
     len: u8,
     missed: u32,
@@ -616,6 +617,7 @@ pub(crate) struct SubscriptionSlot {
 impl SubscriptionSlot {
     pub(crate) const FREE: Self = Self {
         rule: None,
+        number: 0,
         first: 0,
         len: 0,
         missed: 0,
@@ -630,33 +632,37 @@ impl SubscriptionSlot {
     }
 }
 
-/// A ring of messages. `first` and `len` say where they are.
-fn push<T>(places: &mut [Option<T>], first: &mut u8, len: &mut u8, item: T) -> bool {
+/// A ring of messages. `first` and `len` say where they are. False if the oldest had to go.
+fn push<T>(places: &mut [Option<T>], first: &mut u8, len: &mut u8, item: &mut Option<T>) -> bool {
     let size = places.len();
-    if size == 0 {
-        return false;
+    let mut place = usize::from(*first) + usize::from(*len);
+    if place >= size {
+        place -= size;
     }
     let full = usize::from(*len) >= size;
     if full {
-        let _oldest = pop(places, first, len);
-    }
-    let place = (usize::from(*first) + usize::from(*len)) % size;
-    if let Some(place) = places.get_mut(place) {
-        *place = Some(item);
+        // The new one takes the place of the oldest.
+        *first = after(*first, size);
+    } else {
         *len += 1;
+    }
+    if let Some(place) = places.get_mut(place) {
+        *place = item.take();
     }
     !full
 }
 
 fn pop<T>(places: &mut [Option<T>], first: &mut u8, len: &mut u8) -> Option<T> {
     *len = len.checked_sub(1)?;
-    let item = places.get_mut(usize::from(*first))?.take();
-    *first = if usize::from(*first) + 1 < places.len() {
-        *first + 1
-    } else {
-        0
-    };
-    item
+    let place = usize::from(*first);
+    *first = after(*first, places.len());
+    places.get_mut(place)?.take()
+}
+
+/// The next place in a ring.
+fn after(place: u8, size: usize) -> u8 {
+    let next = place.saturating_add(1);
+    if usize::from(next) < size { next } else { 0 }
 }
 
 /// The places of one subscription in the table of messages.
@@ -670,17 +676,19 @@ fn queue_of(
     messages.get_mut(start..start + size).unwrap_or_default()
 }
 
-/// Whether somebody listens on `port` already, and how many different ports there are.
-fn ports(subscriptions: &[SubscriptionSlot], port: Port) -> (bool, usize) {
-    let of = |slot: &SubscriptionSlot| slot.rule.as_ref().and_then(Rule::port);
-    let first = |(place, slot): &(usize, &SubscriptionSlot)| {
-        let before = subscriptions.iter().take(*place);
-        of(slot).is_some() && !before.into_iter().any(|other| of(other) == of(slot))
+/// A port that somebody listens on. The core can keep only so many different ones.
+#[derive(Clone, Copy)]
+pub(crate) struct PortSlot {
+    port: Port,
+    /// How many subscriptions. The place is free if there are none.
+    count: u8,
+}
+
+impl PortSlot {
+    pub(crate) const FREE: Self = Self {
+        port: Port(0),
+        count: 0,
     };
-    (
-        subscriptions.iter().any(|slot| of(slot) == Some(port)),
-        subscriptions.iter().enumerate().filter(first).count(),
-    )
 }
 
 impl Mesh {
@@ -690,26 +698,58 @@ impl Mesh {
         filter: Filter<M>,
     ) -> Result<Subscription<M>, SubscribeError> {
         filter.rule.check()?;
+        let port = filter.rule.port();
+        // Before the subscription, and given back after it. So there are never more different
+        // ports than the core can keep.
+        if port.is_some_and(|port| !self.use_port(port)) {
+            return Err(SubscribeError::NoSlot);
+        }
+        let rule = Some(filter.rule);
         let place = self.hand_over(|tables| {
-            if let Some(port) = filter.rule.port() {
-                // The core can keep only so many different ones.
-                let (known, different) = ports(tables.subscriptions, port);
-                if !known && different >= PORTS {
-                    return None;
-                }
-            }
-            let mut places = (0..=u8::MAX).zip(tables.subscriptions);
+            let mut places = (0..=u8::MAX).zip(few(tables.subscriptions));
             let (place, slot) = places.find(|(_, slot)| slot.rule.is_none())?;
-            slot.rule = Some(filter.rule);
+            slot.rule = rule;
+            slot.number = slot.number.wrapping_add(1);
             slot.missed = 0;
             slot.application = self.application;
             Some(place)
         });
-        let place = place.ok_or(SubscribeError::NoSlot)?;
+        let Some(place) = place else {
+            if let Some(port) = port {
+                self.leave_port(port);
+            }
+            return Err(SubscribeError::NoSlot);
+        };
         Ok(Subscription {
             queue: Queue { mesh: *self, place },
             matches: filter.matches,
         })
+    }
+
+    /// False if there are too many others.
+    fn use_port(self, port: Port) -> bool {
+        self.with(|tables| {
+            let mut free = None;
+            for slot in few(&mut tables.common.ports) {
+                if slot.count == 0 {
+                    free = Some(slot);
+                } else if slot.port == port {
+                    slot.count = slot.count.saturating_add(1);
+                    return true;
+                }
+            }
+            free.map(|slot| *slot = PortSlot { port, count: 1 })
+                .is_some()
+        })
+    }
+
+    fn leave_port(self, port: Port) {
+        self.with(|tables| {
+            let mut slots = few(&mut tables.common.ports).iter_mut();
+            if let Some(slot) = slots.find(|slot| slot.count > 0 && slot.port == port) {
+                slot.count -= 1;
+            }
+        });
     }
 }
 
@@ -766,16 +806,20 @@ impl<M> fmt::Debug for Subscription<M> {
 impl Queue {
     /// Without a message, `waker` is kept for the next one.
     fn pop(&self, mut waker: Option<Waker>) -> Option<Message> {
-        let received = self.mesh.with(|tables| {
+        // Written directly, and not copied again in the lock.
+        let mut received = None;
+        self.mesh.with(|tables| {
             let count = tables.subscriptions.len();
             let messages = queue_of(tables.messages, count, self.place);
-            let slot = tables.subscriptions.get_mut(usize::from(self.place))?;
-            let received = pop(messages, &mut slot.first, &mut slot.len);
-            if received.is_none() && waker.is_some() {
+            let Some(slot) = tables.subscriptions.get_mut(usize::from(self.place)) else {
+                return;
+            };
+            slot.in_hand = slot.len > 0;
+            if slot.in_hand {
+                received = pop(messages, &mut slot.first, &mut slot.len);
+            } else if waker.is_some() {
                 core::mem::swap(&mut slot.waker, &mut waker);
             }
-            slot.in_hand = received.is_some();
-            received
         });
         let received = received?;
         if received.trust == Trust::Signed {
@@ -809,15 +853,17 @@ impl Queue {
 
 impl Drop for Queue {
     fn drop(&mut self) {
-        let _old = self.mesh.hand_over(|tables| {
-            let count = tables.subscriptions.len();
-            let messages = queue_of(tables.messages, count, self.place);
+        let old = self.mesh.hand_over(|tables| {
             let slot = tables.subscriptions.get_mut(usize::from(self.place))?;
-            while pop(messages, &mut slot.first, &mut slot.len).is_some() {}
-            slot.rule = None;
+            // The messages stay where they are until others take their places.
+            slot.len = 0;
             slot.in_hand = false;
-            slot.waker.take()
+            Some((slot.rule.take(), slot.waker.take()))
         });
+        let rule = old.and_then(|(rule, _)| rule);
+        if let Some(port) = rule.as_ref().and_then(Rule::port) {
+            self.mesh.leave_port(port);
+        }
     }
 }
 
@@ -844,37 +890,45 @@ impl Default for PortRoom {
 impl Mesh {
     /// Gives a message to every subscription that wants it. Returns how many do.
     ///
-    /// Each gets it under a lock of its own, so interrupts are off for one copy at a time. A
+    /// Each gets it under locks of its own, so interrupts are off for one copy at a time. A
     /// signed command must have room with all of them, see [`port_room`](Self::port_room).
     /// Without it, the command is not put in the queue.
     pub(crate) fn deliver(self, message: &Received) -> usize {
         (0..=u8::MAX)
-            .take_while(|place| {
-                self.with(|tables| usize::from(*place) < tables.subscriptions.len())
-            })
-            .filter(|place| {
-                let (wanted, waker) = self.with(|tables| {
-                    let count = tables.subscriptions.len();
-                    let messages = queue_of(tables.messages, count, *place);
-                    let Some(slot) = tables.subscriptions.get_mut(usize::from(*place)) else {
-                        return (false, None);
-                    };
-                    let Some(rule) = slot.rule.as_ref().filter(|rule| rule.accepts(message)) else {
-                        return (false, None);
-                    };
-                    let keeps_all = rule.admin == Some(Admin::Signed);
-                    if keeps_all && usize::from(slot.len) >= messages.len() {
-                        return (false, None);
-                    }
-                    if !push(messages, &mut slot.first, &mut slot.len, message.clone()) {
-                        slot.missed = slot.missed.saturating_add(1);
-                    }
-                    (true, slot.waker.take())
-                });
-                wake(waker);
-                wanted
-            })
+            .zip(0..self.subscriptions())
+            .filter(|(place, _)| self.deliver_to(*place, message))
             .count()
+    }
+
+    fn deliver_to(self, place: u8, message: &Received) -> bool {
+        let found = self.with(|tables| {
+            let slot = tables.subscriptions.get(usize::from(place))?;
+            Some((slot.number, slot.rule?))
+        });
+        let Some((number, rule)) = found.filter(|(_, rule)| rule.accepts(message)) else {
+            return false;
+        };
+        let keeps_all = rule.admin == Some(Admin::Signed);
+        let mut copy = Some(message.clone());
+        let waker = self.with(|tables| {
+            let count = tables.subscriptions.len();
+            let messages = queue_of(tables.messages, count, place);
+            let slot = tables.subscriptions.get_mut(usize::from(place))?;
+            // It can have ended since the first lock, and another can be here, which may not want
+            // this message.
+            if slot.number != number || slot.rule.is_none() {
+                return None;
+            }
+            if keeps_all && usize::from(slot.len) >= messages.len() {
+                return None;
+            }
+            if !push(messages, &mut slot.first, &mut slot.len, &mut copy) {
+                slot.missed = slot.missed.saturating_add(1);
+            }
+            slot.waker.take()
+        });
+        wake(waker);
+        copy.is_none()
     }
 
     /// How many subscriptions there can be.
@@ -897,8 +951,9 @@ impl Mesh {
                 .checked_div(tables.subscriptions.len())
                 .unwrap_or(0);
             let mut found = PortRoom::default();
-            for slot in tables.subscriptions {
-                let Some(rule) = slot.rule.filter(|rule| rule.port() == Some(port)) else {
+            for slot in few(tables.subscriptions) {
+                let rule = slot.rule.as_ref();
+                let Some(rule) = rule.filter(|rule| rule.port() == Some(port)) else {
                     continue;
                 };
                 if rule.admin == Some(Admin::Signed) {
@@ -919,7 +974,8 @@ impl Mesh {
     /// For [`Event::TextListeners`](amigo_core::Event::TextListeners).
     pub(crate) fn text_listeners(self) -> bool {
         self.with(|tables| {
-            let mut rules = tables.subscriptions.iter().filter_map(|slot| slot.rule);
+            let slots = few(tables.subscriptions).iter();
+            let mut rules = slots.filter_map(|slot| slot.rule.as_ref());
             rules.any(|rule| rule.kind == Kind::Text && !rule.only_channels())
         })
     }
@@ -1010,12 +1066,13 @@ impl Mesh {
     }
 
     pub(crate) fn feed(self, packet: RawPacket) {
+        let mut packet = Some(packet);
         let waker = self.with(|tables| {
             let state = &mut tables.common.raw;
             if !state.used {
                 return None;
             }
-            if !push(tables.raw, &mut state.first, &mut state.len, packet) {
+            if !push(tables.raw, &mut state.first, &mut state.len, &mut packet) {
                 state.missed = state.missed.saturating_add(1);
             }
             state.waker.take()
@@ -1029,13 +1086,14 @@ impl RawFeed {
     pub async fn next(&mut self) -> RawPacket {
         poll_fn(|cx| {
             let mut waker = Some(cx.waker().clone());
-            let packet = self.mesh.with(|tables| {
+            let mut packet = None;
+            self.mesh.with(|tables| {
                 let state = &mut tables.common.raw;
-                let packet = pop(tables.raw, &mut state.first, &mut state.len);
-                if packet.is_none() {
+                if state.len > 0 {
+                    packet = pop(tables.raw, &mut state.first, &mut state.len);
+                } else {
                     core::mem::swap(&mut state.waker, &mut waker);
                 }
-                packet
             });
             packet.map_or(Poll::Pending, Poll::Ready)
         })
@@ -1053,7 +1111,6 @@ impl Drop for RawFeed {
     fn drop(&mut self) {
         let _old = self.mesh.with(|tables| {
             let state = &mut tables.common.raw;
-            while pop(tables.raw, &mut state.first, &mut state.len).is_some() {}
             core::mem::replace(state, RawState::FREE).waker
         });
     }

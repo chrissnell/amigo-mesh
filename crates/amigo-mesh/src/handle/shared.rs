@@ -3,13 +3,19 @@
 //! Each side only leaves something here and wakes the other. All of it is behind one lock, which
 //! turns interrupts off, so nothing in it runs code of an application: no filters, no `Debug`, and
 //! no wakers, which are cloned before the lock and woken after it.
+//!
+//! How long interrupts are off depends mostly on how much code runs in the lock. It is in flash,
+//! and each 32 bytes that are not in the cache take about 2 us, as long as hundreds of
+//! instructions. So code in the lock is small: loops are not unrolled, see [`few`], and what can
+//! be worked out before or after the lock is.
 
 use core::future::Future;
+use core::hint::black_box;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
-use amigo_core::limits::{SENSOR_SETTINGS, TELEMETRY_VALUES};
+use amigo_core::limits::{PORTS, SENSOR_SETTINGS, TELEMETRY_VALUES};
 use amigo_core::{EpochSecs, ReplyHandle, ShortBytes, ShortStr};
 use amigo_proto::PublicKey;
 use embassy_sync::blocking_mutex::CriticalSectionMutex;
@@ -20,7 +26,7 @@ use super::sleep::SleepSlot;
 use super::telemetry::{SettingSlot, ValueSlot};
 use crate::send::{MAX_REPLY, SendSlot};
 use crate::snapshot::{Channel, Contact, Listener, Status};
-use crate::subscribe::{RawPacket, RawState, Received, ReplyError, SubscriptionSlot};
+use crate::subscribe::{PortSlot, RawPacket, RawState, Received, ReplyError, SubscriptionSlot};
 
 /// Questions that can wait for the mesh task at the same time. The last place is only for
 /// [`Question::Reply`], because there is little time for an answer.
@@ -67,6 +73,7 @@ pub(crate) struct Common {
     pub questions: [QuestionSlot; QUESTIONS],
     pub waiting: [Option<Waker>; WAITING],
     pub listeners: [Listener; LISTENERS],
+    pub ports: [PortSlot; PORTS],
     pub values: [ValueSlot; TELEMETRY_VALUES],
     pub settings: [SettingSlot; SENSOR_SETTINGS],
     pub sleep: SleepSlot,
@@ -93,7 +100,7 @@ impl<const SUBSCRIPTIONS: usize, const QUEUE: usize, const SENDS: usize, const R
     AppResources<SUBSCRIPTIONS, QUEUE, SENDS, RAW>
 {
     const SIZES: () = {
-        // The mesh task goes through all of them with interrupts off.
+        // The mesh task goes through all of them each time.
         assert!(SUBSCRIPTIONS <= 16, "at most 16 subscriptions");
         assert!(QUEUE <= 255, "counted in one byte");
         assert!(QUEUE > 0, "a subscription needs room for a message");
@@ -113,6 +120,7 @@ impl<const SUBSCRIPTIONS: usize, const QUEUE: usize, const SENDS: usize, const R
                     questions: [const { QuestionSlot::FREE }; QUESTIONS],
                     waiting: [const { None }; WAITING],
                     listeners: [const { Listener::FREE }; LISTENERS],
+                    ports: [PortSlot::FREE; PORTS],
                     values: [const { ValueSlot::FREE }; TELEMETRY_VALUES],
                     settings: [const { SettingSlot::FREE }; SENSOR_SETTINGS],
                     sleep: SleepSlot::AWAKE,
@@ -159,6 +167,13 @@ impl<const SUBSCRIPTIONS: usize, const QUEUE: usize, const SENDS: usize, const R
             });
         });
     }
+}
+
+/// All of `items`, for a loop in the lock. It hides their number from the compiler, which would
+/// otherwise write the loop out as a long piece of code.
+pub(crate) fn few<T>(items: &mut [T]) -> &mut [T] {
+    let len = black_box(items.len());
+    items.get_mut(..len).unwrap_or_default()
 }
 
 // ---- Questions ----
@@ -236,7 +251,7 @@ impl Future for Ask {
                     Some(Question::Reply { .. }) => (general.len(), for_replies),
                     _ => (0, general),
                 };
-                let mut places = (first..).zip(places);
+                let mut places = (first..).zip(few(places));
                 let free = places.find(|(_, slot)| matches!(slot.state, QuestionState::Free));
                 let Some((place, slot)) = free else {
                     wait_for_place(&mut tables.common.waiting, &mut waker);
@@ -269,7 +284,9 @@ impl Future for Ask {
 }
 
 /// Puts `waker` into the list, and takes out one for the same task or, if the list is full, the
-/// oldest.
+/// oldest. Not a part of the code around it, because it is rarely needed.
+#[cold]
+#[inline(never)]
 fn wait_for_place(waiting: &mut [Option<Waker>; WAITING], waker: &mut Option<Waker>) {
     let same = |old: &Option<Waker>| match (old, &*waker) {
         (Some(old), Some(new)) => old.will_wake(new),
@@ -333,17 +350,15 @@ impl Mesh {
     pub(crate) fn take_question(self, only_replies: bool) -> Option<(QuestionId, Question)> {
         let first = if only_replies { QUESTIONS - 1 } else { 0 };
         self.with(|tables| {
-            let places = tables.common.questions.iter_mut().enumerate();
+            let places = few(&mut tables.common.questions).iter_mut().enumerate();
             let mut places = places.skip(first);
-            places.find_map(|(place, slot)| {
-                let QuestionState::Asked(question) = &slot.state else {
-                    return None;
-                };
-                let question = question.clone();
-                slot.state = QuestionState::Taken;
-                let number = slot.number;
-                Some((QuestionId { place, number }, question))
-            })
+            let (place, slot) =
+                places.find(|(_, slot)| matches!(slot.state, QuestionState::Asked(_)))?;
+            let number = slot.number;
+            match core::mem::replace(&mut slot.state, QuestionState::Taken) {
+                QuestionState::Asked(question) => Some((QuestionId { place, number }, question)),
+                _ => None,
+            }
         })
     }
 
