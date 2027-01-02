@@ -8,7 +8,7 @@ use amigo_core::types::{ContactEntry, EpochSecs, IdentityKeys, IdentitySlot, Por
 use amigo_core::{Event, Trust};
 use amigo_proto::{NodeType, PublicKey};
 use amigo_radio::{Duration, Instant};
-use amigo_sim::app::{console_expect, key_of};
+use amigo_sim::app::{App, Event as AppEvent, console_expect, key_of};
 use amigo_sim::core_node::{CoreNode, Said};
 use amigo_sim::{Fault, NodeId, Stock, World, secs};
 use amigo_stock::Version;
@@ -94,6 +94,7 @@ fn outcomes(w: &mut World, node: NodeId) -> Vec<(u32, String)> {
 /// for a short time, and sleeps again.
 struct Sleeper {
     base: NodeId,
+    relay: NodeId,
     node: NodeId,
     key: PublicKey,
     cycles: u32,
@@ -126,6 +127,7 @@ impl Sleeper {
         w.take_sent();
         Self {
             base,
+            relay,
             node,
             key,
             cycles: 0,
@@ -135,19 +137,68 @@ impl Sleeper {
 
     /// One window, and then sleep.
     fn cycle(&mut self, w: &mut World) {
+        self.cycle_with(w, Lost::Nothing);
+    }
+
+    fn cycle_with(&mut self, w: &mut World, lost: Lost) {
         let start = w.now();
+        if lost == Lost::Messages {
+            w.cut_one_way(self.base, self.relay);
+        }
         w.fault(self.node, Fault::Wake);
         self.cycles += 1;
         advertise(w, self.node, 1000 + self.cycles);
         let mut quiet_since = w.now();
+        let mut is_cut = false;
         while w.now().since(quiet_since) < WINDOW {
-            w.run_for(secs(1));
+            w.run_for(Duration::from_millis(100));
+            let mut by_base = w.sent().iter().rev().filter(|sent| sent.node == self.base);
+            if lost == Lost::Answers && !is_cut && by_base.any(|sent| sent.at >= start) {
+                w.cut_one_way(self.relay, self.base);
+                is_cut = true;
+            }
             let last = w.sent().iter().rfind(|sent| sent.node == self.node);
             quiet_since = last.map_or(quiet_since, |sent| sent.at.max(quiet_since));
         }
         w.fault(self.node, Fault::Sleep);
         self.awake.push((start, w.now()));
         w.run_for((start + CYCLE).since(w.now()));
+        w.restore(self.base, self.relay);
+    }
+
+    /// What it was given since the last call.
+    fn got(&self, w: &mut World) -> Vec<Vec<u8>> {
+        let said = CoreNode::said(w, self.node).into_iter();
+        said.filter_map(|(_, said)| match said {
+            Said::Delivered { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+    }
+}
+
+/// What does not arrive in a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lost {
+    Nothing,
+    Messages,
+    /// After the base has heard the node.
+    Answers,
+}
+
+const fn signed(bytes: &[u8]) -> Body<'_> {
+    Body::Signed {
+        port: PORT,
+        bytes,
+        want_reply: false,
+    }
+}
+
+const fn data(bytes: &[u8]) -> Body<'_> {
+    Body::Port {
+        port: PORT,
+        bytes,
+        want_reply: false,
     }
 }
 
@@ -197,8 +248,8 @@ fn held_reaches_node_awake_once_per_cycle() {
     }
 }
 
-/// On links that lose packets, a message waits for the next window. Commands are still carried
-/// out once at most.
+/// On links that lose packets, a message waits for the next window. All arrive in the end, and
+/// each of them once.
 #[test]
 fn held_messages_over_bad_links() {
     let (mut delivered, mut windows) = (0, 0);
@@ -206,7 +257,7 @@ fn held_messages_over_bad_links() {
         let w = &mut World::new(seed);
         let mut sleeper = Sleeper::new(w, 100_000);
         let (base, key) = (sleeper.base, sleeper.key);
-        let mut carried_out = BTreeMap::new();
+        let mut arrived = BTreeMap::new();
         let mut ended = BTreeMap::new();
         for i in 0..4_u8 {
             let token = u32::from(i) * 2;
@@ -222,39 +273,151 @@ fn held_messages_over_bad_links() {
         while ended.len() < 8 {
             sleeper.cycle(w);
             for (_, said) in CoreNode::said(w, sleeper.node) {
-                if let Said::Delivered {
-                    text,
-                    trust: Trust::Signed,
-                    ..
-                } = said
-                {
-                    *carried_out.entry(text).or_insert(0) += 1;
+                if let Said::Delivered { text, trust, .. } = said {
+                    *arrived.entry((text, trust == Trust::Signed)).or_insert(0) += 1;
                 }
             }
             for (token, outcome) in outcomes(w, base) {
                 assert_eq!(ended.insert(token, outcome), None, "two outcomes");
             }
         }
-        assert!(
-            carried_out.values().all(|times| *times == 1),
-            "{carried_out:?}"
-        );
-        // A text may always be tried again. A command that got no answer may not.
-        for (token, outcome) in &ended {
-            let expected: &[_] = match token % 2 {
-                1 => &["Delivered"],
-                _ => &["Delivered", "Failed(NoReply)"],
-            };
-            assert!(expected.contains(&outcome.as_str()), "{ended:?}");
-        }
-        delivered += ended.values().filter(|end| *end == "Delivered").count();
+        assert_eq!(arrived.len(), 8, "{arrived:?}");
+        assert!(arrived.values().all(|times| *times == 1), "{arrived:?}");
+        assert!(ended.values().all(|end| end == "Delivered"), "{ended:?}");
+        delivered += ended.len();
         windows += sleeper.cycles;
         w.finish();
     }
     let result = format!("{delivered} of 40 delivered in {windows} windows");
-    assert!(delivered >= 30, "{result}");
+    assert_eq!(delivered, 40, "{result}");
+    println!("{result}");
     // Or none had to wait for another one, and this tests nothing.
     assert!(windows > 5, "{result}");
+}
+
+/// All answers of one window are lost. In the next one the node knows the message again.
+#[test]
+fn held_message_arrives_once_if_its_answers_are_lost() {
+    for body in [signed(b"open"), data(b"open"), Body::Text(b"open")] {
+        let w = &mut World::new(1);
+        let mut sleeper = Sleeper::new(w, 0);
+        hold(w, sleeper.base, sleeper.key, 1, body);
+        sleeper.cycle_with(w, Lost::Answers);
+        assert_eq!(sleeper.got(w), [b"open"], "{body:?}");
+        assert_eq!(outcomes(w, sleeper.base), [], "{body:?}");
+        sleeper.cycle(w);
+        assert_eq!(sleeper.got(w), [] as [Vec<u8>; 0], "{body:?}");
+        let delivered = [(1, "Delivered".to_owned())];
+        assert_eq!(outcomes(w, sleeper.base), delivered, "{body:?}");
+        w.finish();
+    }
+}
+
+/// A command that is not held goes between two windows of a held one, and has a higher number. The
+/// held one then ends, and never gets a new number. The reason is the same whether it was carried
+/// out in the first window or never arrived, because nobody can tell.
+#[test]
+fn held_command_after_a_later_one() {
+    for (lost, times) in [(Lost::Answers, 1), (Lost::Messages, 0)] {
+        let w = &mut World::new(1);
+        let mut sleeper = Sleeper::new(w, 0);
+        let (base, key) = (sleeper.base, sleeper.key);
+        hold(w, base, key, 1, signed(b"first"));
+        sleeper.cycle_with(w, lost);
+        assert_eq!(sleeper.got(w), vec![b"first".to_vec(); times], "{lost:?}");
+        assert_eq!(outcomes(w, base), []);
+
+        w.fault(sleeper.node, Fault::Wake);
+        send(w, base, key, 2, signed(b"second"), SendOptions::default());
+        w.run_for(secs(60));
+        assert_eq!(sleeper.got(w), [b"second"], "{lost:?}");
+        let ended = outcomes(w, base);
+        assert_eq!(ended[0], (2, "Delivered".to_owned()), "{lost:?}");
+        assert_eq!((ended.len(), ended[1].0), (2, 1), "{lost:?}");
+        assert!(ended[1].1.starts_with("Failed(Stale"), "{ended:?}");
+
+        sleeper.cycle(w);
+        assert_eq!(sleeper.got(w), [] as [Vec<u8>; 0], "{lost:?}");
+        w.finish();
+    }
+}
+
+/// The same with data. It has no number and no signature, so the node says nothing to data that is
+/// older than the last, and the held one ends when its time is up.
+#[test]
+fn held_data_after_later_data() {
+    let w = &mut World::new(1);
+    let mut sleeper = Sleeper::new(w, 0);
+    let (base, key) = (sleeper.base, sleeper.key);
+    hold(w, base, key, 1, data(b"first"));
+    sleeper.cycle_with(w, Lost::Messages);
+    w.fault(sleeper.node, Fault::Wake);
+    send(w, base, key, 2, data(b"second"), SendOptions::default());
+    w.run_for(secs(60));
+    assert_eq!(sleeper.got(w), [b"second"]);
+    assert_eq!(outcomes(w, base), [(2, "Delivered".to_owned())]);
+    sleeper.cycle(w);
+    w.run_for(LIMIT);
+    assert_eq!(sleeper.got(w), [] as [Vec<u8>; 0]);
+    assert_eq!(outcomes(w, base), [(1, "Failed(Expired)".to_owned())]);
+    w.finish();
+}
+
+/// MeshCore's companion never looks whether it has a text already
+/// (`BaseChatMesh.cpp:251`, `companion_radio/MyMesh.cpp:527-531`). It gives every attempt to its
+/// app, and only the time shows that they are one text. The attempt byte is no trouble, also after
+/// the longest text.
+#[test]
+fn held_text_to_sleeping_stock_companion() {
+    let w = &mut World::new(1);
+    let bob = w.add("Bob", (0, 0), Stock::companion(V));
+    let relay = w.add("Relay", (0, 0), Stock::repeater(V));
+    let key = key_of(w, bob);
+    let base = w.add("Base", (0, 0), companion(1, key, NodeType::CHAT));
+    w.only_links(&[(base, relay), (relay, bob)]);
+    w.run_for(secs(60));
+    console_expect(w, relay, "set advert.interval 0", "OK");
+    let app = App::open(w, bob);
+    advertise(w, base, 100);
+    w.run_for(secs(30));
+    outcomes(w, base);
+    app.events(w);
+    let times = |w: &mut World| -> Vec<u32> {
+        let events = app.events(w).into_iter();
+        events
+            .filter_map(|(_, event)| match event {
+                AppEvent::Text { time, text, .. } => {
+                    assert_eq!(text, [b'x'; 160]);
+                    Some(time)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    hold(w, base, key, 1, Body::Text(&[b'x'; 160]));
+    w.take_sent();
+    app.advert(w, true);
+    while w.sent().iter().all(|sent| sent.node != base) {
+        w.run_for(Duration::from_millis(100));
+    }
+    w.cut_one_way(relay, base);
+    w.run_for(secs(100));
+    let first = times(w);
+    assert!(!first.is_empty());
+    assert_eq!(outcomes(w, base), []);
+
+    w.restore(relay, base);
+    w.fault(bob, Fault::Sleep);
+    w.run_for(secs(300));
+    w.fault(bob, Fault::Wake);
+    app.advert(w, true);
+    w.run_for(secs(60));
+    let second = times(w);
+    assert!(!second.is_empty());
+    assert!(first.iter().chain(&second).all(|time| *time == first[0]));
+    assert_eq!(outcomes(w, base), [(1, "Delivered".to_owned())]);
+    w.finish();
 }
 
 /// MeshCore's server refuses a request that is not newer than the last one. The held request is
