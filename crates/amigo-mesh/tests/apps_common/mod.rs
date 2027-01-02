@@ -135,6 +135,18 @@ impl World {
         mesh
     }
 
+    /// A line on the console of a node.
+    pub fn command(&mut self, device: usize, line: &str) {
+        let taken = now_or_never(self.devices[device].console.command(line));
+        taken.expect("the loop takes each line").unwrap();
+    }
+
+    /// What the console has answered.
+    pub fn reply(&mut self, device: usize) -> Option<String> {
+        let reply = now_or_never(self.devices[device].console.next_reply())?;
+        Some(reply.text().into())
+    }
+
     /// Runs an application. Its result is there once it has one.
     pub fn spawn<T: 'static>(
         &mut self,
@@ -182,6 +194,14 @@ impl World {
                 }
             }
         }
+    }
+
+    /// A frame for one node that no node here has sent.
+    pub fn hear(&self, device: usize, bytes: &[u8]) {
+        let frame = Frame::from_bytes(bytes, Db::from_whole(8), Dbm::from_whole(-90)).unwrap();
+        let now = self.executor.time.now();
+        let arrival = Arrival::Frame(frame);
+        self.devices[device].radio.play_at(now + ms(5), arrival);
     }
 
     fn pass_on(&self, from: usize, at: Instant, bytes: &[u8]) {
