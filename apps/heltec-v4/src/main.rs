@@ -29,6 +29,7 @@ use amigo_mesh::start::{
 };
 use amigo_mesh::storage::driver::EspFlash;
 use amigo_mesh::storage::layout::{Layout, Partition, TableEntry};
+use amigo_mesh::storage::record::MAX_ADDRESSES;
 use amigo_mesh::watchdog::AppBeat;
 use amigo_radio::Clock;
 use battery::Battery;
@@ -50,7 +51,7 @@ use esp_println::println;
 use esp_rtos::embassy::{Executor, InterruptExecutor};
 use esp_rtos::thread::{Stack, ThreadSpawner};
 use static_cell::{ConstStaticCell, StaticCell};
-use trial::{Acceptance, NodeFlash, Trial, Verdict};
+use trial::{Acceptance, NodeFlash, RadioBefore, Trial, Verdict};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -73,6 +74,8 @@ const MESH_STACK: usize = 48 * 1024;
 /// The first look at the stacks, when the node has done some of everything, and the later ones.
 const STACKS_FIRST: Duration = Duration::from_secs(5 * 60);
 const STACKS_EVERY: Duration = Duration::from_secs(60 * 60);
+/// For the node to save everything and restart.
+const REFUSE_LIMIT: Duration = Duration::from_secs(30);
 const BATTERY_EVERY: Duration = Duration::from_secs(60);
 
 type FlashOfNode = NodeFlash<EspFlash<'static>>;
@@ -89,10 +92,15 @@ static ACCEPTANCE: Acceptance = Acceptance::new();
 /// Restarts, so that a new image that fails is not kept.
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    after_panic(|| {
+    let addresses = || {
+        let trace = Backtrace::capture();
+        let frames = trace.frames().iter().take(MAX_ADDRESSES);
+        frames.map(|frame| frame.program_counter() as u32).collect()
+    };
+    after_panic(info, &CONFIG, addresses, |addresses| {
         println!("\n{info}");
-        for frame in Backtrace::capture().frames() {
-            println!("  called from {:#x}", frame.program_counter());
+        for address in addresses {
+            println!("  called from {address:#x}");
         }
     })
 }
@@ -159,10 +167,18 @@ async fn run_stacks() {
 }
 
 #[embassy_executor::task]
-async fn run_trial(node: Option<(Mesh, Kv, AppBeat<'static>)>, board: &'static BoardCell) {
-    match trial::run(&ACCEPTANCE, node, EmbassyTime).await {
+async fn run_trial(
+    node: Option<(Mesh, Kv, AppBeat<'static>)>,
+    radio: RadioBefore,
+    board: &'static BoardCell,
+) {
+    match trial::run(&ACCEPTANCE, node, radio, EmbassyTime).await {
         Verdict::Good => board.confirm_image(),
-        Verdict::Undo => panic!("the update has not proved itself, going back"),
+        Verdict::Undo => {
+            board.refuse_image();
+            Timer::after(REFUSE_LIMIT).await;
+            panic!("the node does not restart");
+        }
     }
 }
 
@@ -226,6 +242,7 @@ fn launch(spawner: Spawner, setup: NodeSetup, others: Others) {
     let (port, radio, mesh) = match start(NODE.take(), setup) {
         Ok(Boot::Normal(node)) => {
             let board = node.board();
+            let before = RadioBefore::of(node.report());
             if let Some(battery) = others.battery {
                 spawner.spawn(or_panic(run_battery(battery, board)));
             }
@@ -236,7 +253,11 @@ fn launch(spawner: Spawner, setup: NodeSetup, others: Others) {
             spawner.spawn(or_panic(run_answers(answering)));
             match beat {
                 Some(beat) => {
-                    spawner.spawn(or_panic(run_trial(Some((watching, saved, beat)), board)));
+                    spawner.spawn(or_panic(run_trial(
+                        Some((watching, saved, beat)),
+                        before,
+                        board,
+                    )));
                 }
                 None => watching.can_sleep(None),
             }
@@ -244,7 +265,8 @@ fn launch(spawner: Spawner, setup: NodeSetup, others: Others) {
         }
         Ok(Boot::Safe(node)) => {
             if others.on_trial {
-                spawner.spawn(or_panic(run_trial(None, node.board())));
+                let before = RadioBefore::of(node.report());
+                spawner.spawn(or_panic(run_trial(None, before, node.board())));
             }
             node.split()
         }

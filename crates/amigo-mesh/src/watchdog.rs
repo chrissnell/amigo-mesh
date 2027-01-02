@@ -6,10 +6,15 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use amigo_radio::Duration;
+use amigo_radio::{Duration, Instant};
+
+use crate::crash::Late;
 
 /// Longer than any repair of the radio, change of the flash or calculation with keys.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A part that has not reported for so long is named if the watchdog restarts the chip.
+pub const LATE_AFTER: Duration = Duration::from_secs(10);
 
 /// For printing why a program has failed.
 pub const PANIC_TIMEOUT: Duration = Duration::from_secs(3);
@@ -85,6 +90,7 @@ impl Drop for AppBeat<'_> {
 pub struct Keeper {
     radio: bool,
     mesh: bool,
+    fed: Option<Instant>,
 }
 
 impl Keeper {
@@ -98,12 +104,26 @@ impl Keeper {
 
     /// Whether to feed it now. If so, everybody has to report again.
     #[must_use]
-    pub fn is_due(&mut self, beats: &Beats) -> bool {
+    pub fn is_due(&mut self, now: Instant, beats: &Beats) -> bool {
         if !(self.radio && self.mesh && beats.take()) {
+            self.fed.get_or_insert(now);
             return false;
         }
-        *self = Self::default();
+        *self = Self {
+            fed: Some(now),
+            ..Self::default()
+        };
         true
+    }
+
+    /// Who has not reported for a while.
+    pub fn late(&self, now: Instant) -> Option<Late> {
+        let is_late = self.fed.is_some_and(|fed| now.since(fed) >= LATE_AFTER);
+        is_late.then_some(if self.radio {
+            Late::Application
+        } else {
+            Late::Radio
+        })
     }
 }
 
@@ -130,13 +150,13 @@ mod tests {
         let (beats, mut keeper) = (Beats::new(), Keeper::default());
         for _ in 0..2 {
             keeper.radio_runs();
-            assert!(!keeper.is_due(&beats));
+            assert!(!keeper.is_due(Instant::from_micros(0), &beats));
             keeper.mesh_runs();
-            assert!(keeper.is_due(&beats));
+            assert!(keeper.is_due(Instant::from_micros(0), &beats));
             keeper.mesh_runs();
-            assert!(!keeper.is_due(&beats));
+            assert!(!keeper.is_due(Instant::from_micros(0), &beats));
             keeper.radio_runs();
-            assert!(keeper.is_due(&beats));
+            assert!(keeper.is_due(Instant::from_micros(0), &beats));
         }
     }
 
@@ -146,7 +166,7 @@ mod tests {
         let mut is_due = || {
             keeper.radio_runs();
             keeper.mesh_runs();
-            keeper.is_due(&beats)
+            keeper.is_due(Instant::from_micros(0), &beats)
         };
         let (one, two) = (beats.add().unwrap(), beats.add().unwrap());
         // Adding counts as a report.
@@ -170,5 +190,28 @@ mod tests {
         let [first, ..] = all;
         drop(first);
         assert!(beats.add().is_some());
+    }
+
+    #[test]
+    fn names_who_is_late() {
+        let at = |s: u64| Instant::from_micros(s * 1_000_000);
+        let (beats, mut keeper) = (Beats::new(), Keeper::default());
+        let beat = beats.add().unwrap();
+        keeper.radio_runs();
+        keeper.mesh_runs();
+        assert!(keeper.is_due(at(0), &beats));
+        for (from, radio, late) in [(0, false, Late::Radio), (20, true, Late::Application)] {
+            keeper.mesh_runs();
+            if radio {
+                keeper.radio_runs();
+            }
+            assert!(!keeper.is_due(at(from + 5), &beats));
+            assert_eq!(keeper.late(at(from + 9)), None);
+            assert_eq!(keeper.late(at(from + 10)), Some(late));
+            beat.beat();
+            keeper.radio_runs();
+            assert!(keeper.is_due(at(from + 20), &beats));
+            assert_eq!(keeper.late(at(from + 21)), None);
+        }
     }
 }

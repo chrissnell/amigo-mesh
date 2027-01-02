@@ -9,6 +9,7 @@
 
 use core::future::pending;
 
+use amigo_core::config::StartKind;
 use amigo_core::core::Core;
 use amigo_core::event::{
     Area, BoardState, ChangeError, CommandReply, Delivery, EditDone, Note, Outcome, PersistError,
@@ -17,22 +18,25 @@ use amigo_core::event::{
 use amigo_core::limits::MAX_ACTIONS;
 use amigo_core::settings::UsbLog;
 use amigo_core::{
-    Action, Actions, ContactRow, Counters, EditToken, Event, Link, LocalOrigin, Origin,
+    Action, Actions, ContactRow, Counters, EditToken, EpochSecs, Event, Link, LocalOrigin, Origin,
     PersistToken, QuestionId, ReplySlot, RxSlot, SendToken, ShortBytes, TxSlot, TxToken,
 };
 use amigo_proto::PublicKey;
 use amigo_radio::airtime::time_on_air;
-use amigo_radio::{Access, Dbm, Duration, Frame, Instant, LoraParams};
+use amigo_radio::{Access, Dbm, Duration, Frame, Instant, RadioConfig, RadioState};
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_futures::yield_now;
 use embedded_storage_async::nor_flash::MultiwriteNorFlash;
 use heapless::Deque;
 
+use crate::boot::{HEALTHY_AFTER, MAX_RADIO_REBOOTS, SAFE_MODE_TIME};
+use crate::crash::Trace;
+use crate::history::{Happened, History};
 use crate::radio_task::{HEARTBEAT, Missed, RadioLink, Report as RadioReport, Time, TxResult};
 use crate::start::{BoardCell, ConsoleCell, Kept, Platform, RadioReboots, Raw, StartReport};
 use crate::storage::flash::FlashError;
 use crate::storage::queue::{Flushed, StorageFault};
-use crate::storage::record::{BootRecord, Key, MAX_CONTACT_NAME};
+use crate::storage::record::{Key, MAX_CONTACT_NAME};
 use crate::storage::saver::{Notice, ResetError, ResetForm, Saver, Value};
 use crate::watchdog::{Beats, Keeper};
 
@@ -45,6 +49,8 @@ const FLUSH_LOOK: Duration = Duration::from_millis(20);
 /// Calls for a deadline that has passed, before other work gets a turn.
 const MOST_TICKS: u32 = 16;
 const STATUS_EVERY: Duration = Duration::from_secs(60);
+/// How soon to look again whether the settings can be kept as good ones.
+const LOOK_AGAIN: Duration = Duration::from_secs(60);
 const SUMMARY_EVERY: Duration = Duration::from_secs(5 * 60);
 /// Inputs, before the tasks beside this one get a turn.
 const MOST_INPUTS: u32 = 64;
@@ -66,6 +72,10 @@ pub trait Logic {
     fn record(&self, key: RecordKey) -> RecordRef<'_>;
     /// Those of [`Core::status`].
     fn counters(&self) -> Counters;
+    /// Now, as exactly as the node knows it.
+    fn calendar(&self) -> EpochSecs;
+    /// A change that somebody made from far away is not confirmed yet.
+    fn has_trial(&self) -> bool;
 }
 
 impl Logic for Core<'_> {
@@ -99,6 +109,14 @@ impl Logic for Core<'_> {
 
     fn counters(&self) -> Counters {
         self.status().counters
+    }
+
+    fn calendar(&self) -> EpochSecs {
+        self.status().time.0
+    }
+
+    fn has_trial(&self) -> bool {
+        self.status().trials.iter().any(Option::is_some)
     }
 }
 
@@ -259,6 +277,10 @@ pub enum LogLine<'a> {
     FactoryReset(Result<(), ResetError>),
     Restarting(RebootReason),
     PoweringOff,
+    /// The node has run normally for [`HEALTHY_AFTER`]. So many crashes are forgotten.
+    CrashesForgotten(u8),
+    /// The time in safe mode is over. The node restarts, and tries to start normally.
+    SafeModeEnds,
 }
 
 /// What the loop has to tell the core after the actions of this call.
@@ -268,6 +290,8 @@ enum Later {
     TxBusy(TxToken),
     NotSaved(PersistToken, PersistError),
     Answer(QuestionId, Result<&'static str, ()>),
+    Crash(QuestionId),
+    Events(QuestionId),
 }
 
 #[derive(Clone, Copy)]
@@ -336,12 +360,10 @@ pub struct Parts<'a, L, A, F, T, P, const CONTACTS: usize, const CONTACT_KEYS: u
     pub beats: &'a Beats,
     pub time: T,
     pub platform: P,
-    /// Restarts in a row because of the radio.
-    pub radio_reboots: u8,
+    pub start: StartKind,
     /// False if the node has no keys or no random numbers. Then nothing is ever sent.
     pub may_transmit: bool,
-    /// What storage has as the record of starts.
-    pub starts: BootRecord,
+    pub history: History,
 }
 
 /// Runs the core.
@@ -355,8 +377,8 @@ pub struct MeshTask<'a, L, A, F, T, P, const CONTACTS: usize, const CONTACT_KEYS
     sending: bool,
     /// The same frame, in the core, which keeps it until it gets the result.
     on_air: Option<TxSlot>,
-    /// Of the last settings for the radio.
-    lora: Option<LoraParams>,
+    /// The last settings for the radio.
+    radio: Option<RadioConfig>,
 
     opening: bool,
     /// The first save of the clock mark. Applications wait for it.
@@ -365,6 +387,10 @@ pub struct MeshTask<'a, L, A, F, T, P, const CONTACTS: usize, const CONTACT_KEYS
     pace: Pace,
     keeper: Keeper,
     reboots: RadioReboots,
+    radio_state: RadioState,
+    since: Instant,
+    /// When to copy the settings to the last known good ones. `None` if that is done.
+    good_at: Option<Instant>,
     look_at: Instant,
     board: BoardState,
     board_changed: bool,
@@ -394,14 +420,17 @@ where
     pub fn new(parts: Parts<'a, L, A, F, T, P, CONTACTS, CONTACT_KEYS>) -> Self {
         let now = parts.time.now();
         Self {
-            reboots: RadioReboots::new(parts.radio_reboots),
+            reboots: RadioReboots::new(parts.history.starts.radio_reboots),
+            radio_state: RadioState::Starting,
+            since: now,
+            good_at: Some(now + HEALTHY_AFTER),
             parts,
             out: Actions::new(),
             later: Deque::new(),
             missed: Missed::default(),
             sending: false,
             on_air: None,
-            lora: None,
+            radio: None,
             opening: false,
             clock_mark: None,
             pace: Pace::default(),
@@ -428,6 +457,7 @@ where
         self.tell(Event::Tick);
         self.opening = false;
         self.watch_log_level();
+        self.note_start();
         loop {
             if self.gone {
                 pending::<()>().await;
@@ -537,6 +567,7 @@ where
     /// Handles the most urgent input. False if none waits.
     fn input(&mut self) -> bool {
         if let Some(later) = self.later.pop_front() {
+            let text;
             self.tell(match later {
                 Later::TxFailed(token) => Event::TxFailed(token),
                 Later::TxBusy(token) => Event::ChannelBusy(token),
@@ -545,6 +576,23 @@ where
                     result: Err(error),
                 },
                 Later::Answer(question, text) => Event::Answer { question, text },
+                Later::Crash(question) => {
+                    let crash = self.parts.history.crash.as_ref();
+                    text = crash.map(|crash| crash.line.clone()).unwrap_or_default();
+                    let text = if text.is_empty() { "-none-" } else { &text };
+                    Event::Answer {
+                        question,
+                        text: Ok(text),
+                    }
+                }
+                Later::Events(question) => {
+                    let now = self.parts.logic.calendar();
+                    text = self.parts.history.events.text(now);
+                    Event::Answer {
+                        question,
+                        text: Ok(&text),
+                    }
+                }
             });
             if let Later::NotSaved(token, _) = later {
                 self.open_for_apps(token);
@@ -603,7 +651,13 @@ where
             return true;
         }
         if self.parts.board.take_confirmed() {
+            self.happened(Happened::ImageAccepted);
             self.tell(Event::ImageConfirmed);
+            return true;
+        }
+        if self.parts.board.take_refused() {
+            self.happened(Happened::ImageRefused);
+            self.leave(Way::Restart(RebootReason::ImageCheck), Duration::ZERO);
             return true;
         }
         self.tell_request()
@@ -622,8 +676,8 @@ where
             return;
         };
         let (bytes, now) = (logic.frame(slot), time.now());
-        if let (Some(lora), Some(apps)) = (&self.lora, apps) {
-            apps.sent(bytes, time_on_air(lora, bytes.len()), now);
+        if let (Some(radio), Some(apps)) = (&self.radio, apps) {
+            apps.sent(bytes, time_on_air(&radio.lora, bytes.len()), now);
         }
         if self.log_level == Some(UsbLog::Details) {
             let is_sent = true;
@@ -722,7 +776,7 @@ where
                 ..
             } => self.transmit(token, slot, access),
             Action::Configure { config, .. } => {
-                self.lora = Some(config.lora);
+                self.radio = Some(config);
                 radio.configure(config);
             }
             Action::Persist { token, key, class } => {
@@ -755,7 +809,12 @@ where
                 // The core has lowered its mark, and has asked for the save.
                 SystemRequest::ClockReset => {}
             },
-            Action::Note(note) => self.log(LogLine::Note(note)),
+            Action::Note(note) => {
+                if let Some(what) = Happened::from_note(&note) {
+                    self.happened(what);
+                }
+                self.log(LogLine::Note(note));
+            }
             Action::Ask { question, about } => self.ask(question, about),
             Action::Deliver(slot) => {
                 if let Some(apps) = apps {
@@ -774,6 +833,12 @@ where
             Action::Changed(area) => {
                 if let Some(apps) = apps {
                     apps.changed(area);
+                }
+                if matches!(
+                    area,
+                    Area::Settings | Area::Regions | Area::Channels | Area::Radio
+                ) {
+                    self.good_at = Some(now + HEALTHY_AFTER);
                 }
                 if area == Area::Settings {
                     self.watch_log_level();
@@ -820,9 +885,17 @@ where
                 apps.as_mut()
                     .is_some_and(|apps| apps.set_sensor(question, text))
             }
-            // Crashes and events are not written down yet.
-            Question::FactoryReset | Question::Crash | Question::ClearCrash | Question::Events => {
-                false
+            Question::FactoryReset => false,
+            Question::Crash => return self.add_later(Later::Crash(question)),
+            Question::Events => return self.add_later(Later::Events(question)),
+            Question::ClearCrash => {
+                // The records stay, and are not shown any more.
+                let history = &mut self.parts.history;
+                if let Some(crash) = history.crash.take() {
+                    history.starts.cleared = crash.rev;
+                    self.save_starts();
+                }
+                return self.add_later(Later::Answer(question, Ok("OK")));
             }
         };
         if !is_taken {
@@ -848,14 +921,19 @@ where
                 let Parts {
                     logic,
                     saver,
-                    starts,
+                    history,
                     ..
                 } = &self.parts;
                 match key {
                     Key::Core(record) => saver.supply(key, Value::Core(logic.record(record))),
-                    Key::Boot => saver.supply(key, Value::Boot(starts)),
-                    // Nothing asks for these to be saved yet.
-                    _ => {}
+                    Key::Boot => saver.supply(key, Value::Boot(&history.starts)),
+                    Key::Event(row) => {
+                        if let Some(event) = history.events.row(row) {
+                            saver.supply(key, Value::Event(event));
+                        }
+                    }
+                    // Only saved while the node starts.
+                    Key::Format | Key::Reset | Key::Crash(_) => {}
                 }
             }
             Notice::Reset(result) => {
@@ -890,14 +968,19 @@ where
         if self.parts.radio.take_heartbeat() {
             self.keeper.radio_runs();
         }
-        if self.keeper.is_due(self.parts.beats) {
+        if self.keeper.is_due(now, self.parts.beats) {
             self.parts.platform.feed_watchdog();
         }
+        let late = self.keeper.late(now);
+        let since_power = self.parts.history.since_power;
+        let trace = Trace::of(now, since_power, self.radio_state, late);
+        self.parts.platform.set_trace(trace);
 
         let radio = self.parts.radio.report();
         if self.reboots.repairs(now, radio.repairs()) {
-            self.keep_reboots(None);
+            self.radio_is_healthy();
         }
+        self.look_at_health(now);
 
         let facts = Facts {
             radio,
@@ -965,29 +1048,127 @@ where
         }
     }
 
-    fn watch_radio(&mut self, state: amigo_radio::RadioState) {
+    fn watch_radio(&mut self, state: RadioState) {
         let now = self.parts.time.now();
+        self.radio_state = state;
         if self.reboots.state(now, state) {
-            self.keep_reboots(None);
+            self.radio_is_healthy();
         }
+    }
+
+    fn radio_is_healthy(&mut self) {
+        if self.parts.history.starts.radio_reboots >= MAX_RADIO_REBOOTS {
+            self.happened(Happened::RadioWorks);
+        }
+        self.parts.history.starts.radio_reboots = self.reboots.count();
+        self.save_starts();
     }
 
     fn radio_gave_up(&mut self) {
         let reboot = self.reboots.ask();
         self.log(LogLine::RadioGaveUp { reboot });
         if reboot {
-            self.keep_reboots(None);
+            // The restart waits for this to be saved.
+            self.parts.history.starts.radio_reboots = self.reboots.count();
+            self.save_starts();
             self.leave(Way::Restart(RebootReason::Radio), Duration::ZERO);
         } else {
+            self.happened(Happened::RadioFailed);
             self.parts.radio.refuse_reboot();
         }
     }
 
-    fn keep_reboots(&mut self, planned: Option<RebootReason>) {
-        self.parts.platform.keep(Kept {
-            radio_reboots: self.reboots.count(),
+    // ---- Starts and crashes ----
+
+    fn note_start(&mut self) {
+        let past = self.parts.history.starts.past();
+        match self.parts.start {
+            // For the operator it is no start.
+            StartKind::Wake => {}
+            StartKind::Crash if past.safe_mode => self.happened(Happened::SafeMode(past.crashes)),
+            // It has a record of its own.
+            StartKind::Crash => {}
+            kind => self.happened(Happened::Started(kind)),
+        }
+    }
+
+    /// Forgets crashes when the node runs well, ends safe mode when it is time, and keeps settings
+    /// that have proved themselves.
+    fn look_at_health(&mut self, now: Instant) {
+        let History {
+            starts,
+            storage_failed,
+            ..
+        } = &mut self.parts.history;
+        let ran = now.since(self.since);
+        if starts.safe_mode {
+            let is_over = ran >= SAFE_MODE_TIME && !*storage_failed;
+            if is_over && self.leaving.is_none() && !self.parts.logic.has_trial() {
+                self.log(LogLine::SafeModeEnds);
+                self.happened(Happened::NormalTry);
+                self.leave(Way::Restart(RebootReason::Command), Duration::ZERO);
+            }
+            return;
+        }
+        if *storage_failed {
+            return;
+        }
+        if starts.crashes > 0 && ran >= HEALTHY_AFTER {
+            let crashes = core::mem::take(&mut starts.crashes);
+            self.log(LogLine::CrashesForgotten(crashes));
+            self.save_starts();
+        }
+        if self.good_at.is_some_and(|at| now >= at) {
+            self.good_at = (!self.keep_good_settings(now)).then_some(now + LOOK_AGAIN);
+        }
+    }
+
+    /// Copies what the node has worked with. False if that has to wait.
+    fn keep_good_settings(&self, now: Instant) -> bool {
+        let Parts { logic, saver, .. } = &self.parts;
+        let RecordRef::Settings(settings) = logic.record(RecordKey::Settings) else {
+            return false;
+        };
+        // New values for the radio can wait for a restart, and temporary ones be in use.
+        let is_in_use = settings.radio.frequency.is_none()
+            || self.radio.as_ref().is_some_and(|radio| {
+                settings.radio.frequency == Some(radio.frequency)
+                    && settings.radio.lora == radio.lora
+            });
+        is_in_use
+            && !logic.has_trial()
+            && [RecordKey::Settings, RecordKey::Regions, RecordKey::Channels]
+                .into_iter()
+                .all(|key| saver.request_last_known_good(now, key).is_ok())
+    }
+
+    /// Keeps the record of starts in memory at once, and in flash within seconds.
+    fn save_starts(&mut self) {
+        self.keep(None);
+        self.save_own(Key::Boot);
+    }
+
+    fn keep(&mut self, planned: Option<RebootReason>) {
+        self.parts.platform.keep(Some(Kept {
+            past: self.parts.history.starts.past(),
             planned,
-        });
+            panicked: false,
+        }));
+    }
+
+    fn happened(&mut self, what: Happened) {
+        let time = self.parts.logic.calendar();
+        let row = self.parts.history.events.add(time, what);
+        self.save_own(Key::Event(row));
+    }
+
+    fn save_own(&self, key: Key) {
+        let now = self.parts.time.now();
+        if let Some(class) = key.own_class() {
+            // If there is no room, it is saved with the next change, or not at all. The node can
+            // do without.
+            let _ = self.parts.saver.request_own(now, key, class);
+        }
     }
 
     fn log(&mut self, line: LogLine<'_>) {
@@ -1039,7 +1220,7 @@ where
         match way {
             Way::Restart(reason) => {
                 self.log(LogLine::Restarting(reason));
-                self.keep_reboots(Some(reason));
+                self.keep(Some(reason));
                 self.parts.platform.restart();
             }
             Way::PowerOff => {

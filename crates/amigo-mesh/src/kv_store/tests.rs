@@ -718,6 +718,8 @@ impl Bench {
             radio: RadioState::Starting,
             start: StartKind::PowerOn,
             sleep: None,
+            past: None,
+            crash: None,
         };
         let time = Jumping(Rc::default());
         let started = block_on(saver.start(

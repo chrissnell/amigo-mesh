@@ -14,6 +14,7 @@ use amigo_core::settings::{RelayMode, SettingOf, UsbLog};
 use amigo_core::{IdentityKeys, NodeConfig};
 use amigo_flash_mock::{MockFlash, Operation};
 use amigo_mesh::console::{Console, Input, Log, Output};
+use amigo_mesh::crash::{Area, Trace};
 use amigo_mesh::mesh_task::LogLine;
 use amigo_mesh::rng::ChaCha20Rng;
 use amigo_mesh::start::{Boot, Kept, NoInterface, Platform, ResetCause, Resources, Setup, start};
@@ -143,12 +144,28 @@ impl Platform for Chip {
         self.0.reset_cause()
     }
 
-    fn kept(&self) -> Kept {
+    fn kept(&self) -> Option<Kept> {
         self.0.kept()
     }
 
-    fn keep(&mut self, kept: Kept) {
+    fn keep(&mut self, kept: Option<Kept>) {
         self.0.keep(kept);
+    }
+
+    fn crash(&self) -> Area {
+        self.0.crash()
+    }
+
+    fn forget_crash(&mut self) {
+        self.0.forget_crash();
+    }
+
+    fn trace(&self) -> Option<Trace> {
+        self.0.trace()
+    }
+
+    fn set_trace(&mut self, trace: Trace) {
+        self.0.set_trace(trace);
     }
 
     fn feed_watchdog(&mut self) {

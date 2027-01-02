@@ -833,6 +833,51 @@ fn start_lines() {
     );
 }
 
+#[test]
+fn start_lines_after_crashes() {
+    let mut bench = Bench::new();
+    let mut report = StartReport {
+        kind: StartKind::Crash,
+        storage: Report::default(),
+        left_out: amigo_core::core::LeftOut::default(),
+        random: true,
+        has_keys: true,
+        public_keys: [None; 2],
+    };
+    let mut line = crate::crash::Line::new();
+    line.push_str("panic after 21s at src/app.rs:7").unwrap();
+    report.storage.crash = Some(crate::history::LastCrash { rev: 1, line });
+    report.storage.starts.crashes = 7;
+    report.storage.starts.safe_mode = true;
+    report.storage.contacts_skipped = true;
+    report.storage.last_known_good = true;
+    bench.log.add(bench.time.now(), &LogLine::Started(&report));
+    bench.settle();
+    let start = "@1 0 event=start version=v1.2 build=1_Jan_2027 reason=crash \
+                 crashes_in_a_row=7 radio_restarts_in_a_row=0 safe=yes";
+    assert_eq!(
+        bench.shown(),
+        format!(
+            "{start}\r\n\
+             [0.000] warning: safe mode after 7 crashes: no application runs\r\n\
+             [0.000] warning: the contacts are left out\r\n\
+             [0.000] warning: the last known good settings are in use\r\n\
+             [0.000] warning: crash: panic after 21s at src/app.rs:7\r\n"
+        )
+    );
+
+    // An old crash is not told again at each start.
+    report.kind = StartKind::PowerOn;
+    report.storage.starts = Default::default();
+    (
+        report.storage.contacts_skipped,
+        report.storage.last_known_good,
+    ) = (false, false);
+    bench.log.add(bench.time.now(), &LogLine::Started(&report));
+    bench.settle();
+    assert!(!bench.shown().contains("warning"));
+}
+
 /// No line is cut, and none looks like a reply.
 #[test]
 fn longest_lines_fit() {
