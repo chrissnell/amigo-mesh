@@ -17,6 +17,7 @@ use amigo_core::config::StartKind;
 use amigo_core::core::{Core, LeftOut};
 use amigo_core::event::{BoardState, CommandReply, RebootReason};
 use amigo_core::{BootState, CoreResources, NodeConfig, ReplyText, ShortStr, TxToken};
+use amigo_proto::PublicKey;
 use amigo_radio::{Duration, Instant, Radio, RadioState};
 use embassy_sync::blocking_mutex::Mutex;
 pub use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex as Raw;
@@ -652,6 +653,9 @@ pub struct StartReport {
     pub random: bool,
     /// Without any identity, it sends nothing.
     pub has_keys: bool,
+    /// By [`IdentitySlot`](amigo_core::IdentitySlot): endpoint, relay. Also in safe mode, if the
+    /// keys could be read.
+    pub public_keys: [Option<PublicKey>; 2],
 }
 
 /// A node that is ready to run.
@@ -912,7 +916,11 @@ where
     };
 
     let random = boot.random;
-    let has_keys = boot.keys.iter().any(Option::is_some);
+    let public_keys = boot
+        .keys
+        .each_ref()
+        .map(|keys| keys.as_ref().map(|keys| *keys.public()));
+    let has_keys = public_keys.iter().any(Option::is_some);
     let is_safe = storage.safe_mode || storage.reset_failed;
     let starts = storage.starts;
     let core = new_core(&mut resources.core, boot, rng, time.now());
@@ -922,6 +930,7 @@ where
         left_out: core.left_out(),
         random,
         has_keys,
+        public_keys,
     };
     platform.log(time.now(), LogLine::Started(&report));
 

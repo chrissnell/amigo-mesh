@@ -3,7 +3,7 @@
 mod node_common;
 mod storage_common;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -12,14 +12,15 @@ use amigo_core::event::{
     Area, BoardState, CommandReply, Delivery, Outcome, PersistClass, PersistError, Question,
     RebootReason, RecordKey, RecordRef, SystemRequest,
 };
+use amigo_core::settings::{Rules, Settings, UsbLog};
 use amigo_core::{
     Action, Actions, ClockMark, CoreResources, EpochSecs, Event, Link, LocalOrigin, Origin,
     PersistOwner, PersistToken, QuestionId, ReplySlot, RxSlot, SendToken, TxSlot, TxToken,
 };
 use amigo_flash_mock::{MockFlash, Operation};
 use amigo_mesh::gate::RadioGate;
-use amigo_mesh::mesh_task::{Logic, MeshTask, Parts, RESTART_LIMIT};
-use amigo_mesh::radio_task::{RadioPort, RadioTask};
+use amigo_mesh::mesh_task::{Logic, MOST_WORK, MeshTask, Parts, RESTART_LIMIT, WORK_PAUSE};
+use amigo_mesh::radio_task::{RadioPort, RadioTask, Time};
 use amigo_mesh::start::{
     BoardCell, ConsoleCell, ConsolePort, Kept, LineTooLong, MAX_LINE, REPLY_QUEUE, Raw, ResetCause,
 };
@@ -55,6 +56,7 @@ struct Script {
     deadline: Option<Instant>,
     /// The deadline is still there after a tick.
     always_due: bool,
+    usb_log: Rc<Cell<UsbLog>>,
 }
 
 struct StandIn {
@@ -135,6 +137,11 @@ impl Logic for StandIn {
     }
 
     fn record(&self, key: RecordKey) -> RecordRef<'_> {
+        if key == RecordKey::Settings {
+            let mut settings = Settings::new(Rules::new(&CONFIG, true));
+            settings.usb_log = self.script.borrow().usb_log.get();
+            return RecordRef::Settings(Box::leak(Box::new(settings)));
+        }
         assert_eq!(key, RecordKey::ClockMark);
         RecordRef::ClockMark(ClockMark {
             time: EpochSecs(1_900_000_000),
@@ -234,6 +241,7 @@ impl Bench {
             on_work: Box::new(|_| false),
             deadline: None,
             always_due: false,
+            usb_log: Rc::new(Cell::new(UsbLog::Warnings)),
         }));
         let logic = StandIn {
             script: Rc::clone(&script),
@@ -408,6 +416,8 @@ fn input_waits_at_most_one_work() {
     });
     bench.command("0");
     bench.executor.settle();
+    // There is a pause before the third.
+    bench.executor.advance(WORK_PAUSE);
     assert_eq!(
         bench.take_calls(),
         [
@@ -420,6 +430,129 @@ fn input_waits_at_most_one_work() {
             "Command 3"
         ]
     );
+}
+
+/// Pieces of work with these lengths, over and over.
+fn work_without_end(bench: &Bench, lengths: &'static [u64]) {
+    let clock = bench.executor.time.clock.clone();
+    let mut lengths = lengths.iter().cycle();
+    bench.script.borrow_mut().on_work = Box::new(move |_| {
+        clock.advance(ms(*lengths.next().unwrap()));
+        true
+    });
+}
+
+#[test]
+fn slow_work_leaves_pauses_for_applications() {
+    for lengths in [&[50][..], &[50, 31, 47], &[1], &[99], &[200]] {
+        let mut bench = Bench::ready(ORDINARY, nothing());
+        work_without_end(&bench, lengths);
+        // It has the lowest priority, so it runs only while the loop waits.
+        let gaps = Rc::new(RefCell::new(Vec::new()));
+        let (seen, time) = (Rc::clone(&gaps), bench.executor.time.clone());
+        bench.executor.spawn(async move {
+            loop {
+                let before = time.now();
+                time.wait_until(before + ms(1)).await;
+                seen.borrow_mut().push(time.now().since(before));
+            }
+        });
+        bench.executor.advance(secs(20));
+        let longest = *gaps.borrow().iter().max().unwrap();
+        let last_piece = ms(*lengths.iter().max().unwrap());
+        assert!(
+            longest <= MOST_WORK + last_piece,
+            "{lengths:?}: {longest:?}"
+        );
+        assert!(gaps.borrow().len() > 1000, "{lengths:?}");
+        assert!(!bench.chip.watchdog_bites());
+    }
+}
+
+#[test]
+fn pauses_lose_no_work_and_cost_a_fifth() {
+    for length in [1, 7, 50, 66, 99, 100, 101] {
+        let mut bench = Bench::ready(ORDINARY, nothing());
+        let clock = bench.executor.time.clock.clone();
+        let done = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&done);
+        let mut waiting = 0..200;
+        bench.script.borrow_mut().on_work = Box::new(move |_| {
+            let Some(piece) = waiting.next() else {
+                return false;
+            };
+            clock.advance(ms(length));
+            seen.borrow_mut().push((clock.now(), piece));
+            true
+        });
+        let from = bench.executor.time.now();
+        bench.command("go");
+        bench.executor.advance(secs(60));
+        let done = done.borrow();
+        assert!(done.iter().map(|(_, piece)| *piece).eq(0..200));
+        let took = done.last().unwrap().0.since(from);
+        let work = ms(length * 200);
+        assert!(took > work, "there are pauses");
+        assert!(took <= ms(length * 240), "{length} ms: {took:?}");
+    }
+}
+
+#[test]
+fn all_but_slow_work_goes_on_in_a_pause() {
+    let mut bench = Bench::ready(
+        ORDINARY,
+        Box::new(|event, out, _| {
+            if matches!(event, Event::Command { .. }) {
+                out.push(persist(1, PersistClass::Critical));
+            }
+        }),
+    );
+    work_without_end(&bench, &[50]);
+    bench.command("begin");
+    bench.executor.settle();
+    assert!(bench.take_calls().contains(&"work".into()));
+
+    bench.command("one");
+    bench.radio.play(frame(1));
+    bench.apps.request(Event::TextListeners(true));
+    bench.script.borrow_mut().deadline = Some(bench.executor.time.now() + ms(2));
+    bench.executor.advance(WORK_PAUSE - ms(1));
+    let mut calls = bench.take_calls();
+    calls.sort();
+    assert_eq!(
+        calls,
+        [
+            "Command one",
+            "Persisted",
+            "Received",
+            "TextListeners",
+            "Tick"
+        ]
+    );
+    bench.executor.advance(ms(1));
+    assert_eq!(bench.take_calls()[..2], ["work", "work"]);
+}
+
+#[test]
+fn work_now_and_then_never_waits_for_a_pause() {
+    let mut bench = Bench::ready(ORDINARY, nothing());
+    let clock = bench.executor.time.clock.clone();
+    let wanted = Rc::new(RefCell::new(false));
+    let waits = Rc::clone(&wanted);
+    bench.script.borrow_mut().on_work = Box::new(move |_| {
+        let is_wanted = waits.replace(false);
+        if is_wanted {
+            clock.advance(ms(90));
+        }
+        is_wanted
+    });
+    for _ in 0..20 {
+        *wanted.borrow_mut() = true;
+        bench.command("go");
+        bench.executor.settle();
+        assert_eq!(bench.take_calls(), ["Command go", "work"]);
+        bench.executor.advance(WORK_PAUSE);
+    }
 }
 
 #[test]
@@ -893,6 +1026,113 @@ fn a_name_waits_for_saves_and_frames_and_still_comes() {
     assert_eq!(names(&bench), [r#"name Some("Example")"#]);
     let calls = bench.take_calls();
     assert!(calls.contains(&"Persisted".into()), "{calls:?}");
+}
+
+// ---- Log ----
+
+fn logged(bench: &Bench, kind: &str) -> Vec<String> {
+    let log = &bench.chip.state.borrow().log;
+    let lines = log.iter().filter(|line| line.starts_with(kind));
+    lines.cloned().collect()
+}
+
+/// Each command changes the level to its text, and says that the settings have changed.
+fn sets_the_level(level: &Rc<Cell<UsbLog>>) -> OnEvent {
+    let level = Rc::clone(level);
+    Box::new(move |event, out, _| {
+        if let Event::Command { line, .. } = event {
+            level.set(match *line {
+                "packets" => UsbLog::Packets,
+                "info" => UsbLog::Info,
+                _ => UsbLog::Warnings,
+            });
+            out.push(Action::Changed(Area::Settings));
+        }
+    })
+}
+
+#[test]
+fn the_level_is_logged_at_the_start_and_when_it_changes() {
+    for safe in [false, true] {
+        let mut bench = Bench::new(Like { safe, ..ORDINARY }, nothing());
+        let level = Rc::clone(&bench.script.borrow().usb_log);
+        level.set(UsbLog::Info);
+        bench.script.borrow_mut().on_event = sets_the_level(&level);
+        bench.executor.settle();
+        assert_eq!(logged(&bench, "Level"), ["Level(Info)"]);
+        for line in ["info", "packets", "packets", "warnings"] {
+            bench.command(line);
+            bench.executor.settle();
+        }
+        assert_eq!(
+            logged(&bench, "Level"),
+            ["Level(Info)", "Level(Packets)", "Level(Warnings)"]
+        );
+    }
+}
+
+#[test]
+fn the_status_is_logged_once_a_minute_at_the_highest_level() {
+    let mut bench = Bench::ready(ORDINARY, nothing());
+    let level = Rc::clone(&bench.script.borrow().usb_log);
+    bench.script.borrow_mut().on_event = sets_the_level(&level);
+    bench.board.set_state(BoardState {
+        battery_millivolts: Some(3900),
+        ..BoardState::default()
+    });
+    bench.radio.set_health(Some(Dbm::from_whole(-112)), 0);
+    for line in ["warnings", "info"] {
+        bench.command(line);
+        bench.executor.advance(secs(300));
+        assert!(logged(&bench, "Status").is_empty());
+    }
+
+    bench.command("packets");
+    bench.executor.advance(secs(59));
+    assert!(logged(&bench, "Status").is_empty());
+    bench.executor.advance(secs(2));
+    let lines = logged(&bench, "Status");
+    assert_eq!(lines.len(), 1);
+    for part in [
+        "battery_millivolts: Some(3900)",
+        &format!("noise_floor: {:?}", Some(Dbm::from_whole(-112))),
+        "radio_faults: 0",
+        "storage_fault: None",
+        "records_given_up: 0",
+    ] {
+        assert!(lines[0].contains(part), "{part}: {}", lines[0]);
+    }
+    bench.executor.advance(secs(300));
+    assert!((5..=6).contains(&logged(&bench, "Status").len()));
+
+    bench.command("info");
+    let before = logged(&bench, "Status").len();
+    bench.executor.advance(secs(300));
+    assert_eq!(logged(&bench, "Status").len(), before);
+}
+
+/// Times at which the loop ran while nothing happened.
+fn idle_runs(level: UsbLog) -> usize {
+    let mut bench = Bench::new(ORDINARY, nothing());
+    bench.script.borrow().usb_log.set(level);
+    bench.executor.advance(secs(10));
+    let runs = Rc::new(Cell::new(0));
+    let counter = Rc::clone(&runs);
+    // It is asked for work each time.
+    bench.script.borrow_mut().on_work = Box::new(move |_| {
+        counter.set(counter.get() + 1);
+        false
+    });
+    bench.executor.advance(secs(300));
+    runs.get()
+}
+
+#[test]
+fn the_log_does_not_wake_the_loop() {
+    let runs = idle_runs(UsbLog::Warnings);
+    assert!(runs > 0);
+    assert_eq!(idle_runs(UsbLog::Info), runs);
+    assert_eq!(idle_runs(UsbLog::Packets), runs);
 }
 
 // ---- Console ----
