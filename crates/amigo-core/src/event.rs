@@ -575,6 +575,10 @@ pub enum RebootReason {
 }
 
 /// How a send ended.
+///
+/// Only [`Replied`](Self::Replied) shows that a command was carried out. A signed command can also
+/// be [`Delivered`](Self::Delivered) if the other node accepted it and then lost power before it
+/// did anything: it never carries out the same command again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
 pub enum Outcome {

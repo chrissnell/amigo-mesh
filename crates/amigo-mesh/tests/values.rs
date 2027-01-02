@@ -6,7 +6,9 @@ mod storage_common;
 
 use amigo_flash_mock::{Cut, Fault, MockFlash, Operation};
 use amigo_mesh::handle::{Kv, KvError};
+use amigo_mesh::radio_task::Time;
 use amigo_mesh::storage::saver::ResetForm;
+use amigo_radio::Clock;
 use apps_common::*;
 use node_common::*;
 use storage_common::node::{blank_chip, restart};
@@ -238,4 +240,30 @@ fn a_start_that_finishes_a_factory_reset_erases_all_values() {
         finished += u32::from(is_new);
     }
     assert!(finished > 0);
+}
+
+#[test]
+fn a_factory_reset_erases_all_values() {
+    let (mut world, [kv]) = node(blank_chip(), ["app"]);
+    world.finish(secs(5), async move { kv.set("key", b"1").await.unwrap() });
+    // It saves all the time, also while everything is erased. Without the delay, the clock of this
+    // test would stand still.
+    let time = world.executor.time.clone();
+    let end = world.spawn(async move {
+        for n in 0_u32.. {
+            if kv.set("other", &n.to_le_bytes()).await.is_err() {
+                return n;
+            }
+            time.wait_until(time.now() + ms(1)).await;
+        }
+        0
+    });
+    world.advance(ms(200));
+    world.command(0, "erase confirm");
+    world.advance(secs(20));
+    assert!(world.devices[0].chip.restarted().is_some());
+    let flash = flash(&world);
+    let part = &flash.bytes()[KEY_VALUE.start as usize..KEY_VALUE.end as usize];
+    assert!(part.iter().all(|byte| *byte == 0xFF));
+    assert!(end.borrow().is_some_and(|saves| saves > 0));
 }

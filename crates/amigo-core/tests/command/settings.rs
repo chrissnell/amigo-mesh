@@ -38,6 +38,7 @@ fn with_keys(rules: Rules) -> (Node, String) {
 #[test]
 fn config_page_session() {
     let mut node = Node::new(BOARD);
+    node.compare_with_whole();
     for name in [
         "radio",
         "repeat",

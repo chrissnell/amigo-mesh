@@ -5,15 +5,16 @@ use amigo_core::config::{BoardLimits, EndpointKind, Profile, StartKind};
 use amigo_core::core::Core;
 use amigo_core::event::owned::OwnedEvent;
 use amigo_core::event::{
-    Delivery, Outcome, PersistClass, RecordKey, RecordRef, RecordValue, Sender, StoredRegion,
+    Delivery, Outcome, PersistClass, Question, RecordKey, RecordRef, RecordValue, Sender,
+    StoredRegion, SystemRequest,
 };
 use amigo_core::limits::MAX_ACTIONS;
 use amigo_core::settings::{AccessSettings, RadioValues, Rules as CoreRules};
 use amigo_core::types::{
     ChannelId, ChannelRow, ClientEntry, ClientRow, ClockMark, ContactEntry, ContactRow, EditToken,
-    EpochSecs, IdentityKeys, IdentitySlot, Link as CoreLink, PersistToken, RegionId, RegionMeta,
-    RegionRow, ReplyHandle, SendToken, SignerList, SignerRow, SignerSource, TimeSource, Trust,
-    TxToken,
+    EpochSecs, IdentityKeys, IdentitySlot, Link as CoreLink, PersistToken, QuestionId, RegionId,
+    RegionMeta, RegionRow, ReplyHandle, SendToken, SignerList, SignerRow, SignerSource, TimeSource,
+    Trust, TxToken,
 };
 use amigo_core::{Action, Actions, BootState, CoreResources, Event, NodeConfig, Settings};
 use amigo_proto::PublicKey;
@@ -52,6 +53,7 @@ struct Options {
     signers: SignerList,
     has_clock: bool,
     takes_texts: bool,
+    only_signers_change: bool,
 }
 
 struct Running {
@@ -67,6 +69,7 @@ struct Running {
     may_work: bool,
     /// The processor calculates until then.
     busy_until: Instant,
+    reboot_at: Option<Instant>,
     rules: Option<Rules>,
 }
 
@@ -98,6 +101,13 @@ pub enum Said {
         outcome: String,
     },
     Reply(String),
+    /// Something that only the applications or the board can do. Answer it with
+    /// [`Event::Answer`].
+    Asked {
+        question: QuestionId,
+        /// For [`Question::SetSensor`], the name and the value.
+        about: String,
+    },
     /// How a change ended.
     Edited {
         token: EditToken,
@@ -168,6 +178,12 @@ impl SignedCommands {
         }
     }
 
+    /// By the command that waits for longest. Who has sent it does not show.
+    fn changed(&mut self, out: &mut NodeOut) {
+        let from = self.waiting.first().map(|(key, ..)| *key);
+        self.took_effect(from, out);
+    }
+
     fn took_effect(&mut self, from: Option<PublicKey>, out: &mut NodeOut) {
         /// Saves are counted from 1.
         const NONE: SaveTag = SaveTag(0);
@@ -207,6 +223,7 @@ impl CoreNode {
                 signers: SignerList::EMPTY,
                 has_clock: true,
                 takes_texts: true,
+                only_signers_change: false,
             },
             saved: Vec::new(),
             running: None,
@@ -288,6 +305,15 @@ impl CoreNode {
     #[must_use]
     pub fn no_text_listener(mut self) -> CoreNode {
         self.options.takes_texts = false;
+        self
+    }
+
+    /// Nobody but its signers changes its settings or restarts it by a command, and each command does
+    /// so once at most. Then every change and such a restart counts as a signed command that took
+    /// effect. The applications do not get text commands, so this is the only sign of them.
+    #[must_use]
+    pub fn only_signers_change(mut self) -> CoreNode {
+        self.options.only_signers_change = true;
         self
     }
 
@@ -388,6 +414,7 @@ impl CoreNode {
             last_save: 0,
             may_work: true,
             busy_until: now,
+            reboot_at: None,
             rules: None,
         }
     }
@@ -478,8 +505,10 @@ impl CoreNode {
             saving,
             commands,
             last_save,
+            reboot_at,
             ..
         } = running;
+        let only_signers_change = self.options.only_signers_change;
         // Before the actions, because a change can be the reason for one.
         let rules = rules(core);
         if running.rules.as_ref() != Some(&rules) {
@@ -524,8 +553,14 @@ impl CoreNode {
                     *last_save += 1;
                     let (tag, number) = (SaveTag(*last_save), self.saved.len() as u64);
                     let record = copy(key, core.record(key));
-                    if let Record::Signers(list) = &record {
-                        commands.saving(tag, list);
+                    match &record {
+                        Record::Signers(list) => commands.saving(tag, list),
+                        Record::Settings(_) | Record::Access(_) | Record::Regions(..)
+                            if only_signers_change =>
+                        {
+                            commands.changed(out);
+                        }
+                        _ => {}
                     }
                     self.saved.push(record);
                     out.save(tag, &format!("{key:?}"), number.to_le_bytes().to_vec());
@@ -552,7 +587,20 @@ impl CoreNode {
                     say(&Said::Edited { token, result }, out);
                 }
                 Action::Changed(_) | Action::Note(_) => out.say(format!("{action:?}")),
-                Action::System(_) | Action::Ask { .. } => {
+                Action::System(SystemRequest::Reboot { after, .. }) => {
+                    if only_signers_change {
+                        commands.changed(out);
+                    }
+                    *reboot_at = Some(now + after);
+                }
+                Action::Ask { question, about } => {
+                    let about = match about {
+                        Question::SetSensor(slot) => core.reply(slot).text.to_owned(),
+                        about => format!("{about:?}"),
+                    };
+                    say(&Said::Asked { question, about }, out);
+                }
+                Action::System(_) => {
                     panic!("the simulated node cannot do this yet: {action:?}")
                 }
             }
@@ -641,14 +689,14 @@ fn sender_key(sender: Sender<'_>) -> Option<PublicKey> {
 }
 
 /// What tells this message from others of the same sender. Answers to a search have no sender and no
-/// time, and often no name.
+/// time, and often no name. Two questions can have the same answer.
 fn delivery_id(delivery: &Delivery<'_>, tag: u32, contents: &[u8]) -> Vec<u8> {
     use amigo_core::event::DeliveryBody as Body;
     let time = delivery.sent_at.map_or(0, |time| time.0).to_le_bytes();
     let tag = tag.to_le_bytes();
     match &delivery.body {
         Body::Discovered { key, .. } => [&time, &tag, &key.0[..]].concat(),
-        Body::Trace { .. } => [&time, &tag, contents].concat(),
+        Body::Trace { .. } | Body::Response { .. } => [&time, &tag, contents].concat(),
         _ => [&time, contents].concat(),
     }
 }
@@ -866,6 +914,9 @@ impl SimNode for CoreNode {
             self.sent(now, Link::Radio, Sent::Failed, None, out);
         }
         let running = self.running.as_mut().expect("it has started");
+        if running.reboot_at.take_if(|at| *at <= now).is_some() {
+            out.reboot();
+        }
         if running.busy_until <= now {
             if running.core.next_deadline().is_some_and(|due| due <= now) {
                 self.handle(now, Event::Tick, out);
@@ -889,7 +940,7 @@ impl SimNode for CoreNode {
             .into_iter()
             .chain(running.may_work.then_some(start))
             .map(|due| due.max(running.busy_until));
-        results.chain(core).min()
+        results.chain(core).chain(running.reboot_at).min()
     }
 
     fn on_app(&mut self, now: Instant, bytes: &[u8], out: &mut NodeOut) {

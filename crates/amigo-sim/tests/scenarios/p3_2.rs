@@ -13,7 +13,7 @@ use amigo_proto::{NodeType, Packet, PayloadType, PublicKey};
 use amigo_radio::{Dbm, Duration, Instant};
 use amigo_sim::app::{Event, console_expect, key_of};
 use amigo_sim::core_node::{CoreNode, Said};
-use amigo_sim::{App, Check, NodeId, Stock, World, millis, secs};
+use amigo_sim::{App, NodeId, Stock, World, millis, secs};
 use amigo_stock::Version;
 use sha2::{Digest, Sha256};
 
@@ -29,10 +29,12 @@ enum Kind {
 }
 
 /// Who writes, and who receives.
-///
-/// Ours does not receive yet: it does not hand texts to applications so far, and it confirms only what it
-/// has handed over.
-const ENDS: &[[Kind; 2]] = &[[Kind::Stock, Kind::Stock], [Kind::Ours, Kind::Stock]];
+const ENDS: &[[Kind; 2]] = &[
+    [Kind::Stock, Kind::Stock],
+    [Kind::Ours, Kind::Stock],
+    [Kind::Stock, Kind::Ours],
+    [Kind::Ours, Kind::Ours],
+];
 
 struct Person {
     node: NodeId,
@@ -249,6 +251,7 @@ impl Mail {
             }
             Said::Reply(text) => panic!("{text}"),
             Said::Edited { .. } => panic!("nothing was changed"),
+            Said::Asked { .. } => panic!("nobody has asked for anything"),
         }
     }
 
@@ -586,10 +589,6 @@ fn login_to_stock_room() {
     let contact = ContactEntry::new(room_key, NodeType::ROOM, EpochSecs(0));
     let node = w.add("P0", (0, 0), companion(1).contact(contact));
     w.only_links(&[(room, node)]);
-    w.switch_off(
-        Check::K3,
-        "what the node delivers has no contents yet, so two answers look the same",
-    );
     w.run_for(secs(60));
     for flood in [true, false] {
         w.take_sent();
