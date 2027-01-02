@@ -517,7 +517,7 @@ impl CoreNode {
                 Action::Deliver(slot) => {
                     let delivery = core.delivery(slot);
                     commands.delivered(&delivery, out);
-                    let said = delivered(&delivery, out);
+                    let said = delivered(&delivery, core.delivery_tag(slot), out);
                     say(&said, out);
                 }
                 Action::Persist { token, key, class } => {
@@ -533,7 +533,7 @@ impl CoreNode {
                 }
                 Action::Outcome { token, outcome } => {
                     if let Outcome::Replied(slot) = outcome {
-                        let said = delivered(&core.delivery(slot), out);
+                        let said = delivered(&core.delivery(slot), core.delivery_tag(slot), out);
                         say(&said, out);
                     }
                     let outcome = match outcome {
@@ -640,7 +640,20 @@ fn sender_key(sender: Sender<'_>) -> Option<PublicKey> {
     }
 }
 
-fn delivered(delivery: &Delivery<'_>, out: &mut NodeOut) -> Said {
+/// What tells this message from others of the same sender. Answers to a search have no sender and no
+/// time, and often no name.
+fn delivery_id(delivery: &Delivery<'_>, tag: u32, contents: &[u8]) -> Vec<u8> {
+    use amigo_core::event::DeliveryBody as Body;
+    let time = delivery.sent_at.map_or(0, |time| time.0).to_le_bytes();
+    let tag = tag.to_le_bytes();
+    match &delivery.body {
+        Body::Discovered { key, .. } => [&time, &tag, &key.0[..]].concat(),
+        Body::Trace { .. } => [&time, &tag, contents].concat(),
+        _ => [&time, contents].concat(),
+    }
+}
+
+fn delivered(delivery: &Delivery<'_>, tag: u32, out: &mut NodeOut) -> Said {
     use amigo_core::event::DeliveryBody as Body;
     let from = sender_key(delivery.from);
     let text = match delivery.body {
@@ -657,7 +670,7 @@ fn delivered(delivery: &Delivery<'_>, out: &mut NodeOut) -> Said {
         Sender::Claimed(name) => name.to_vec(),
         _ => from.map_or(Vec::new(), |key| key.0.to_vec()),
     };
-    let id = [&sent_at.unwrap_or(0).to_le_bytes(), text].concat();
+    let id = delivery_id(delivery, tag, text);
     out.delivered(&format!("{:?}", delivery.identity), &name, &id);
     Said::Delivered {
         to: delivery.identity,
@@ -1123,6 +1136,52 @@ mod tests {
         assert_eq!(recording.first_difference(&again), None);
         let other = recording.replay(&mut CoreNode::repeater());
         assert!(recording.first_difference(&other).is_some());
+    }
+
+    /// Gives the same messages to an application and returns whether K3 takes one for a repeat.
+    fn repeats(messages: &[(Delivery<'_>, u32)]) -> bool {
+        struct Tells(Vec<Vec<u8>>);
+        impl SimNode for Tells {
+            fn boot(&mut self, _: Instant, _: &Boot<'_>, out: &mut NodeOut) {
+                for id in &self.0 {
+                    out.delivered("Endpoint", &[], id);
+                }
+            }
+            fn on_radio(&mut self, _: Instant, _: Link, _: AirEvent<'_>, _: &mut NodeOut) {}
+            fn run(&mut self, _: Instant, _: &mut NodeOut) {}
+            fn next_wake(&self) -> Option<Instant> {
+                None
+            }
+            fn cannot_report(&self) -> &'static [Check] {
+                &[Check::K1, Check::K4, Check::K5, Check::K8, Check::K10]
+            }
+        }
+        let ids = messages
+            .iter()
+            .map(|(one, tag)| delivery_id(one, *tag, b""));
+        let w = &mut World::new(8);
+        w.add(NODE, (0, 0), Tells(ids.collect()));
+        w.run_for(secs(1));
+        let found = w.end();
+        assert!(found.iter().all(|one| one.check == Check::K3), "{found:?}");
+        !found.is_empty()
+    }
+
+    #[test]
+    fn answers_of_two_nodes_to_a_search_are_no_repeat() {
+        let answer = |key| Delivery {
+            body: amigo_core::event::DeliveryBody::Discovered {
+                node_type: NodeType::REPEATER,
+                key: PublicKey([key; 32]),
+                name: b"",
+                position: None,
+                their_snr: None,
+            },
+            ..Delivery::EMPTY
+        };
+        assert!(!repeats(&[(answer(1), 7), (answer(2), 7)]));
+        assert!(!repeats(&[(answer(1), 7), (answer(1), 8)]), "two searches");
+        assert!(repeats(&[(answer(1), 7), (answer(1), 7)]));
     }
 
     fn signers(node: &CoreNode) -> Vec<PublicKey> {

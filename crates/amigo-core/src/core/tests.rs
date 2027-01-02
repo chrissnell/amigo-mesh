@@ -694,7 +694,7 @@ fn delivered_message_is_gone_after_the_next_call() {
         channel: None,
         kind: InboxKind::Raw,
         sent_at: None,
-        tag: 0,
+        tag: 7,
         snr: Db(0),
         rssi: Dbm(0),
         hops: 0,
@@ -714,7 +714,9 @@ fn delivered_message_is_gone_after_the_next_call() {
         (delivered, saving.unwrap())
     });
     assert!(node.core.inbox.get(delivered).is_some());
+    assert_eq!(node.core.delivery_tag(delivered), 7);
     node.handle(Event::Tick);
+    assert_eq!(node.core.delivery_tag(delivered), 0);
     assert!(node.core.inbox.get(delivered).is_none());
     assert!(node.core.inbox.get(saving).is_some());
     assert_eq!(node.core.delivery(delivered), Delivery::EMPTY);

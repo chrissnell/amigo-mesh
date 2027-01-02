@@ -575,6 +575,11 @@ impl<'r> Core<'r> {
         })
     }
 
+    /// The tag of the request, response, trace or search that this message belongs to, or 0.
+    pub fn delivery_tag(&self, slot: RxSlot) -> u32 {
+        self.inbox.get(slot).map_or(0, |row| row.tag)
+    }
+
     /// The text of an [`Action::CommandReply`].
     pub fn reply(&self, slot: ReplySlot) -> CommandReply<'_> {
         let text = self.replies.get(slot);
