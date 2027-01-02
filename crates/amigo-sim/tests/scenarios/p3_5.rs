@@ -3,17 +3,18 @@
 use std::collections::BTreeSet;
 
 use amigo_core::config::Profile;
+use amigo_core::event::{Body, Destination, SendOptions, SendRequest};
 use amigo_core::settings::{AutoAdd, RelayMode};
 use amigo_core::types::{
-    ContactEntry, ContactFlags, ContactRow, EpochSecs, IdentityKeys, IdentitySlot,
+    ContactEntry, ContactFlags, ContactRow, EpochSecs, IdentityKeys, IdentitySlot, SendToken,
 };
 use amigo_proto::{
     Advert, AdvertData, DiscoverRequest, DiscoverResponse, DiscoveredKey, NodeType, Packet,
-    PathHashSize, PathRef, PayloadType, PublicKey, Route, Signature, hash_input,
+    PathHashSize, PathRef, PayloadType, PublicKey, Route, Signature, TraceHashSize, hash_input,
 };
 use amigo_radio::{Access, Db, Dbm, Duration, Hertz, Instant, LoraParams, RadioConfig};
 use amigo_sim::app::{Event, console, key_of};
-use amigo_sim::core_node::CoreNode;
+use amigo_sim::core_node::{CoreNode, Said};
 use amigo_sim::node::{AirEvent, Boot, Link, NodeOut, SimNode, TxResult, TxTag};
 use amigo_sim::{App, Channel, Check, NodeId, Stock, World, millis, secs};
 use amigo_stock::Version;
@@ -236,28 +237,68 @@ fn is_trace(frame: &[u8]) -> bool {
     Packet::parse(frame).unwrap().payload_type == PayloadType::Trace
 }
 
+/// Two relays in a line, with a different signal at each hop there and back.
+struct TraceLine {
+    relays: Vec<NodeId>,
+    hops: [(NodeId, NodeId, i16); 4],
+}
+
+impl TraceLine {
+    fn new(w: &mut World, mix: &str, end: NodeId) -> TraceLine {
+        let relays = add_relays(w, mix, 2);
+        w.only_links(&[(end, relays[0]), (relays[0], relays[1])]);
+        // Different also if the nodes do not send with the same power.
+        let hops = [
+            (end, relays[0], 133),
+            (relays[0], relays[1], 135),
+            (relays[1], relays[0], 137),
+            (relays[0], end, 139),
+        ];
+        for (from, to, loss) in hops {
+            w.loss_one_way(from, to, Db::from_whole(loss));
+        }
+        TraceLine { relays, hops }
+    }
+
+    /// Over the first relay to the second one and back over the first.
+    fn route(&self, w: &mut World, mix: &str) -> [u8; 3] {
+        [0, 1, 0].map(|i| relay_key(w, mix, i, self.relays[i]).0[0])
+    }
+
+    /// Checks who has sent the trace, and returns the signal at each hop and that of the last one.
+    fn signals(&self, w: &World) -> Vec<u8> {
+        let sent: Vec<_> = w
+            .sent()
+            .iter()
+            .filter(|sent| is_trace(&sent.frame))
+            .collect();
+        assert!(
+            sent.iter()
+                .map(|sent| sent.node)
+                .eq(self.hops.map(|hop| hop.0))
+        );
+        let snrs = self.hops.iter().zip(sent).map(|((.., loss), sent)| {
+            let config = sent.config.unwrap();
+            let noise = Channel::default().noise_floor(config.lora.bandwidth);
+            (config.power - Db::from_whole(*loss) - noise).0 as u8
+        });
+        let snrs: Vec<u8> = snrs.collect();
+        let different: BTreeSet<_> = snrs.iter().collect();
+        assert_eq!(different.len(), 4, "{snrs:?}");
+        snrs
+    }
+}
+
 /// A companion traces over two relays and back over the first.
 #[test]
 fn trace_there_and_back() {
     for mix in MIXES {
         let w = &mut World::new(5);
-        let relays = add_relays(w, mix, 2);
         let alice = w.add("Alice", (0, 0), Stock::companion(Version::Current));
-        w.only_links(&[(alice, relays[0]), (relays[0], relays[1])]);
-        // A different signal at each hop, whichever of the nodes has the stronger transmitter.
-        let hops = [
-            (alice, relays[0], 133),
-            (relays[0], relays[1], 135),
-            (relays[1], relays[0], 137),
-            (relays[0], alice, 139),
-        ];
-        for (from, to, loss) in hops {
-            w.loss_one_way(from, to, Db::from_whole(loss));
-        }
+        let line = TraceLine::new(w, mix, alice);
         let app = App::open(w, alice);
         w.run_for(secs(40));
-        let keys = [0, 1].map(|i| relay_key(w, mix, i, relays[i]));
-        let route = [keys[0].0[0], keys[1].0[0], keys[0].0[0]];
+        let route = line.route(w, mix);
         app.events(w);
         w.take_sent();
         app.trace(w, 7, &route);
@@ -274,22 +315,113 @@ fn trace_there_and_back() {
         };
         assert_eq!(trace[1..11], [3, 0, 7, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(trace[11..14], route);
+        assert_eq!(trace[14..], line.signals(w), "{mix}");
+        w.finish();
+    }
+}
 
-        let sent: Vec<_> = w
-            .sent()
-            .iter()
-            .filter(|sent| is_trace(&sent.frame))
-            .collect();
-        assert!(sent.iter().map(|sent| sent.node).eq(hops.map(|hop| hop.0)));
-        let snrs = hops.iter().zip(sent).map(|((.., loss), sent)| {
-            let config = sent.config.unwrap();
-            let noise = Channel::default().noise_floor(config.lora.bandwidth);
-            (config.power - Db::from_whole(*loss) - noise).0 as u8
-        });
-        let snrs: Vec<u8> = snrs.collect();
-        let different: BTreeSet<_> = snrs.iter().collect();
-        assert_eq!(different.len(), 4, "{snrs:?}");
-        assert_eq!(trace[14..], snrs, "{mix}");
+// ---- Ours ask ----
+
+fn ask(w: &mut World, node: NodeId, token: u32, from: IdentitySlot, body: Body<'_>) {
+    let request = SendRequest {
+        token: SendToken(token),
+        from,
+        to: Destination::Neighbours,
+        body,
+        options: SendOptions::default(),
+    };
+    CoreNode::give(w, node, amigo_core::Event::Send(request));
+}
+
+/// What one of ours got for an application: who got it, and the outcomes.
+fn results(w: &mut World, node: NodeId) -> (Vec<Said>, Vec<(u32, String)>) {
+    let (mut delivered, mut ended) = (Vec::new(), Vec::new());
+    for (_, said) in CoreNode::said(w, node) {
+        match said {
+            Said::Delivered { .. } => delivered.push(said),
+            Said::Ended { token, outcome } => ended.push((token.0, outcome)),
+            _ => {}
+        }
+    }
+    (delivered, ended)
+}
+
+/// The keys in the answers to searches that were on air, and who sent them.
+fn answers_sent(w: &World) -> Vec<(NodeId, DiscoveredKey)> {
+    let answer = |frame: &[u8]| {
+        let packet = Packet::parse(frame).unwrap();
+        let is_control = packet.payload_type == PayloadType::Control;
+        let answer = is_control.then(|| DiscoverResponse::parse(packet.payload));
+        answer?.ok().map(|answer| answer.key)
+    };
+    let sent = w.sent().iter();
+    sent.filter_map(|sent| Some((sent.node, answer(&sent.frame)?)))
+        .collect()
+}
+
+/// Both identities of ours search for repeaters. Only the repeater answers, not the sensor.
+#[test]
+fn our_search() {
+    for mix in [MIXES[0], MIXES[2]] {
+        for from in [IdentitySlot::Endpoint, IdentitySlot::Relay] {
+            let w = &mut World::new(7);
+            let hill = add_relays(w, mix, 1)[0];
+            let sensor = match is_ours(mix, 0) {
+                true => w.add("Shed", (0, 0), CoreNode::new(Profile::Sensor)),
+                false => w.add("Shed", (0, 0), Stock::sensor(Version::Current)),
+            };
+            let ours = CoreNode::combined().settings(|s| {
+                s.relay = RelayMode::On;
+                s.auto_add = AutoAdd::ALL;
+            });
+            let ours = w.add("Ours", (0, 0), ours);
+            w.only_links(&[(ours, hill), (ours, sensor)]);
+            w.run_for(secs(40));
+            results(w, ours);
+            w.take_sent();
+
+            let types = 1 << NodeType::REPEATER.bits();
+            ask(w, ours, 1, from, Body::Discover { types });
+            w.run_for(secs(20));
+            let key = relay_key(w, mix, 0, hill);
+            assert_eq!(answers_sent(w), [(hill, DiscoveredKey::Full(key))]);
+            let (delivered, ended) = results(w, ours);
+            assert_eq!(delivered.len(), 1, "{mix} {from:?}");
+            assert_eq!(ended, [(1, "Sent".to_owned())]);
+            w.finish();
+        }
+    }
+}
+
+/// Our trace comes back over two relays. One to a relay that is not there ends without an answer.
+#[test]
+fn our_trace() {
+    for mix in MIXES {
+        let w = &mut World::new(8);
+        let ours = w.add("Ours", (0, 0), CoreNode::companion());
+        let line = TraceLine::new(w, mix, ours);
+        w.run_for(secs(40));
+        let route = line.route(w, mix);
+        results(w, ours);
+        w.take_sent();
+        let hash_size = TraceHashSize::One;
+        let trace = |route| Body::Trace { route, hash_size };
+        ask(w, ours, 1, IdentitySlot::Endpoint, trace(&route));
+        w.run_for(secs(20));
+
+        let signals = line.signals(w);
+        let last = w.sent().iter().rfind(|sent| is_trace(&sent.frame)).unwrap();
+        let on_air = Packet::parse(&last.frame).unwrap();
+        assert_eq!(on_air.trace_snrs(), Some(&signals[..3]), "{mix}");
+        let (delivered, ended) = results(w, ours);
+        assert_eq!(delivered.len(), 1, "{mix}");
+        assert_eq!(ended, [(1, "Replied".to_owned())]);
+
+        let nobody = (1..=u8::MAX).find(|hash| !route.contains(hash)).unwrap();
+        ask(w, ours, 2, IdentitySlot::Endpoint, trace(&[nobody]));
+        w.run_for(secs(20));
+        let nothing = (vec![], vec![(2, "Failed(NoReply)".to_owned())]);
+        assert_eq!(results(w, ours), nothing, "{mix}");
         w.finish();
     }
 }
