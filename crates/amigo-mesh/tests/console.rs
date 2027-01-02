@@ -40,6 +40,7 @@ struct HostState {
     packet: Vec<u8>,
     is_sent: bool,
     shown: Vec<u8>,
+    flushes: u32,
     is_stalled: bool,
     wakers: Vec<Waker>,
 }
@@ -122,6 +123,8 @@ impl Output for Host {
 
     async fn flush(&mut self) {
         self.when(|host| {
+            host.flushes += 1;
+            assert!(host.flushes < 100_000, "the console goes round for ever");
             host.is_sent |= !host.packet.is_empty();
             host.take_packet();
             host.packet.is_empty().then_some(())

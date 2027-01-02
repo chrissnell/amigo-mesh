@@ -104,6 +104,7 @@ struct HostState {
     packet: Vec<u8>,
     is_sent: bool,
     shown: Vec<u8>,
+    flushes: u32,
     reads: bool,
     wakers: Vec<Waker>,
 }
@@ -174,6 +175,8 @@ impl Output for Host {
 
     async fn flush(&mut self) {
         self.when(|host| {
+            host.flushes += 1;
+            assert!(host.flushes < 100_000, "the console goes round for ever");
             host.is_sent |= !host.packet.is_empty();
             host.take_packet();
             host.packet.is_empty().then_some(())
@@ -200,6 +203,7 @@ impl Bench {
             packet: Vec::new(),
             is_sent: false,
             shown: Vec::new(),
+            flushes: 0,
             reads: true,
             wakers: Vec::new(),
         })));
@@ -463,6 +467,21 @@ fn a_frame_behind_a_command() {
     assert_eq!(bench.command().as_deref(), Some("ver"));
     bench.advance(REPLY_PAUSE);
     bench.advance(ms(50));
+    bench.send("\rreboot\r");
+    bench.advance(ms(200));
+    assert_eq!(bench.command(), None);
+}
+
+/// The pause before the log ends in the middle of a frame.
+#[test]
+fn another_timer_ends_no_frame() {
+    let mut bench = Bench::new();
+    bench.send("ver\r");
+    bench.command();
+    bench.reply("1");
+    bench.advance(ms(450));
+    bench.send(b"\xf8ab");
+    bench.advance(ms(60));
     bench.send("\rreboot\r");
     bench.advance(ms(200));
     assert_eq!(bench.command(), None);
