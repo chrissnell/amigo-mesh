@@ -427,3 +427,6 @@ async fn when<R>(is_wanted: bool, work: impl Future<Output = R>) -> R {
         pending().await
     }
 }
+
+#[cfg(test)]
+mod tests;
