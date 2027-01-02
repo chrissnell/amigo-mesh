@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io;
 
 use rustix::fs::{Mode, OFlags, open as open_file};
-use rustix::termios::{OptionalActions, isatty, tcgetattr, tcsetattr};
+use rustix::termios::{ControlModes, OptionalActions, isatty, tcgetattr, tcsetattr};
 
 /// Whether it is a port, and the file.
 ///
@@ -18,6 +18,9 @@ pub fn open(path: &str) -> io::Result<(bool, File)> {
     if is_port {
         let mut settings = tcgetattr(&file)?;
         settings.make_raw();
+        // Leaves the control lines alone when the port is closed: they can restart the chip.
+        settings.control_modes |= ControlModes::CLOCAL;
+        settings.control_modes -= ControlModes::HUPCL;
         tcsetattr(&file, OptionalActions::Now, &settings)?;
     }
     Ok((is_port, File::from(file)))
