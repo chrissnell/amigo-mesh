@@ -414,42 +414,71 @@ fn restarted_once(w: &mut World, node: NodeId, admin: NodeId, attacker: NodeId) 
     assert_eq!(starts(w, node), 2);
 }
 
+/// A node with a relay identity, and a companion of MeshCore that has logged in there.
+fn stock_admin(w: &mut World, ours: CoreNode) -> (App, NodeId, PublicKey) {
+    let admin = w.add("Admin", (0, 0), Stock::companion(V));
+    let receiver = ours.settings(|s| {
+        s.relay = RelayMode::On;
+        s.access.stock_admin = true;
+        for passwords in &mut s.access.passwords {
+            passwords.admin = StoredPassword::new("secret");
+        }
+    });
+    let receiver = w.add("Receiver", (0, 0), receiver);
+    w.run_for(secs(60));
+    let key = w.node::<CoreNode>(receiver).public_key(IdentitySlot::Relay);
+    let app = App::open(w, admin);
+    add_contact(w, app, &key, NodeType::REPEATER);
+    app.log_in(w, &key, "secret");
+    w.run_for(secs(20));
+    app.events(w);
+    (app, receiver, key)
+}
+
+fn command_replies(w: &mut World, app: App) -> Vec<String> {
+    let events = app.events(w).into_iter();
+    let replies = events.filter_map(|(_, event)| match event {
+        Event::Text { kind: 1, text, .. } => Some(String::from_utf8(text).unwrap()),
+        _ => None,
+    });
+    replies.collect()
+}
+
+/// The reply waits for the save.
+#[test]
+fn late_reply_to_a_stock_admin() {
+    for ours in [CoreNode::repeater(), CoreNode::combined()] {
+        let w = &mut World::new(1);
+        let (app, _, key) = stock_admin(w, ours);
+        w.save_time(secs(7));
+        app.command(w, &key, "set name Peak");
+        w.run_for(secs(6));
+        assert!(command_replies(w, app).is_empty());
+        w.run_for(secs(20));
+        assert_eq!(command_replies(w, app), ["OK"]);
+        app.command(w, &key, "get name");
+        w.run_for(secs(20));
+        assert_eq!(command_replies(w, app), ["> Peak"]);
+        w.finish();
+    }
+}
+
 #[test]
 fn stock_admin_restarts_a_node() {
     for ours in [CoreNode::repeater(), CoreNode::combined()] {
         let w = &mut World::new(1);
         w.record("Receiver");
-        let admin = w.add("Admin", (0, 0), Stock::companion(V));
-        let receiver = ours.settings(|s| {
-            s.relay = RelayMode::On;
-            s.access.stock_admin = true;
-            for passwords in &mut s.access.passwords {
-                passwords.admin = StoredPassword::new("secret");
-            }
-        });
-        let receiver = w.add("Receiver", (0, 0), receiver);
+        let (app, receiver, key) = stock_admin(w, ours);
         let attacker = w.add("Attacker", (0, 0), Raw(0));
-        w.run_for(secs(60));
-        let key = w.node::<CoreNode>(receiver).public_key(IdentitySlot::Relay);
-        let app = App::open(w, admin);
-        add_contact(w, app, &key, NodeType::REPEATER);
-        app.log_in(w, &key, "secret");
-        w.run_for(secs(20));
-        app.command(w, &key, "get name");
-        w.run_for(secs(20));
-        let replies = app.events(w).into_iter();
-        let replies = replies.filter(|(_, event)| matches!(event, Event::Text { kind: 1, .. }));
-        assert_eq!(replies.count(), 1);
         w.take_sent();
         // Like MeshCore's, it says nothing to this.
         app.command(w, &key, "reboot");
         w.run_for(secs(2));
         assert_eq!(starts(w, receiver), 1);
-        restarted_once(w, receiver, admin, attacker);
+        restarted_once(w, receiver, app.node(), attacker);
         app.command(w, &key, "get name");
         w.run_for(secs(20));
-        let mut events = app.events(w).into_iter();
-        assert!(events.any(|(_, event)| matches!(event, Event::Text { kind: 1, .. })));
+        assert_eq!(command_replies(w, app).len(), 1);
         w.finish();
     }
 }
