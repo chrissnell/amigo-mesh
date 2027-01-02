@@ -15,11 +15,12 @@ use amigo_core::event::{
     Question, RebootReason, RecordKey, RecordRef, SystemRequest,
 };
 use amigo_core::limits::MAX_ACTIONS;
+use amigo_core::settings::UsbLog;
 use amigo_core::{
     Action, Actions, EditToken, Event, Link, LocalOrigin, Origin, PersistToken, QuestionId,
     ReplySlot, RxSlot, SendToken, TxSlot, TxToken,
 };
-use amigo_radio::{Access, Duration, Instant};
+use amigo_radio::{Access, Dbm, Duration, Instant};
 use embassy_futures::select::{Either3, select, select3};
 use embassy_futures::yield_now;
 use embedded_storage_async::nor_flash::MultiwriteNorFlash;
@@ -41,8 +42,13 @@ const RESET_PAUSE: Duration = Duration::from_secs(1);
 const FLUSH_LOOK: Duration = Duration::from_millis(20);
 /// Calls for a deadline that has passed, before other work gets a turn.
 const MOST_TICKS: u32 = 16;
+const STATUS_EVERY: Duration = Duration::from_secs(60);
 /// Inputs, before the tasks beside this one get a turn.
 const MOST_INPUTS: u32 = 64;
+/// Slow work, before threads of lower priority get a turn. The last piece may go over it.
+pub const MOST_WORK: Duration = Duration::from_millis(100);
+/// That turn. Everything but slow work goes on meanwhile.
+pub const WORK_PAUSE: Duration = Duration::from_millis(20);
 
 /// The logic of a node: events in, actions out. It is [`Core`], or a stand-in in a test.
 ///
@@ -179,6 +185,22 @@ pub struct Facts {
 #[non_exhaustive]
 pub enum LogLine<'a> {
     Started(&'a StartReport),
+    /// The setting for the log, when the loop starts and when it has changed.
+    Level(UsbLog),
+    /// Once a minute while the level is [`UsbLog::Packets`].
+    Status {
+        /// Since the clock started.
+        uptime: Duration,
+        battery_millivolts: Option<u16>,
+        /// From the last check of the radio.
+        noise_floor: Option<Dbm>,
+        /// Faults of the radio, and how often it was reset, since the start.
+        radio_faults: u32,
+        radio_resets: u32,
+        storage_fault: Option<StorageFault>,
+        /// See [`Saver::given_up`].
+        records_given_up: u32,
+    },
     Note(Note),
     /// The radio cannot be repaired. `reboot` is false if that did not help before.
     RadioGaveUp {
@@ -216,6 +238,46 @@ struct Leaving {
     until: Option<Instant>,
 }
 
+/// When to do slow work. This loop runs above the applications, so they stand still while it is busy.
+#[derive(Default)]
+struct Pace {
+    /// The start of the first piece of work since the last pause.
+    busy_since: Option<Instant>,
+    /// Since then, all waits together.
+    waited: Duration,
+    pause_until: Option<Instant>,
+}
+
+impl Pace {
+    fn may_work(&mut self, now: Instant) -> bool {
+        if let Some(until) = self.pause_until {
+            if now < until {
+                return false;
+            }
+            *self = Self::default();
+        }
+        if self
+            .busy_since
+            .is_some_and(|from| now.since(from) >= MOST_WORK)
+        {
+            self.pause_until = Some(now + WORK_PAUSE);
+            return false;
+        }
+        true
+    }
+
+    fn worked(&mut self, from: Instant) {
+        self.busy_since.get_or_insert(from);
+    }
+
+    fn waited(&mut self, time: Duration) {
+        self.waited += time;
+        if self.waited >= WORK_PAUSE {
+            *self = Self::default();
+        }
+    }
+}
+
 /// What the loop is made of. All but the first two are shared with other parts of the node.
 pub struct Parts<'a, L, A, F, T, P, const CONTACTS: usize, const CONTACT_KEYS: usize> {
     pub logic: L,
@@ -250,6 +312,7 @@ pub struct MeshTask<'a, L, A, F, T, P, const CONTACTS: usize, const CONTACT_KEYS
     /// The first save of the clock mark. Applications wait for it.
     clock_mark: Option<PersistToken>,
 
+    pace: Pace,
     keeper: Keeper,
     reboots: RadioReboots,
     look_at: Instant,
@@ -257,6 +320,10 @@ pub struct MeshTask<'a, L, A, F, T, P, const CONTACTS: usize, const CONTACT_KEYS
     board_changed: bool,
     facts: Facts,
     actions_lost: u32,
+    /// The last one that was logged.
+    log_level: Option<UsbLog>,
+    /// When to log the next [`LogLine::Status`], if the level asks for it.
+    status_at: Instant,
 
     erasing: Option<QuestionId>,
     leaving: Option<Leaving>,
@@ -283,12 +350,15 @@ where
             sending: false,
             opening: false,
             clock_mark: None,
+            pace: Pace::default(),
             keeper: Keeper::default(),
             look_at: now,
             board: BoardState::default(),
             board_changed: false,
             facts: Facts::default(),
             actions_lost: 0,
+            log_level: None,
+            status_at: now,
             erasing: None,
             leaving: None,
             gone: false,
@@ -302,6 +372,7 @@ where
         self.opening = true;
         self.tell(Event::Tick);
         self.opening = false;
+        self.watch_log_level();
         loop {
             if self.gone {
                 pending::<()>().await;
@@ -335,9 +406,12 @@ where
             ticks += 1;
             self.tell(Event::Tick);
         }
-        let worked = inputs < MOST_INPUTS && {
-            let now = self.parts.time.now();
+        let now = self.parts.time.now();
+        let worked = inputs < MOST_INPUTS && self.pace.may_work(now) && {
             let worked = self.parts.logic.work(now, &mut self.out);
+            if worked {
+                self.pace.worked(now);
+            }
             self.carry_out();
             worked
         };
@@ -361,7 +435,11 @@ where
             time,
             ..
         } = &mut self.parts;
+        let from = time.now();
         let mut until = self.look_at;
+        if let Some(pause) = self.pace.pause_until {
+            until = until.min(pause);
+        }
         if let Some(due) = logic.next_deadline() {
             until = until.min(due);
         }
@@ -379,6 +457,7 @@ where
         };
         let others = select3(apps, console.called(), time.wait_until(until));
         let first = select3(radio.wait(), saver.next_notice(), others).await;
+        self.pace.waited(time.now().since(from));
         if let Either3::Second(notice) = first {
             self.notice(notice);
         }
@@ -584,6 +663,9 @@ where
                 if let Some(apps) = apps {
                     apps.changed(area);
                 }
+                if area == Area::Settings {
+                    self.watch_log_level();
+                }
             }
             Action::Edited { token, result } => {
                 if let Some(apps) = apps {
@@ -730,6 +812,30 @@ where
         if board != self.board {
             self.board = board;
             self.board_changed = true;
+        }
+        if self.log_level == Some(UsbLog::Packets) && now >= self.status_at {
+            self.status_at = now + STATUS_EVERY;
+            self.log(LogLine::Status {
+                uptime: now.since(Instant::from_micros(0)),
+                battery_millivolts: board.battery_millivolts,
+                noise_floor: radio.health.and_then(|health| health.noise_floor),
+                radio_faults: board.radio_faults,
+                radio_resets: board.radio_resets,
+                storage_fault: facts.storage_fault,
+                records_given_up: facts.given_up,
+            });
+        }
+    }
+
+    fn watch_log_level(&mut self) {
+        let RecordRef::Settings(settings) = self.parts.logic.record(RecordKey::Settings) else {
+            return;
+        };
+        let level = settings.usb_log;
+        if self.log_level != Some(level) {
+            self.log_level = Some(level);
+            self.status_at = self.parts.time.now() + STATUS_EVERY;
+            self.log(LogLine::Level(level));
         }
     }
 
