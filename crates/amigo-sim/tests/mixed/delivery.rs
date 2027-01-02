@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 
 use amigo_sim::app::Event;
 use amigo_sim::compare::{Comparison, Outcome};
-use amigo_sim::{App, Instant, NodeId, Stock, World, secs, seeds, stock_versions};
+use amigo_sim::{App, Instant, NodeId, Stock, World, secs, stock_versions};
 use amigo_stock::Version;
+
+use crate::seeds;
 
 const TEXTS: usize = 20;
 

@@ -2,14 +2,15 @@
 
 use amigo_core::types::IdentityKeys;
 use amigo_proto::{Packet, PathRef, PayloadType, PublicKey, Route};
-use amigo_radio::{Access, Duration, Hertz, Instant, LoraParams, RadioConfig};
+use amigo_radio::{Duration, Instant};
 use amigo_sim::app::{Event, key_of};
 use amigo_sim::compare::{Comparison, Outcome};
-use amigo_sim::node::{AirEvent, Boot, Link, NodeOut, SimNode, TxTag};
-use amigo_sim::{App, Check, Fault, NodeId, Region, Regions, World, secs, seeds};
+use amigo_sim::{App, Fault, NodeId, Region, Regions, World, secs};
+
+use crate::seeds;
 
 use crate::mesh::{
-    Mix, POWER, Relay, count, is_of, line, meet, mixes, mixes_of_versions, open_with_channel, run,
+    Mix, Relay, Script, count, is_of, line, meet, mixes, mixes_of_versions, open_with_channel, run,
     run_all, swaps,
 };
 use crate::people::text;
@@ -141,12 +142,11 @@ fn dense(w: &mut World, mix: &Mix) -> Outcome {
     }
     let (mut delays, mut airtime, mut frames) = (Vec::new(), Duration::ZERO, 0);
     for n in 0..TEXTS {
-        w.run_for(secs(40));
         w.take_sent();
         apps[(n + 1) % 2].events(w);
         let start = w.now();
         apps[n % 2].channel_text(w, 1, &format!("text {n}"));
-        w.run_for(secs(40));
+        w.run_for(secs(20));
         let heard = apps[(n + 1) % 2].events(w).into_iter();
         let heard = heard.filter(|(_, event)| matches!(event, Event::ChannelText { .. }));
         delays.extend(heard.map(|(at, _)| at.since(start)));
@@ -332,50 +332,6 @@ fn relays_whose_keys_begin_alike() {
     }
 }
 
-/// Sends frames that no node of the mesh has made, one after the other.
-struct Script {
-    frames: Vec<Vec<u8>>,
-    from: Duration,
-    every: Duration,
-    sent: usize,
-}
-
-impl SimNode for Script {
-    fn boot(&mut self, _: Instant, _: &Boot<'_>, out: &mut NodeOut) {
-        out.configure(RadioConfig {
-            frequency: Hertz(869_618_000),
-            lora: LoraParams {
-                bandwidth: Hertz(62_500),
-                sf: 8,
-                cr: 5,
-            },
-            power: POWER,
-            cad: false,
-            int_thresh: 0,
-            rx_boosted: false,
-            fem_rx_gain: false,
-            recalibrate_every: None,
-        });
-    }
-
-    fn on_radio(&mut self, _: Instant, _: Link, _: AirEvent<'_>, _: &mut NodeOut) {}
-
-    fn run(&mut self, _: Instant, out: &mut NodeOut) {
-        let frame = self.frames[self.sent].clone();
-        self.sent += 1;
-        out.transmit(Link::Radio, TxTag(self.sent as u64), frame, Access::IfClear);
-    }
-
-    fn next_wake(&self) -> Option<Instant> {
-        let due = self.every * self.sent as u32;
-        (self.sent < self.frames.len()).then(|| Instant::from_micros(0) + self.from + due)
-    }
-
-    fn cannot_report(&self) -> &'static [Check] {
-        &[Check::K1, Check::K4, Check::K8, Check::K10]
-    }
-}
-
 /// Four relays in a ring. Alice's text goes round once at every setting. Then come floods whose path already
 /// has one of the relays in it, up to five times. Returns which of them that relay sends on.
 ///
@@ -402,12 +358,7 @@ fn ring(w: &mut World, mix: &Mix, setting: &str) -> Vec<(usize, u8, usize, bool)
             }
         }
     }
-    let script = Script {
-        frames,
-        from: secs(200),
-        every: secs(8),
-        sent: 0,
-    };
+    let script = Script::new(frames, secs(200), secs(8));
     let script = w.add("Script", (0, 0), script);
     let [r0, r1, r2, r3] = relays.map(|relay| relay.node);
     // All hear the script itself, so that no collision between two of them decides.

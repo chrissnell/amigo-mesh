@@ -9,6 +9,7 @@ use amigo_sim::core_node::{CoreNode, Said};
 use amigo_sim::{App, NodeId, Stock, World, secs};
 
 use crate::mesh::{Mix, POWER, Relay, Who, count, mixes, run_all, swaps};
+use crate::people::add_contact;
 
 /// How long a phone waits for an acknowledgement.
 const WAIT: u64 = 15;
@@ -60,13 +61,9 @@ fn people(w: &mut World, mix: &Mix, places: [usize; 2]) -> [Person; 2] {
 /// The apps of MeshCore's people get the other one's key. Called when all have started.
 fn introduce(w: &mut World, people: &[Person; 2]) {
     for (person, other) in people.iter().zip(people.iter().rev()) {
-        let Some(app) = person.app else { continue };
-        // `examples/companion_radio/MyMesh.cpp:194-218`, without path, name and position.
-        let kind = [NodeType::CHAT.bits(), 0, 0xFF];
-        app.send(
-            w,
-            &[&[9], &other.key.0[..], &kind, &[0; 64 + 32 + 4]].concat(),
-        );
+        if let Some(app) = person.app {
+            add_contact(w, app, &other.key, NodeType::CHAT);
+        }
     }
 }
 

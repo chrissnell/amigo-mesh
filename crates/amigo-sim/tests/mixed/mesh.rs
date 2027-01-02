@@ -4,16 +4,21 @@ use std::cell::RefCell;
 use std::fmt::Debug;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use amigo_core::types::{IdentitySlot, LocalOrigin};
+use amigo_core::config::{EndpointKind, Profile};
+use amigo_core::settings::{AutoAdd, RelayMode};
+use amigo_core::types::{IdentitySlot, LocalOrigin, ShortStr};
 use amigo_core::{Event as CoreEvent, Settings};
 use amigo_proto::{Packet, PayloadType, PublicKey};
-use amigo_radio::Dbm;
+use amigo_radio::{Access, Dbm, Duration, Hertz, Instant, LoraParams, RadioConfig};
 use amigo_sim::app::{console, key_of, set_regions};
 use amigo_sim::core_node::{CoreNode, Said};
+use amigo_sim::node::{AirEvent, Boot, Link, NodeOut, SimNode, TxTag};
 use amigo_sim::{
-    App, NodeId, Regions, Sent, Stock, World, check_repeatable, secs, seeds, stock_versions,
+    App, Check, NodeId, Regions, Sent, Stock, World, check_repeatable, secs, stock_versions,
 };
 use amigo_stock::Version;
+
+use crate::seeds;
 
 /// As MeshCore's programs have it here. With more, ours would win each collision.
 pub const POWER: Dbm = Dbm::from_whole(10);
@@ -69,6 +74,51 @@ impl Mix {
 
     pub fn repeaters<const N: usize>(&self, w: &mut World) -> [Relay; N] {
         std::array::from_fn(|i| self.repeater(w, i))
+    }
+
+    /// A sensor in place `i`.
+    pub fn sensor(&self, w: &mut World, i: usize, name: &str) -> Relay {
+        let start = secs(5 * i as u64);
+        let node = match self.places[i] {
+            Who::Ours => {
+                let ours = CoreNode::new(Profile::Sensor).settings(|s| s.tx_power = POWER);
+                w.add_later(start, name, (0, 0), ours)
+            }
+            Who::Stock(version) => w.add_later(start, name, (0, 0), Stock::sensor(version)),
+        };
+        Relay {
+            node,
+            ours: self.is_ours(i).then_some(IdentitySlot::Endpoint),
+        }
+    }
+
+    /// A repeater and a sensor in place `i`: two nodes of MeshCore, or one of ours that is both.
+    pub fn pair(&self, w: &mut World, i: usize) -> [Relay; 2] {
+        let start = secs(5 * i as u64);
+        match self.places[i] {
+            Who::Ours => {
+                let ours = CoreNode::new(Profile::Combined(EndpointKind::Sensor)).settings(|s| {
+                    s.tx_power = POWER;
+                    s.relay = RelayMode::On;
+                    // MeshCore's sensor keeps none, and ours would tell its application of each.
+                    s.auto_add = AutoAdd::ALL;
+                    for (identity, name) in s.identities.iter_mut().zip(["Sensor", "Repeater"]) {
+                        identity.name = ShortStr::new(name).unwrap();
+                    }
+                });
+                let node = w.add_later(start, "Both", (0, 0), ours);
+                [IdentitySlot::Relay, IdentitySlot::Endpoint].map(|slot| Relay {
+                    node,
+                    ours: Some(slot),
+                })
+            }
+            Who::Stock(version) => {
+                let relay = w.add_later(start, "Repeater", (0, 0), Stock::repeater(version));
+                let later = start + secs(3);
+                let sensor = w.add_later(later, "Sensor", (0, 0), Stock::sensor(version));
+                [relay, sensor].map(|node| Relay { node, ours: None })
+            }
+        }
     }
 
     pub fn companion(&self, w: &mut World, name: &str) -> NodeId {
@@ -283,5 +333,61 @@ pub fn meet(w: &mut World, apps: [App; 2]) {
             app.advert(w, true);
             w.run_for(secs(15));
         }
+    }
+}
+
+/// Sends frames that no node of the mesh has made, one after the other.
+pub struct Script {
+    frames: Vec<Vec<u8>>,
+    from: Duration,
+    every: Duration,
+    sent: usize,
+}
+
+impl Script {
+    /// The first frame goes out this long after the start, and then one at each interval.
+    pub fn new(frames: Vec<Vec<u8>>, from: Duration, every: Duration) -> Script {
+        Script {
+            frames,
+            from,
+            every,
+            sent: 0,
+        }
+    }
+}
+
+impl SimNode for Script {
+    fn boot(&mut self, _: Instant, _: &Boot<'_>, out: &mut NodeOut) {
+        out.configure(RadioConfig {
+            frequency: Hertz(869_618_000),
+            lora: LoraParams {
+                bandwidth: Hertz(62_500),
+                sf: 8,
+                cr: 5,
+            },
+            power: POWER,
+            cad: false,
+            int_thresh: 0,
+            rx_boosted: false,
+            fem_rx_gain: false,
+            recalibrate_every: None,
+        });
+    }
+
+    fn on_radio(&mut self, _: Instant, _: Link, _: AirEvent<'_>, _: &mut NodeOut) {}
+
+    fn run(&mut self, _: Instant, out: &mut NodeOut) {
+        let frame = self.frames[self.sent].clone();
+        self.sent += 1;
+        out.transmit(Link::Radio, TxTag(self.sent as u64), frame, Access::IfClear);
+    }
+
+    fn next_wake(&self) -> Option<Instant> {
+        let due = self.every * self.sent as u32;
+        (self.sent < self.frames.len()).then(|| Instant::from_micros(0) + self.from + due)
+    }
+
+    fn cannot_report(&self) -> &'static [Check] {
+        &[Check::K1, Check::K4, Check::K8, Check::K10]
     }
 }
