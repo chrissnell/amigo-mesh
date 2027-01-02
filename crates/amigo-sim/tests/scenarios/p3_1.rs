@@ -438,7 +438,7 @@ impl SimNode for Storm {
         out.configure(RadioConfig {
             frequency: Hertz(869_618_000),
             lora: self.lora,
-            power: Dbm::from_whole(22),
+            power: Dbm::from_whole(10),
             cad: false,
             int_thresh: 0,
             rx_boosted: false,

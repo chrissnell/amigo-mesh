@@ -573,8 +573,8 @@ fn node_config(profile: Profile) -> NodeConfig {
             max_frequency: Hertz(928_000_000),
             min_power: Dbm::from_whole(-9),
             max_power: Dbm::from_whole(22),
-            // That of MeshCore's programs here.
-            default_power: Dbm::from_whole(22),
+            // That of MeshCore's programs in the simulation.
+            default_power: Dbm::from_whole(10),
             fem_rx_gain: false,
             fem_tx_gain: false,
             adc_multiplier: false,
