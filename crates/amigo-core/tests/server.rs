@@ -717,7 +717,7 @@ fn access_list_32_rows_cut() {
             .unwrap();
     }
     let answer = pair.ask_ours(&mut admin, 5, &[0, 0]);
-    let entries: Vec<&[u8]> = answer.plain[4..].chunks_exact(7).take(23).collect();
+    let entries = answer.plain[4..].as_chunks::<7>().0;
     for (n, entry) in numbers.into_iter().zip(entries) {
         let key = Client::new(n).keys.public().0;
         assert_eq!((&entry[..6], entry[6]), (&key[..6], 3));
@@ -819,7 +819,9 @@ fn neighbours_long_path_cut() {
     let cut = &answer.plain[8..8 + returned * 11];
     let keys = |bytes: &[u8]| -> Vec<Vec<u8>> {
         bytes
-            .chunks_exact(11)
+            .as_chunks::<11>()
+            .0
+            .iter()
             .map(|entry| entry[..6].to_vec())
             .collect()
     };

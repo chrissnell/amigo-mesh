@@ -5,7 +5,7 @@
 
 use amigo_radio::{Duration, Instant};
 
-use crate::types::{ClientEntry, ClientId, EpochSecs, Uptime};
+use crate::types::{ClientEntry, ClientId, EpochSecs, Slot, Uptime};
 
 /// Wrong passwords: of one known client, or of all unknown senders.
 pub(super) const WRONG_PASSWORDS: Limit = Limit {
@@ -77,29 +77,30 @@ pub(super) fn count_wrong(client: &mut ClientEntry, now: Instant) {
 /// A wrong password does not move [`ClientEntry::last_command`]. So anybody could send an old
 /// wrong login of a client again, until that client is locked out. With this, each counts once.
 #[derive(Debug)]
-pub(super) struct WrongLogins([Option<(ClientId, EpochSecs)>; WrongLogins::ROWS]);
+pub(super) struct WrongLogins([(ClientId, EpochSecs); WrongLogins::ROWS]);
 
 impl WrongLogins {
     /// One for each client in tables of the usual size. In larger ones, some clients share one.
     const ROWS: usize = 32;
 
     pub const fn new() -> Self {
-        Self([None; Self::ROWS])
+        // Every login is newer than this.
+        Self([(Slot::new(0, 0), EpochSecs(0)); Self::ROWS])
     }
 
-    fn of(&mut self, client: ClientId) -> Option<&mut Option<(ClientId, EpochSecs)>> {
+    fn of(&mut self, client: ClientId) -> Option<&mut (ClientId, EpochSecs)> {
         self.0.get_mut(usize::from(client.index()) % Self::ROWS)
     }
 
     /// Whether this login is no newer than a wrong one of the same client.
     pub fn has(&mut self, client: ClientId, time: EpochSecs) -> bool {
-        let newest = self.of(client).and_then(|place| *place);
-        newest.is_some_and(|(id, newest)| id == client && time <= newest)
+        let newest = self.of(client);
+        newest.is_some_and(|(id, newest)| *id == client && time <= *newest)
     }
 
     pub fn add(&mut self, client: ClientId, time: EpochSecs) {
         if let Some(place) = self.of(client) {
-            *place = Some((client, time));
+            *place = (client, time);
         }
     }
 }
