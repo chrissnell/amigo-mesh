@@ -506,6 +506,11 @@ impl<const N: usize> RegionLoad<N> {
         Some(LoadStep::Taken)
     }
 
+    /// Ends the load without effect if this is true for who began it.
+    pub(crate) fn end_if(&mut self, is_his: impl FnOnce(Origin) -> bool) {
+        self.active.take_if(|active| is_his(active.origin));
+    }
+
     /// The new table.
     pub const fn rows(&self) -> &[Option<RegionRow>] {
         &self.rows

@@ -9,12 +9,12 @@ use amigo_core::core::Core;
 use amigo_core::event::ChangeError;
 use amigo_core::region::{Regions, RegionsMut};
 use amigo_core::settings::Rules;
-use amigo_core::types::{ClockMark, EpochSecs, LocalOrigin, TimeSource};
+use amigo_core::types::{ClockMark, EpochSecs, Link, LocalOrigin, TimeSource};
 use amigo_core::{
     Action, Actions, BootState, CoreResources, Event, IdentityKeys, IdentitySlot, NodeConfig,
     Origin, RegionMeta, RegionRow, Settings, SettingsChange, SignerId, Slot,
 };
-use amigo_radio::{Dbm, Hertz, Instant, RadioState};
+use amigo_radio::{Db, Dbm, Duration, Hertz, Instant, RadioState};
 use amigo_stock::{Files, Program, Run, StockLib, StockNode, Version};
 use rand_chacha::ChaCha20Rng;
 use rand_chacha::rand_core::SeedableRng;
@@ -209,9 +209,10 @@ impl Whole {
         Self { core, now }
     }
 
-    /// The answer to an event, after all that follows from it.
+    /// The answer to an event, after all that follows from it. All parts of it, if it is a list.
     pub fn give(&mut self, event: Event<'_>) -> String {
         let (mut reply, mut next) = (String::new(), Vec::new());
+        let mut is_list = false;
         let mut actions = Actions::new();
         self.core.handle(self.now, event, &mut actions);
         loop {
@@ -226,25 +227,44 @@ impl Whole {
                         next.push(Event::Answer { question, text });
                     }
                     Action::CommandReply(slot) => {
-                        assert_eq!(reply, "", "a second answer");
+                        assert!(reply.is_empty() || is_list, "a second answer");
                         let answer = self.core.reply(slot);
-                        assert!(answer.framed && !answer.more);
-                        reply = answer.text.to_owned();
+                        reply += answer.text;
+                        is_list = answer.more;
+                        if is_list {
+                            next.push(Event::CommandMore(LocalOrigin::Usb));
+                        }
                     }
                     _ => {}
                 }
             }
             actions.clear();
-            let Some(event) = next.pop() else {
+            if let Some(event) = next.pop() {
+                self.core.handle(self.now, event, &mut actions);
+            } else if !self.core.work(self.now, &mut actions) && actions.iter().next().is_none() {
                 return reply;
-            };
-            self.core.handle(self.now, event, &mut actions);
+            }
         }
     }
 
     pub fn usb(&mut self, line: &str) -> String {
         let from = LocalOrigin::Usb;
         self.give(Event::Command { from, line })
+    }
+
+    pub fn hear(&mut self, frame: &[u8], snr: Db) {
+        self.give(Event::Received {
+            link: Link::LORA,
+            bytes: frame,
+            snr,
+            rssi: Dbm::from_whole(-80),
+            airtime: Duration::from_millis(100),
+        });
+    }
+
+    pub fn pass(&mut self, time: Duration) {
+        self.now += time;
+        self.give(Event::Tick);
     }
 }
 
@@ -271,6 +291,15 @@ impl Stock {
 
     /// The answer, or nothing if there is none. Panics if the node restarts.
     pub fn line(&mut self, line: &str) -> String {
+        let out = self.printed(line);
+        let Some(answer) = out.strip_prefix("  -> ") else {
+            return String::new();
+        };
+        answer.strip_suffix("\r\n").unwrap().to_owned()
+    }
+
+    /// All that it prints for a line.
+    pub fn printed(&mut self, line: &str) -> String {
         assert!(
             line.len() < 158 && !line.contains(['\r', '\n', '\0']),
             "{line:?}"
@@ -282,10 +311,24 @@ impl Stock {
         let out = out
             .strip_prefix(&echo)
             .unwrap_or_else(|| panic!("{line:?} gave {out:?}"));
-        let Some(answer) = out.strip_prefix("  -> ") else {
-            return String::new();
-        };
-        answer.strip_suffix("\r\n").unwrap().to_owned()
+        out.to_owned()
+    }
+
+    pub fn hear(&mut self, frame: &[u8], snr: Db) {
+        assert!(
+            self.node
+                .receive(frame, f32::from(snr.0) / 4.0, -80.0, true)
+        );
+        self.pass(Duration::from_millis(1));
+    }
+
+    pub fn pass(&mut self, time: Duration) {
+        for _ in 0..time.as_micros() / 1000 {
+            assert_eq!(self.run(), Run::Running);
+            if self.node.take_frame().is_some() {
+                self.node.send_done();
+            }
+        }
     }
 
     pub fn set_time(&mut self, unix_seconds: u32) {

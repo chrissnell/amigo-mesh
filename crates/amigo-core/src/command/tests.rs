@@ -1,5 +1,7 @@
 extern crate std;
 
+mod others;
+
 use std::cell::RefCell;
 use std::format;
 use std::string::{String, ToString};
@@ -84,7 +86,8 @@ impl Talk {
         assert!(reply.text().len() <= MAX_COMMAND_REPLY);
         match answered {
             Answered::Now(style) => {
-                assert_eq!(style, FRAMED);
+                let is_list = ["get acl", "signer"].contains(&line);
+                assert!(style == FRAMED || is_list, "{style:?}");
                 Some(reply.as_str().into())
             }
             Answered::Later(_) => None,
@@ -997,6 +1000,23 @@ const LINES: &[&str] = &[
     "stats-packets",
     "clear stats",
     "radio status",
+    "advert",
+    "advert.zerohop",
+    "neighbors",
+    "discover.neighbors",
+    "sensor list",
+    "signer",
+    "signer add 0303030303030303030303030303030303030303030303030303030303030303",
+    "signer remove 03",
+    "signer clear 03",
+    "setperm 0404040404040404040404040404040404040404040404040404040404040404 3",
+    "setperm 04 0",
+    "relay",
+    "relay enable",
+    "relay disable",
+    "set repeat on",
+    "use relay",
+    "use endpoint",
 ];
 
 proptest! {
@@ -1066,6 +1086,7 @@ proptest! {
                 }
                 Some(_) => talk.pass(seconds(1)),
             }
+            talk.work_off();
             for action in &talk.actions {
                 match action {
                     Action::Persist { token, .. } => saves.push(*token),

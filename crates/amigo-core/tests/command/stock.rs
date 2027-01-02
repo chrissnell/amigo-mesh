@@ -9,6 +9,9 @@ use amigo_core::command::{Command, Line, SettingName, parse};
 use amigo_core::event::BoardState;
 use amigo_core::limits::MAX_COMMAND_REPLY;
 use amigo_core::{Event, IdentityKeys, Origin, Settings};
+use amigo_proto::PublicKey;
+use amigo_proto::hash_input::advert_message;
+use amigo_radio::{Db, Duration, Hertz};
 
 use super::node::{Node, RELAY, RULES, Stock, Whole};
 use super::stock_differences::DIFFERENCES;
@@ -532,6 +535,144 @@ fn information_and_clock_match_stock() {
     assert!(stock.line("ver").ends_with(')') && stock.line("ver").contains(" (Build: "));
     assert_eq!(ours.usb("ver"), "v1.19.0 (Build: 1 Jan 2027)");
     assert_eq!(ours.usb("boards"), "Test board");
+}
+
+// ---- Rights, neighbours, adverts and sensors ----
+
+fn our_keys(n: u8) -> IdentityKeys {
+    let mut private = [0x40; 64];
+    private[2] = n;
+    IdentityKeys::from_private(&private).unwrap()
+}
+
+fn hex(key: &PublicKey) -> String {
+    key.0.iter().map(|byte| format!("{byte:02X}")).collect()
+}
+
+/// A repeater's advert, heard without a hop between.
+fn advert(keys: &IdentityKeys, time: u32) -> Vec<u8> {
+    const REPEATER_WITH_NAME: u8 = 0x82;
+    const DIRECT_ADVERT: u8 = 4 << 2 | 2;
+    let data = [&[REPEATER_WITH_NAME], &b"Near"[..]].concat();
+    let message = advert_message(keys.public(), time, &data).unwrap();
+    let signature = keys.sign(&[message.as_slice()]);
+    let start = [DIRECT_ADVERT, 0];
+    let time = time.to_le_bytes();
+    [&start[..], &keys.public().0, &time, &signature.0, &data].concat()
+}
+
+/// Both with the same key, clock and frequency.
+fn whole_pair() -> (Stock, Whole) {
+    let mut stock = Stock::boot();
+    let private: [u8; 64] = {
+        let key = stock.line("get prv.key");
+        std::array::from_fn(|at| u8::from_str_radix(&key[2 + 2 * at..4 + 2 * at], 16).unwrap())
+    };
+    let keys = IdentityKeys::from_private(&private).unwrap();
+    let mut settings = Settings::new(RULES);
+    settings.radio.frequency = Some(Hertz(869_618_000));
+    stock.set_time(1_700_000_000);
+    (stock, Whole::new(settings, [None, Some(keys)]))
+}
+
+#[test]
+fn rights_match_stock() {
+    let (mut stock, mut ours) = whole_pair();
+    let [a, b, c] = [3, 4, 5].map(|n| hex(our_keys(n).public()));
+    for line in [
+        format!("setperm {a} 3"),
+        format!("setperm {b} 1"),
+        format!("1a|setperm {c} 2"),
+        format!("setperm {b} 3"),
+        format!("setperm {b} 2 and more"),
+        format!("setperm {} 1", a.to_lowercase()),
+        format!("setperm {} 1", &a[..8]),
+        format!("setperm {} 0", &a[..8]),
+        format!("setperm {} 0", &a[..8]),
+        format!("setperm {a} 0"),
+        format!("setperm {a}"),
+        format!("setperm {a} "),
+        format!("setperm {a} junk"),
+        format!("setperm {a} 130"),
+        format!("setperm {a} 132"),
+        format!("setperm {c} 0"),
+        format!("setperm {b} 4"),
+        "setperm  3".to_owned(),
+    ] {
+        assert_eq!(ours.usb(&line), stock.line(&line), "{line:?}");
+        let theirs = stock.printed("get acl").replace('\r', "");
+        assert!(theirs.ends_with('\n'));
+        // In another order: with us, a new client takes the first free row.
+        let [theirs, mine] = [theirs, ours.usb("get acl")].map(|list| {
+            let mut lines: Vec<_> = list.lines().map(str::to_owned).collect();
+            lines[1..].sort();
+            lines
+        });
+        assert_eq!(mine, theirs, "after {line:?}");
+    }
+}
+
+#[test]
+fn neighbours_match_stock() {
+    let (mut stock, mut ours) = whole_pair();
+    let keys: Vec<_> = (3..17).map(our_keys).collect();
+    let compare = |stock: &mut Stock, ours: &mut Whole| {
+        let (theirs, mine) = (stock.line("neighbors"), ours.usb("neighbors"));
+        assert_eq!(mine, theirs);
+        mine
+    };
+    for (n, keys) in (0_u32..).zip(&keys) {
+        let frame = advert(keys, 1_690_000_000 + n);
+        let snr = Db(i16::try_from(n).unwrap() * 11 - 40);
+        stock.hear(&frame, snr);
+        ours.hear(&frame, snr);
+        compare(&mut stock, &mut ours);
+        for _ in 0..3 {
+            stock.pass(Duration::from_secs(1));
+            ours.pass(Duration::from_secs(1));
+        }
+    }
+    let list = compare(&mut stock, &mut ours);
+    assert!(
+        list.lines().count() < keys.len() && list.len() > 134,
+        "{list}"
+    );
+    let start = hex(keys[13].public());
+    for line in [
+        format!("neighbor.remove {start}"),
+        format!("neighbor.remove {}", &hex(keys[12].public())[..4]),
+        "neighbor.remove 0011223344".to_owned(),
+        "neighbor.remove ".to_owned(),
+    ] {
+        assert_eq!(ours.usb(&line), stock.line(&line), "{line:?}");
+        compare(&mut stock, &mut ours);
+    }
+    assert_eq!(ours.usb("neighbors"), "-none-");
+}
+
+#[test]
+fn adverts_and_sensors_match_stock() {
+    let (mut stock, mut ours) = whole_pair();
+    for line in [
+        "advert",
+        "advertise",
+        "advert.zerohop",
+        "advert.zerohop 1",
+        "advert.zerohops",
+        "1a|advert",
+        "neighbors",
+        "neighborsX",
+        "discover.neighbors",
+        "discover.neighbors  ",
+        "discover.neighbors now",
+        "sensor get x",
+        "sensor get ",
+        "sensor list",
+        "sensor listX3",
+        "sensor list 1",
+    ] {
+        assert_eq!(ours.usb(line), stock.line(line), "{line:?}");
+    }
 }
 
 /// The same region command to both, and then the whole table.

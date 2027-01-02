@@ -4,6 +4,7 @@ use amigo_radio::{Dbm, RadioState};
 
 use super::reply::Reply;
 use crate::core::Ctx;
+use crate::server;
 use crate::types::Counters;
 
 /// Whole dBm. What is not known is 0, as the answers have no other way to say so.
@@ -95,5 +96,34 @@ pub(super) fn radio_status(ctx: &Ctx<'_, '_>, reply: &mut Reply) {
     ));
     if board.storage_fault {
         reply.push(", storage fault");
+    }
+}
+
+/// `sensor get`
+pub(super) fn sensor(ctx: &Ctx<'_, '_>, name: &str, reply: &mut Reply) {
+    match server::sensor_setting(&ctx.m.server, name) {
+        Some(value) => reply.push_args(format_args!("> {value}")),
+        None => reply.push("null"),
+    }
+}
+
+/// `sensor list`, from this number on (`CommonCLI.cpp:327-359`).
+pub(super) fn sensors(ctx: &Ctx<'_, '_>, start: u32, reply: &mut Reply) {
+    /// MeshCore's buffer, without the room for `... next:` and the 0 at the end.
+    const ROOM: usize = 160 - 16 - 1;
+
+    let settings = || (0_u32..).zip(server::sensor_settings(&ctx.m.server));
+    let count = settings().count();
+    if settings().all(|(number, _)| number < start) {
+        return reply.push("no custom var");
+    }
+    reply.push_args(format_args!("{count} vars"));
+    for (number, (name, value)) in settings().skip_while(|(number, _)| *number < start) {
+        // With `=` and a line break.
+        let needed = name.len() + value.len() + 2;
+        if number > start && reply.text().len() + 1 + needed > ROOM {
+            return reply.push_args(format_args!("\n... next:{number}"));
+        }
+        reply.push_args(format_args!("\n{name}={value}"));
     }
 }
