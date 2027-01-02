@@ -9,9 +9,9 @@ use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-use amigo_core::NodeConfig;
 use amigo_core::config::Profile;
 use amigo_core::settings::{RelayMode, SettingOf, UsbLog};
+use amigo_core::{IdentityKeys, NodeConfig};
 use amigo_flash_mock::{MockFlash, Operation};
 use amigo_mesh::console::{Console, Input, Log, Output};
 use amigo_mesh::mesh_task::LogLine;
@@ -181,7 +181,7 @@ struct Bench {
 
 /// A running node. Without a host, nothing reads its log.
 fn run(config: NodeConfig, flash: MockFlash, with_console: bool) -> Bench {
-    type Memory = Resources<Driver, CONTACTS, CONTACT_KEYS, 6, 64, 8, 8, 2, 2, 8, 4, 2>;
+    type Memory = Resources<Driver, CONTACTS, CONTACT_KEYS, 32, 64, 8, 8, 2, 2, 8, 4, 2>;
 
     let time = TestTime::new();
     let (radio, control) = MockRadio::new(&time.clock);
@@ -312,7 +312,136 @@ fn safe_mode_has_a_console() {
     let mut bench = run(REPEATER, flash, true);
     let shown = bench.host.take_shown();
     assert!(shown.contains(" safe=yes\r\n"), "{shown}");
-    bench.host.type_in(b"x");
+    bench.host.type_in(b"ver\r");
     bench.executor.settle();
-    assert_eq!(bench.host.take_shown(), "x");
+    let shown = bench.host.take_shown();
+    assert!(shown.starts_with("ver\r\n  -> "), "{shown}");
+}
+
+// ---- Real commands ----
+
+impl Bench {
+    /// What comes back for this, until the port is silent for a while.
+    fn answer(&mut self, typed: &str) -> String {
+        self.host.take_shown();
+        self.host.type_in(typed.as_bytes());
+        self.executor.advance(ms(400));
+        self.host.take_shown()
+    }
+}
+
+/// The config page takes everything up to the first CR LF as the reply.
+#[test]
+fn multi_line_reply_has_one_crlf() {
+    let mut bench = run(REPEATER, blank_chip(), true);
+    for name in ["lake", "hill"] {
+        let shown = bench.answer(&format!("region put {name}\r"));
+        assert!(shown.contains("  -> OK"), "{shown}");
+    }
+    let shown = bench.answer("region\r");
+    let reply = shown.strip_prefix("region\r\n  -> ").unwrap();
+    let text = reply.strip_suffix("\r\n").unwrap();
+    assert!(text.contains("lake") && text.contains("hill"), "{text}");
+    assert!(
+        text.trim_end().contains('\n') && !text.contains('\r'),
+        "{text:?}"
+    );
+}
+
+/// The public keys of others, in hex.
+fn strangers<const N: usize>() -> [String; N] {
+    let mut rng = ChaCha20Rng::seed_from_u64(7);
+    std::array::from_fn(|_| {
+        let identity = IdentityKeys::try_create(&mut rng, None).unwrap();
+        let key = identity.public();
+        key.0.iter().map(|byte| format!("{byte:02X}")).collect()
+    })
+}
+
+/// A list that is too long for one reply arrives as one: nothing is missing or doubled where its
+/// parts meet, no line of the log is inside, and the only CR LF is at the end.
+#[test]
+fn lists_come_in_parts() {
+    let mut bench = run(REPEATER, blank_chip(), true);
+    let keys: [_; 8] = strangers();
+    let mut setup = vec!["set usb.log packets\r".into()];
+    for key in &keys {
+        setup.push(format!("signer add {key}\r"));
+    }
+    for key in &keys[..5] {
+        setup.push(format!("setperm {key} 3\r"));
+    }
+    setup.push(format!("signer remove {}\r", keys[7]));
+    for line in setup {
+        let shown = bench.answer(&line);
+        assert!(shown.contains("  -> OK"), "{shown}");
+        // For work and saves that begin after the reply.
+        bench.executor.advance(secs(2));
+    }
+
+    // Each ends with a number that depends on the time.
+    let signers = bench.answer("signer\r");
+    let signers = signers.strip_prefix("signer\r\n").unwrap();
+    let signers = signers.strip_suffix("\r\n").unwrap().to_string();
+    let lines: Vec<_> = signers.strip_prefix("  -> ").unwrap().split('\n').collect();
+    assert_eq!(lines.len(), 8, "{signers:?}");
+    for (key, line) in keys.iter().zip(lines) {
+        let state = if *key == keys[7] { " removed" } else { "" };
+        let number = line.strip_prefix(&format!("{} operator{state} ", &key[..8]));
+        let number: Option<u32> = number.and_then(|number| number.parse().ok());
+        assert!(
+            number.is_some_and(|number| number > CONFIG.build_time.0),
+            "{line:?}"
+        );
+    }
+    bench.executor.advance(secs(1));
+    let clients: String = keys[..5].iter().map(|key| format!("\n03 {key}")).collect();
+    let clients = format!("ACL:{clients}");
+    for (line, list) in [("signer", &signers), ("get acl", &clients)] {
+        // One reply has up to 159 bytes.
+        assert!(list.len() > 5 + 159);
+        let pasted = format!("{line}\rver\r");
+        bench.radio.play(Arrival::Damaged { len: 30 });
+        let shown = bench.answer(&pasted);
+        let rest = shown.strip_prefix(&format!("{line}\r\n{list}\r\n"));
+        let rest = rest.unwrap_or_else(|| panic!("{shown:?}"));
+        assert!(rest.starts_with("ver\r\n  -> "), "{rest:?}");
+        assert!(!rest.contains("event="), "{rest:?}");
+        bench.executor.advance(ms(500));
+        let log = bench.host.take_shown();
+        assert!(log.contains(" event=damaged "), "{log:?}");
+    }
+
+    // The host stops in the middle of a list. The rest is lost, and the next command works.
+    bench.host.stall(true);
+    bench.host.type_in(b"get acl\r");
+    bench.executor.advance(secs(20));
+    bench.host.stall(false);
+    bench.executor.advance(secs(1));
+    let shown = bench.answer("signer\r");
+    assert_eq!(shown, format!("signer\r\n{signers}\r\n"));
+}
+
+#[test]
+fn frame_body_not_executed() {
+    let mut bench = run(REPEATER, blank_chip(), true);
+    bench.host.type_in(b"\xf8\rreboot\r");
+    bench.executor.advance(secs(20));
+    assert!(bench.chip.restarted().is_none());
+    // The same line does restart it when it is typed.
+    bench.host.type_in(b"reboot\r");
+    bench.executor.advance(secs(20));
+    assert!(bench.chip.restarted().is_some());
+}
+
+#[test]
+fn log_level_by_command() {
+    let mut bench = run(REPEATER, blank_chip(), true);
+    bench.executor.advance(secs(70));
+    assert!(!bench.host.take_shown().contains("event=status"));
+    let shown = bench.answer("set usb.log packets\r");
+    assert!(shown.contains("  -> OK"), "{shown}");
+    bench.executor.advance(secs(70));
+    let shown = bench.host.take_shown();
+    assert!(shown.contains(" event=status "), "{shown}");
 }
