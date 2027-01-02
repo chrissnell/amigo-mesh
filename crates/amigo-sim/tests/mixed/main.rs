@@ -1,12 +1,15 @@
-//! Runs of MeshCore's programs, in every mix of versions, and with several seeds.
+//! Whole meshes of MeshCore's programs, in every mix of versions, and with ours in their places.
 //!
 //! `make mixed` runs them with 30 seeds and both versions, `make verify` with one of each. Each run is made
 //! twice, and must give the same log.
 
 mod admin;
 mod delivery;
+mod letters;
+mod mesh;
 mod people;
 mod region;
+mod relaying;
 mod room;
 
 use amigo_sim::{World, check_repeatable, seeds, stock_versions};
