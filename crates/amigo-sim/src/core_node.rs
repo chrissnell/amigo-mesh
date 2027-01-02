@@ -5,16 +5,16 @@ use amigo_core::config::{BoardLimits, EndpointKind, Profile, StartKind};
 use amigo_core::core::Core;
 use amigo_core::event::owned::OwnedEvent;
 use amigo_core::event::{
-    Delivery, Outcome, PersistClass, RecordKey, RecordRef, RecordValue, Sender, StoredRegion,
-    SystemRequest,
+    Delivery, Outcome, PersistClass, Question, RecordKey, RecordRef, RecordValue, Sender,
+    StoredRegion, SystemRequest,
 };
 use amigo_core::limits::MAX_ACTIONS;
 use amigo_core::settings::{AccessSettings, RadioValues, Rules as CoreRules};
 use amigo_core::types::{
     ChannelId, ChannelRow, ClientEntry, ClientRow, ClockMark, ContactEntry, ContactRow, EditToken,
-    EpochSecs, IdentityKeys, IdentitySlot, Link as CoreLink, PersistToken, RegionId, RegionMeta,
-    RegionRow, ReplyHandle, SendToken, SignerList, SignerRow, SignerSource, TimeSource, Trust,
-    TxToken,
+    EpochSecs, IdentityKeys, IdentitySlot, Link as CoreLink, PersistToken, QuestionId, RegionId,
+    RegionMeta, RegionRow, ReplyHandle, SendToken, SignerList, SignerRow, SignerSource, TimeSource,
+    Trust, TxToken,
 };
 use amigo_core::{Action, Actions, BootState, CoreResources, Event, NodeConfig, Settings};
 use amigo_proto::PublicKey;
@@ -101,6 +101,13 @@ pub enum Said {
         outcome: String,
     },
     Reply(String),
+    /// Something that only the applications or the board can do. Answer it with
+    /// [`Event::Answer`].
+    Asked {
+        question: QuestionId,
+        /// For [`Question::SetSensor`], the name and the value.
+        about: String,
+    },
     /// How a change ended.
     Edited {
         token: EditToken,
@@ -586,7 +593,14 @@ impl CoreNode {
                     }
                     *reboot_at = Some(now + after);
                 }
-                Action::System(_) | Action::Ask { .. } => {
+                Action::Ask { question, about } => {
+                    let about = match about {
+                        Question::SetSensor(slot) => core.reply(slot).text.to_owned(),
+                        about => format!("{about:?}"),
+                    };
+                    say(&Said::Asked { question, about }, out);
+                }
+                Action::System(_) => {
                     panic!("the simulated node cannot do this yet: {action:?}")
                 }
             }

@@ -1,5 +1,7 @@
 extern crate std;
 
+mod others;
+
 use std::cell::RefCell;
 use std::format;
 use std::string::{String, ToString};
@@ -84,7 +86,8 @@ impl Talk {
         assert!(reply.text().len() <= MAX_COMMAND_REPLY);
         match answered {
             Answered::Now(style) => {
-                assert_eq!(style, FRAMED);
+                let is_list = ["get acl", "signer"].contains(&line);
+                assert!(style == FRAMED || is_list, "{style:?}");
                 Some(reply.as_str().into())
             }
             Answered::Later(_) => None,
@@ -131,6 +134,11 @@ impl Talk {
     /// All jobs, such as to calculate a key.
     fn work(&mut self) {
         self.actions.clear();
+        self.work_off();
+    }
+
+    /// The same, and the actions from before stay.
+    fn work_off(&mut self) {
         while {
             let more = self.node.core.work(self.node.now, &mut self.node.out);
             self.actions.extend(self.node.out.iter());
@@ -797,30 +805,8 @@ fn admin_login_is_turned_off_only_with_a_signer() {
 #[test]
 fn what_is_not_built_says_so() {
     let mut talk = Talk::new();
-    let key = "11".repeat(32);
-    for line in [
-        "advert",
-        "advert.zerohop",
-        "neighbors",
-        "neighbor.remove 11",
-        "discover.neighbors",
-        "setperm 11 3",
-        "get acl",
-        "signer",
-        &format!("signer add {key}"),
-        &format!("signer remove {key}"),
-        &format!("signer clear {key}"),
-        "relay",
-        "relay enable",
-        "relay disable",
-        "use relay",
-        "trial",
-        "trial confirm",
-        "trial revert",
-        "sensor get a",
-        "sensor list",
-    ] {
-        talk.expect(USB, line, "Error: unsupported");
+    for line in ["trial", "trial confirm", "trial revert"] {
+        talk.expect(USB, line, UNSUPPORTED);
         assert_eq!(talk.actions, []);
     }
 }
@@ -1063,6 +1049,23 @@ const LINES: &[&str] = &[
     "stats-packets",
     "clear stats",
     "radio status",
+    "advert",
+    "advert.zerohop",
+    "neighbors",
+    "discover.neighbors",
+    "sensor list",
+    "signer",
+    "signer add 0303030303030303030303030303030303030303030303030303030303030303",
+    "signer remove 03",
+    "signer clear 03",
+    "setperm 0404040404040404040404040404040404040404040404040404040404040404 3",
+    "setperm 04 0",
+    "relay",
+    "relay enable",
+    "relay disable",
+    "set repeat on",
+    "use relay",
+    "use endpoint",
 ];
 
 proptest! {
@@ -1132,6 +1135,7 @@ proptest! {
                 }
                 Some(_) => talk.pass(seconds(1)),
             }
+            talk.work_off();
             for action in &talk.actions {
                 match action {
                     Action::Persist { token, .. } => saves.push(*token),

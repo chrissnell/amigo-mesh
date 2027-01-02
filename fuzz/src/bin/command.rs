@@ -189,9 +189,25 @@ impl<'t> Whole<'t> {
         }
     }
 
+    /// An event, the work that it makes, and the rest of a list that it began.
     fn handle(&mut self, now: Instant, event: Event<'_>) {
         let mut actions = Actions::new();
         self.core.handle(now, event, &mut actions);
+        loop {
+            let more = self.take(&actions);
+            actions.clear();
+            if let Some(from) = more {
+                let event = Event::CommandMore(from);
+                self.core.handle(now, event, &mut actions);
+            } else if !self.core.work(now, &mut actions) && actions.iter().next().is_none() {
+                return;
+            }
+        }
+    }
+
+    /// Who was shown a part of a list that goes on.
+    fn take(&mut self, actions: &Actions) -> Option<LocalOrigin> {
+        let mut more = None;
         for action in actions.iter() {
             match action {
                 Action::Persist { .. } | Action::Ask { .. } => self.saves.push(action),
@@ -199,11 +215,18 @@ impl<'t> Whole<'t> {
                     let reply = self.core.reply(slot);
                     // With a prefix of 3.
                     assert!(reply.text.len() <= MAX_COMMAND_REPLY + 3);
+                    if reply.more {
+                        more = Some(match reply.to {
+                            Origin::Application => LocalOrigin::Application,
+                            _ => LocalOrigin::Usb,
+                        });
+                    }
                     self.replies += 1;
                 }
                 _ => {}
             }
         }
+        more
     }
 
     fn line(&mut self, now: Instant, from: LocalOrigin, line: &str) {

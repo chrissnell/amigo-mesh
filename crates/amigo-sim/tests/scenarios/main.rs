@@ -3,6 +3,7 @@
 //! These run with the current MeshCore version and one seed. `tests/mixed` and `tests/long` hold the runs
 //! with more of both.
 
+mod administration;
 mod channel;
 mod p3_1;
 mod p3_2;

@@ -6,8 +6,10 @@
 //! [`on_line`] takes a line from anywhere. [`Line::new`] finds the prefix of a line, [`parse()`]
 //! reads the command, and a [`Reply`] holds the answer.
 
+mod access;
 mod clock;
 mod info;
+mod nearby;
 pub mod number;
 pub mod parse;
 pub mod region;
@@ -28,11 +30,12 @@ use crate::event::{
 use crate::limits::{ANSWER_TIME, COMMAND_PREFIX, ERASE_TIME, MAX_COMMAND_REPLY};
 use crate::region::OldDefault;
 use crate::roles;
-use crate::settings::{Applied, RadioValues, SettingOf, SettingsChange};
+use crate::settings::{Applied, RadioValues, RelayMode, SettingOf, SettingsChange, SettingsError};
 use crate::types::{
     ChangeId, Counters, EpochSecs, IdentityKeys, IdentitySlot, LocalOrigin, Origin, PersistToken,
     QuestionId, RegionChoice, RegionId, ShortStr,
 };
+use access::{List, Rest};
 use parse::TypedKey;
 use region::{LoadStep, RegionStep};
 
@@ -107,6 +110,16 @@ pub struct State {
     temporary_radio: Option<TemporaryRadio>,
     /// After `clock reset`, until the time is set.
     may_go_back: bool,
+    usb: Console,
+    application: Console,
+}
+
+/// Who gives commands at the node itself.
+#[derive(Debug)]
+struct Console {
+    /// Set by `use`, for a node with two identities.
+    identity: IdentitySlot,
+    rest: Option<Rest>,
 }
 
 /// A command whose reply comes later.
@@ -130,6 +143,7 @@ enum Awaited {
     /// A new key for this identity.
     Key(IdentitySlot),
     Answer(Question),
+    Access(access::Change),
 }
 
 /// Radio settings of `tempradio`.
@@ -141,12 +155,28 @@ struct TemporaryRadio {
 }
 
 impl State {
-    pub fn new(_boot: &BootState, _now: Instant) -> Self {
+    pub fn new(boot: &BootState, _now: Instant) -> Self {
+        let console = || Console {
+            identity: match boot.config.profile.endpoint() {
+                Some(_) => IdentitySlot::Endpoint,
+                None => IdentitySlot::Relay,
+            },
+            rest: None,
+        };
         Self {
             load: RegionLoad::new(),
             waiting: [None; WAITING],
             temporary_radio: None,
             may_go_back: false,
+            usb: console(),
+            application: console(),
+        }
+    }
+
+    const fn console_mut(&mut self, from: LocalOrigin) -> &mut Console {
+        match from {
+            LocalOrigin::Usb => &mut self.usb,
+            LocalOrigin::Application => &mut self.application,
         }
     }
 
@@ -229,6 +259,10 @@ pub fn on_line(
 
     let to = addressed(ctx, origin);
     let pending = match parse(command, origin, to) {
+        Ok(Command::AccessList) => {
+            return Answered::Now(List::Clients(to).show(ctx, origin, reply));
+        }
+        Ok(Command::Signers) => return Answered::Now(List::Signers.show(ctx, origin, reply)),
         Ok(command) => run(ctx, origin, to, sent_at, command, reply),
         Err(refusal) => {
             refusal.write(origin, reply);
@@ -260,12 +294,8 @@ pub fn on_line(
 const fn addressed(ctx: &Ctx<'_, '_>, origin: Origin) -> IdentitySlot {
     match origin {
         Origin::StockAdmin { identity, .. } | Origin::Signed { identity, .. } => identity,
-        Origin::Usb | Origin::Application | Origin::TrialRevert => {
-            match ctx.node.profile.endpoint() {
-                Some(_) => IdentitySlot::Endpoint,
-                None => IdentitySlot::Relay,
-            }
-        }
+        Origin::Usb | Origin::TrialRevert => ctx.m.command.usb.identity,
+        Origin::Application => ctx.m.command.application.identity,
     }
 }
 
@@ -375,26 +405,46 @@ fn run(
             return Some(ask(ctx, Question::SetSensor(slot)));
         }
 
-        Command::SensorGet(_)
-        | Command::SensorList { .. }
-        | Command::Advert { .. }
-        | Command::Neighbours
-        | Command::RemoveNeighbour(_)
-        | Command::DiscoverNeighbours
-        | Command::SetPermissions { .. }
-        | Command::AccessList
-        | Command::Signers
+        Command::SensorGet(name) => info::sensor(ctx, name.0, reply),
+        Command::SensorList { start } => info::sensors(ctx, start, reply),
+
+        Command::Advert { flood } => nearby::advert(ctx, to, flood, reply),
+        Command::Neighbours => nearby::neighbours(ctx, reply),
+        Command::RemoveNeighbour(key) => {
+            ctx.neighbours.remove(key.as_bytes());
+            reply.push("OK");
+        }
+        Command::DiscoverNeighbours => nearby::discover(ctx, reply),
+
+        Command::SetPermissions { .. }
         | Command::AddSigner(_)
         | Command::RemoveSigner(_)
         | Command::ClearSigner(_)
-        | Command::Relay
-        | Command::EnableRelay(_)
+        | Command::EnableRelay(_) => return access::change(ctx, to, &command, reply),
+        Command::Relay => access::relay(ctx, reply),
+        Command::Use(identity) => use_identity(ctx, origin, identity, reply),
+
+        // `on_line` shows the two lists, which can have more than one part.
+        Command::AccessList
+        | Command::Signers
         | Command::Trial
         | Command::ConfirmTrial
-        | Command::RevertTrial
-        | Command::Use(_) => reply.push(UNSUPPORTED),
+        | Command::RevertTrial => reply.push(UNSUPPORTED),
     }
     None
+}
+
+fn use_identity(ctx: &mut Ctx<'_, '_>, origin: Origin, identity: IdentitySlot, reply: &mut Reply) {
+    let profile = ctx.node.profile;
+    if profile.endpoint().is_none() || !profile.has_relay() {
+        return reply.push("Error, this node has one identity");
+    }
+    let from = match origin {
+        Origin::Application => LocalOrigin::Application,
+        _ => LocalOrigin::Usb,
+    };
+    ctx.m.command.console_mut(from).identity = identity;
+    reply.push("OK");
 }
 
 fn ask(ctx: &mut Ctx<'_, '_>, about: Question) -> (u32, Awaited) {
@@ -469,7 +519,7 @@ fn import_key(
     match roles::import_key(ctx, CommandId(id), to, key) {
         Ok(()) => Some((id, Awaited::Key(to))),
         Err(error) => {
-            error.write(reply);
+            error.write(Awaited::Key(to), reply);
             None
         }
     }
@@ -478,17 +528,30 @@ fn import_key(
 const NO_SUCH_SENSOR: &str = "can't find custom var";
 
 impl CommandError {
-    /// The answer to a command that failed like this, if that has no text of its own for it.
-    fn write(&self, reply: &mut Reply) {
+    /// The answer to a command that failed like this.
+    fn write(&self, what: Awaited, reply: &mut Reply) {
+        if let Awaited::Access(change) = what
+            && let Some(text) = change.refused(self)
+        {
+            return reply.push(text);
+        }
         match self {
             Self::Busy | Self::Change(ChangeError::Busy) => reply.push(BUSY),
             Self::Save(_) | Self::Change(ChangeError::Save(_)) => region::saved(false, reply),
             Self::Change(ChangeError::KeyClash(_)) => {
                 reply.push("Error, starts like the key of the other identity");
             }
+            Self::Change(ChangeError::NoRandom) => reply.push("Error, no random numbers"),
+            Self::Change(ChangeError::Settings(SettingsError::Relay(why))) => {
+                reply.push_args(format_args!("Error, {why}"));
+            }
             Self::Key(_) => settings::key_replaced(None, reply),
+            Self::Full => reply.push("Err - list full"),
+            Self::NotFound => reply.push("Err - not found"),
+            Self::Ambiguous => reply.push("Err - more than one key starts like this"),
+            Self::NotRemoved => reply.push("Err - remove it first"),
             Self::Unsupported => reply.push(UNSUPPORTED),
-            _ => reply.push("Error"),
+            Self::NotAllowed | Self::Change(_) => reply.push("Error"),
         }
     }
 }
@@ -531,7 +594,12 @@ fn whole_lines(text: &str) -> &str {
 }
 
 /// The last reply said that there is more, and has been shown.
-pub fn on_more(_ctx: &mut Ctx<'_, '_>, _from: LocalOrigin) {}
+pub fn on_more(ctx: &mut Ctx<'_, '_>, from: LocalOrigin) {
+    let mut reply = Reply::new("");
+    let style = access::go_on(ctx, from, &mut reply);
+    let id = CommandId(ctx.number());
+    ctx.command_done(id, from.into(), &reply, style);
+}
 
 /// The answer to an [`Action::Ask`](crate::Action::Ask).
 pub fn on_answer(ctx: &mut Ctx<'_, '_>, question: QuestionId, text: Result<&str, ()>) {
@@ -559,7 +627,14 @@ pub fn on_changed(ctx: &mut Ctx<'_, '_>, id: ChangeId, result: Result<Applied, C
     let mut reply = waiting.reply();
     let settings = ctx.cfg.settings();
     match (waiting.what, result) {
-        (Awaited::Setting(name, to), Ok(_)) => name.accepted(settings, to, &mut reply),
+        (Awaited::Setting(name, to), Ok(_)) => {
+            name.accepted(settings, to, &mut reply);
+            let low_battery = settings.relay == RelayMode::On
+                && roles::relay_mode(&ctx.m.roles, settings) == RelayMode::Paused;
+            if name == SettingName::Repeat && low_battery {
+                reply.push(", paused while the battery is low");
+            }
+        }
         (Awaited::Setting(name, _), Err(error)) => name.refused(&error, settings, &mut reply),
         (Awaited::DefaultRegion(new), Ok(_)) => {
             region::default_changed(&ctx.cfg.regions(), new, &mut reply);
@@ -585,10 +660,32 @@ pub fn on_done(ctx: &mut Ctx<'_, '_>, id: CommandId, result: Result<(), CommandE
             let key: Option<&PublicKey> = ctx.cfg.ids().get(slot).map(IdentityKeys::public);
             settings::key_replaced(key, &mut reply);
         }
+        (Awaited::Access(change), Ok(())) => change.done(ctx, &mut reply),
         (_, Ok(())) => reply.push("OK"),
-        (_, Err(error)) => error.write(&mut reply),
+        (what, Err(error)) => error.write(what, &mut reply),
+    }
+    if let (Awaited::Access(access::Change::ClearSigner), Ok(())) = (waiting.what, result) {
+        forget_cleared(ctx);
     }
     waiting.is_done(ctx, &reply);
+}
+
+/// Ends what signers have begun whose row was cleared, because the next one in the row would be
+/// taken for them.
+fn forget_cleared(ctx: &mut Ctx<'_, '_>) {
+    let signers = &ctx.signers.rows;
+    let is_gone = |origin: Origin| match origin {
+        Origin::Signed { signer, .. } => {
+            let row = signers.get(usize::from(signer.0));
+            row.is_none_or(Option::is_none)
+        }
+        _ => false,
+    };
+    let state = &mut ctx.m.command;
+    for row in &mut state.waiting {
+        row.take_if(|waiting| is_gone(waiting.origin));
+    }
+    state.load.end_if(is_gone);
 }
 
 #[cfg(test)]
