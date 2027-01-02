@@ -644,6 +644,28 @@ fn enable_again_same_key() {
 }
 
 #[test]
+fn neighbours_and_clients_stay_while_disabled() {
+    let mut node = Node::without_adverts(sensor_and_relay(RelayMode::On));
+    add_client(&mut node);
+    let advert = direct_frame(PayloadType::Advert, &[], &repeater_advert());
+    hear(&mut node, &advert);
+    let known = |node: &mut Node| {
+        let known = |ctx: &mut Ctx<'_, '_>| {
+            let neighbours: Vec<_> = ctx.neighbours.iter().cloned().collect();
+            (neighbours, ctx.clients.find(RELAY, keys(4).public()))
+        };
+        node.with(known).0
+    };
+    let before = known(&mut node);
+    assert_eq!((before.0.len(), before.1.is_some()), (1, true));
+    for mode in [RelayMode::Disabled, RelayMode::On] {
+        set(&mut node, mode);
+        run(&mut node, SECOND * 100);
+        assert_eq!(known(&mut node), before);
+    }
+}
+
+#[test]
 fn enabling_a_paused_relay_leaves_it_paused() {
     let mut node = Node::new(sensor_and_relay(RelayMode::Paused));
     let (_, actions) = enable(&mut node, true);
@@ -673,7 +695,7 @@ fn new_key_one_try_per_work() {
         let mut node = Node::new(state);
         // Else every node would try the same keys.
         for _ in 0..first {
-            node.with(|ctx| crate::neighbour::random_tag(ctx));
+            node.with(crate::neighbour::random_tag);
         }
         enable(&mut node, true).0.unwrap();
         let (tries, actions) = tries(&mut node);
