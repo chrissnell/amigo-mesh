@@ -2,6 +2,8 @@
 //!
 //! Anyone in the channel can write to it. Its colour, brightness and movement can be changed only
 //! with a signed command, and are kept over a restart.
+//!
+//! It never reports that it can sleep, so it keeps its node awake.
 
 #![no_std]
 
