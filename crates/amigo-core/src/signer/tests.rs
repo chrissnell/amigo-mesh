@@ -6,7 +6,7 @@ use std::vec::Vec;
 
 use super::*;
 use crate::app::tests::{PORT, Pair, Saves, Seen, opened};
-use crate::core::tests::{BUILD_TIME, Node, keys, relaying, take_calls};
+use crate::core::tests::{BUILD_TIME, Node, boot, keys, relaying, take_calls};
 use crate::event::{Body, Destination, Event, SendOptions, SendRequest};
 use crate::pipeline::tests::sealed;
 use crate::types::{IdentityKeys, SendToken, TimeSource};
@@ -812,6 +812,45 @@ fn cleared_and_added_signer_starts_at_the_time() {
     pair.send(0, ON);
     pair.run_secs(3);
     assert_eq!(result(&mut pair), carried_out());
+}
+
+/// Its key left the code, was cleared from the list, and came back with a new program. The node has
+/// lost its clock, and has only the saved mark.
+#[test]
+fn signer_that_comes_back_into_the_code() {
+    let mut pair = pair();
+    let key = *pair.keys[0].public();
+    pair.send(0, ON);
+    pair.run_secs(3);
+    assert_eq!(result(&mut pair), carried_out());
+    let number = row(&pair).last_number;
+
+    let now = pair.nodes[1].now;
+    let mut state = boot();
+    state.keys = [Some(pair.keys[1].clone()), None];
+    state.config.signers = Box::leak(Box::new([key]));
+    state.time = None;
+    let mark = state.clock_mark.time.0;
+    pair.nodes[1] = Node::new(state);
+    pair.nodes[1].now = now;
+    pair.listen(1, PORT, Some(4), false);
+    pair.run_secs(1);
+    let old = command(&pair, T, number);
+    give(&mut pair, &old);
+    assert_eq!(result(&mut pair), only(Status::Stale));
+    pair.take(0);
+
+    // The mark is ahead of the time, so the first command only tells the signer where to go on.
+    pair.run_secs(1);
+    for expected in [
+        Outcome::Failed(FailReason::Stale { last: mark }),
+        Outcome::Delivered,
+    ] {
+        pair.send(0, ON);
+        pair.run_secs(5);
+        assert_eq!(pair.take(0), [Seen::Ended(expected)]);
+    }
+    assert_eq!(pair.got().len(), 1);
 }
 
 #[test]

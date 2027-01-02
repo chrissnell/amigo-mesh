@@ -131,6 +131,17 @@ impl Talk {
         self.actions = self.node.handle(Event::Persisted { token, result });
     }
 
+    /// All jobs, such as to calculate a key.
+    fn work(&mut self) {
+        self.actions.clear();
+        while {
+            let more = self.node.core.work(self.node.now, &mut self.node.out);
+            self.actions.extend(self.node.out.iter());
+            self.node.out.clear();
+            more
+        } {}
+    }
+
     fn answer(&mut self, question: QuestionId, text: Result<&str, ()>) {
         self.actions = self.node.handle(Event::Answer { question, text });
     }
@@ -811,7 +822,6 @@ fn what_is_not_built_says_so() {
         "trial revert",
         "sensor get a",
         "sensor list",
-        &format!("set prv.key {key}{key}"),
     ] {
         talk.expect(USB, line, "Error: unsupported");
         assert_eq!(talk.actions, []);
@@ -859,6 +869,62 @@ fn a_new_key_is_answered_when_it_is_in_use() {
         talk.node.with(|ctx| on_done(ctx, CommandId(77), result));
         assert_eq!(take_done(), [(USB, reply)]);
         assert!(!talk.is_waiting());
+    }
+}
+
+#[test]
+fn a_typed_key_is_saved_before_the_answer() {
+    let typed = |n: u8| {
+        let mut private = [0x40; 64];
+        private[2] = n;
+        let hex: String = private.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("set prv.key {hex}")
+    };
+    let mut talk = Talk::new();
+    let key_of =
+        |talk: &Talk| [ENDPOINT, RELAY].map(|slot| *talk.node.core.public_key(slot).unwrap());
+    let old = [1, 2].map(|n| *keys(n).public());
+    assert_eq!(key_of(&talk), old);
+
+    // Over USB, this is about the endpoint.
+    let changed = [*keys(3).public(), old[1]];
+    let hex: String = changed[0].0.iter().map(|b| format!("{b:02X}")).collect();
+    for (result, reply, after) in [
+        (SAVE_FAILED, "Err - save failed".to_string(), old),
+        (
+            Ok(()),
+            format!("OK, reboot to apply! New pubkey: {hex}"),
+            changed,
+        ),
+    ] {
+        assert_eq!(talk.line(USB, &typed(3)), None);
+        assert_eq!(talk.actions, []);
+        assert_eq!(talk.line(USB, &typed(4)).as_deref(), Some("Err - busy"));
+        talk.work();
+        let token = talk.saving();
+        assert_eq!(take_done(), []);
+        assert_eq!(key_of(&talk), old);
+        talk.saved(token, result);
+        assert_eq!(take_done(), [(USB, reply)]);
+        assert_eq!(key_of(&talk), after);
+        assert!(!talk.is_waiting());
+        // Once only.
+        talk.saved(token, Ok(()));
+        talk.pass(seconds(120));
+        assert_eq!(take_done(), []);
+    }
+
+    // The relay has the first one, and the second is no key at all.
+    for (line, reply) in [
+        (typed(2), "Error, starts like the key of the other identity"),
+        (format!("set prv.key {}", "ff".repeat(64)), "Error, bad key"),
+    ] {
+        assert_eq!(talk.line(USB, &line), None);
+        talk.work();
+        let only_reply = matches!(talk.actions[..], [Action::CommandReply(_)]);
+        assert!(only_reply, "{:?}", talk.actions);
+        assert_eq!(take_done(), [(USB, reply.into())]);
+        assert_eq!(key_of(&talk), changed);
     }
 }
 

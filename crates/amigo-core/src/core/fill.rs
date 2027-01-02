@@ -51,14 +51,17 @@ pub(super) fn channels(channels: &mut Channels<'_>, code: &[CodeChannel]) -> usi
 }
 
 /// A known signer keeps its number, so that old commands stay refused, and so does one that is no
-/// longer in the code. A new one starts at the floor. No row is ever freed for another signer.
-pub(super) fn signers(list: &mut SignerList, code: &[PublicKey]) -> usize {
+/// longer in the code. No row is ever freed for another signer.
+///
+/// A new one starts at the time, as one that a command adds. Its key can have been in the list before.
+/// Without a clock that went on, `time` is the saved mark, and no time before the start was later.
+pub(super) fn signers(list: &mut SignerList, code: &[PublicKey], time: EpochSecs) -> usize {
     for row in list.rows.iter_mut().flatten() {
         if row.source == SignerSource::Code && !code.contains(&row.key) {
             row.removed = true;
         }
     }
-    let floor = list.floor;
+    let start = list.floor.max(time.0);
     let mut add = |key: &PublicKey| {
         let known = list.rows.iter_mut().flatten().find(|row| row.key == *key);
         if let Some(row) = known {
@@ -70,7 +73,7 @@ pub(super) fn signers(list: &mut SignerList, code: &[PublicKey]) -> usize {
             key: *key,
             source: SignerSource::Code,
             removed: false,
-            last_number: floor,
+            last_number: start,
             last_signature: [0; 4],
         });
         Some(())
