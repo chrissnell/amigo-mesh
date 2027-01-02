@@ -123,7 +123,7 @@ pub async fn run<T: Terminal>(mesh: Mesh, mut terminal: T) -> Result<(), Subscri
                         Some(id) => mesh.channel(id).await,
                         None => None,
                     },
-                    text: cut(message.text()),
+                    text: ShortStr::cut(message.text()),
                 });
             }
             Either3::Third(changed) => {
@@ -221,15 +221,9 @@ async fn sender(mesh: Mesh, message: &Message) -> Name {
     match message.sender() {
         Sender::Node(key) | Sender::Room { room: key, .. } => match mesh.contact(key).await {
             Some(contact) => contact.name,
-            None => cut("(removed)"),
+            None => ShortStr::cut("(removed)"),
         },
-        Sender::Claimed(name) => cut(name),
-        _ => cut("?"),
+        Sender::Claimed(name) => ShortStr::cut(name),
+        _ => ShortStr::cut("?"),
     }
-}
-
-/// As much as fits, without half a character.
-fn cut<const N: usize>(text: &str) -> ShortStr<N> {
-    let start = text.get(..text.floor_char_boundary(N));
-    start.and_then(ShortStr::new).unwrap_or_default()
 }

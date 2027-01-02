@@ -683,6 +683,11 @@ impl<'r> Core<'r> {
         self.cfg.settings()
     }
 
+    /// What the application fixed in code.
+    pub const fn node(&self) -> &NodeConfig {
+        &self.node
+    }
+
     pub fn contact(&self, row: ContactRow) -> Option<(ContactId, &ContactEntry)> {
         let id = self.contacts.in_row(row)?;
         Some((id, self.contacts.get(id)?))

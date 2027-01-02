@@ -11,23 +11,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
+use amigo_core::config::StartKind;
 use amigo_core::event::{
     Area, ChangeError, CommandReply, Delivery, EditDone, Outcome, RebootReason,
 };
 use amigo_core::settings::SettingOf;
-use amigo_core::{EditToken, Event, NodeConfig, QuestionId, SendToken, TxToken};
+use amigo_core::{ContactRow, EditToken, Event, NodeConfig, QuestionId, SendToken, TxToken};
 use amigo_flash_mock::MockFlash;
 use amigo_mesh::mesh_task::{Apps, Facts, LogLine};
 use amigo_mesh::radio_task::Time;
 use amigo_mesh::rng::{ChaCha20Rng, NoNoise};
 use amigo_mesh::start::{
-    Boot, Interface, IntoRadio, Kept, Platform, Raw, ResetCause, Resources, Setup, StorePart, start,
+    BoardCell, Boot, Interface, IntoRadio, Kept, Platform, Raw, ResetCause, Resources, Setup,
+    StorePart, start,
 };
 use amigo_mesh::storage::driver::Simulated;
 use amigo_mesh::storage::saver::{Partitions, SeedableRng};
 use amigo_mesh::watchdog::TIMEOUT;
+use amigo_proto::PublicKey;
 use amigo_radio::mock::{Call, CallKind, ManualClock, MockControl, MockRadio};
-use amigo_radio::{Clock, Dbm, Duration, Hertz, Instant, LoraParams, RadioConfig};
+use amigo_radio::{Clock, Dbm, Duration, Frame, Hertz, Instant, LoraParams, RadioConfig};
 
 use crate::storage_common::Shared;
 use crate::storage_common::node::{
@@ -319,7 +322,13 @@ impl Platform for TestChip {
 pub struct AppState {
     pub requests: Vec<Event<'static>>,
     pub seen: Vec<String>,
+    /// Until it comes.
+    pub wanted_name: Option<(ContactRow, PublicKey)>,
+    /// What the interface got when the node started.
+    pub split: Option<(StartKind, &'static BoardCell)>,
     pub looks: u32,
+    /// The raw feed: `heard` or `sent`, the bytes, and the time on air.
+    pub frames: Vec<(String, Vec<u8>, Duration)>,
     pub facts: Facts,
     waker: Option<Waker>,
 }
@@ -343,6 +352,11 @@ impl TestApps {
         std::mem::take(&mut self.0.borrow_mut().seen)
     }
 
+    fn see_frame(&self, what: &str, frame: &[u8], airtime: Duration) {
+        let mut state = self.0.borrow_mut();
+        state.frames.push((what.into(), frame.into(), airtime));
+    }
+
     fn see(&self, what: String) {
         self.0.borrow_mut().seen.push(what);
     }
@@ -358,7 +372,8 @@ impl Interface for TestApps {
     type Handle = Handle;
     type Apps = Self;
 
-    fn split(self) -> (Handle, Self) {
+    fn split(self, start: StartKind, board: &'static BoardCell) -> (Handle, Self) {
+        self.0.borrow_mut().split = Some((start, board));
         (Handle(self.clone()), self)
     }
 }
@@ -381,6 +396,14 @@ impl<L> Apps<L> for TestApps {
         (!state.requests.is_empty()).then(|| state.requests.remove(0))
     }
 
+    fn heard(&mut self, frame: &Frame, airtime: Duration, _: Instant) {
+        self.see_frame("heard", frame.bytes(), airtime);
+    }
+
+    fn sent(&mut self, frame: &[u8], airtime: Duration, _: Instant) {
+        self.see_frame("sent", frame, airtime);
+    }
+
     fn deliver(&mut self, message: Delivery<'_>) {
         self.see(format!("deliver {:?}", message.identity));
     }
@@ -388,6 +411,16 @@ impl<L> Apps<L> for TestApps {
     fn outcome(&mut self, token: SendToken, outcome: Outcome, reply: Option<Delivery<'_>>) {
         let reply = if reply.is_some() { " with reply" } else { "" };
         self.see(format!("outcome {} {outcome:?}{reply}", token.0));
+    }
+
+    fn wanted_name(&self) -> Option<(ContactRow, PublicKey)> {
+        self.0.borrow().wanted_name
+    }
+
+    fn name(&mut self, name: Option<&[u8]>) {
+        self.0.borrow_mut().wanted_name = None;
+        let name = name.map(|name| std::str::from_utf8(name).unwrap());
+        self.see(format!("name {name:?}"));
     }
 
     fn edited(&mut self, _: EditToken, result: Result<EditDone, ChangeError>) {

@@ -218,6 +218,10 @@ async fn report(mesh: Mesh, base: PublicKey, reading: &[u8]) -> bool {
 `Outgoing::command` is the same with a signature, for a node that has this one on its list. To reach
 a contact that sleeps, add `hold_until_heard(limit)`.
 
+**To several contacts, one after the other.** Wait for the outcome of one message before you write to
+the next contact. Nodes confirm after a fixed short time. If two get a message at the same moment and
+do not hear each other, both confirm at once, and you may hear neither, at every attempt.
+
 | Message | Most bytes |
 |---|---|
 | `text` | 160 |
@@ -455,4 +459,68 @@ message is on its way: drop the application, and call `restart`. The larger exam
 
 ## How do I start applications in `main`?
 
-This section comes with the first firmware that runs applications. Until then, run them in tests.
+Put the memory that all applications share in a `static`, start the node with it, and give each
+application its own `Mesh`:
+
+```rust
+use amigo_mesh::handle::{AppResources, Mesh};
+use amigo_mesh::radio_task::Time;
+use amigo_mesh::start::{Boot, ConsolePort, IntoRadio, Platform, Resources, Setup, start};
+use amigo_mesh::storage::driver::FlashDriver;
+use embassy_futures::join::{join, join3, join4};
+
+/// 6 subscriptions with 4 messages each, and 4 sends. Add up what your applications need.
+type Memory = AppResources<6, 4, 4>;
+static APPS: Memory = AppResources::new();
+
+/// What belongs to the board. `main` makes it, with `interface: &APPS`.
+type Board<R, D, T, P> = Setup<R, D, T, P, &'static Memory>;
+
+async fn run_node<R: IntoRadio, D: FlashDriver, T: Time + Clone, P: Platform>(
+    memory: &'static mut Resources<D>,
+    board: Board<R, D, T, P>,
+) {
+    match start(memory, board) {
+        Ok(Boot::Normal(node)) => {
+            let (applications, console, radio, mesh) = node.split();
+            let (_sleep, [answers, display]) = applications.split();
+            let applications = join(run_answers(answers), run_display(display));
+            join4(radio.run(), mesh.run(), run_console(console), applications).await;
+        }
+        // The storage cannot be read. The console can still repair the node, but there is nothing
+        // to give to an application.
+        Ok(Boot::Safe(node)) => {
+            let (console, radio, mesh) = node.split();
+            join3(radio.run(), mesh.run(), run_console(console)).await;
+        }
+        Err(_) => panic!("a store is not inside the flash"),
+    }
+}
+
+async fn run_answers(mesh: Mesh) {
+    mesh.can_sleep(None);
+}
+
+async fn run_display(mesh: Mesh) {
+    mesh.can_sleep(None);
+}
+
+async fn run_console(mut console: ConsolePort<'static>) {
+    loop {
+        let reply = console.next_reply().await;
+        println!("{}", reply.text());
+    }
+}
+```
+
+- This needs the crate `embassy-futures`.
+- **Never give the same `Mesh` to two applications**, or one of them could put the node to sleep while
+  the other works. If `main` itself sends or receives, it takes one too.
+- If there is not enough memory in `APPS`, `subscribe` and `send` return an error. Nothing else
+  happens, so handle it, and show it in a test.
+- On the chip, do not run everything in one executor as above. The radio goes on an interrupt
+  executor, and the mesh in a thread with a higher priority than the applications. An application
+  can then calculate for as long as it likes, and the node goes on.
+- A `Mesh` can be used from every priority, and by several tasks at once.
+- `main` keeps `Sleep`. `sleep.shutdown(..)` waits until all applications agree. This version of the
+  library cannot sleep yet, and answers `StayAwake::NotAllowed`.
