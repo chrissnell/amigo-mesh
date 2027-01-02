@@ -11,15 +11,16 @@ use std::rc::Rc;
 use std::task::{Context, Waker};
 use std::time::Duration as Time;
 
-use amigo_core::NodeConfig;
-use amigo_core::config::Profile;
+use amigo_core::config::{CodeContact, Profile};
 use amigo_core::event::BoardState;
 use amigo_core::limits::SENSOR_SETTINGS;
 use amigo_core::settings::{RelayMode, SettingOf};
+use amigo_core::{ContactFlags, NodeConfig};
 use amigo_mesh::handle::*;
 use amigo_mesh::start::{MAX_RADIO_REBOOTS, ResetCause};
-use amigo_radio::Clock;
 use amigo_radio::airtime::time_on_air;
+use amigo_radio::mock::Cure;
+use amigo_radio::{Clock, Verdict};
 use apps_common::*;
 use node_common::*;
 use storage_common::node::{CONFIG, blank_chip, contact, lived_in, meta, restart};
@@ -109,6 +110,30 @@ fn battery_reaches_the_status_and_small_changes_wake_nobody() {
     }
 }
 
+#[test]
+fn short_repair_of_the_radio_is_counted_and_wakes_nobody() {
+    let mut world = World::new();
+    world.add(blank_chip(), named("Ann"));
+    let mesh = world.mesh(0);
+    world.advance(secs(2));
+    assert_eq!(mesh.status().radio_repairs, 0);
+    let news = count_news(&mut world, mesh);
+    world.advance(secs(2));
+    *news.borrow_mut() = 0;
+    for repairs in 1..3 {
+        world.devices[0]
+            .radio
+            .fault(Verdict::NotReceiving, Cure::Configure);
+        world.advance(secs(62));
+        let status = mesh.status();
+        assert_eq!(
+            (status.radio, status.radio_repairs),
+            (Radio::Ready, repairs)
+        );
+    }
+    assert_eq!(*news.borrow(), 0);
+}
+
 // ---- Contacts and channels ----
 
 #[test]
@@ -167,6 +192,47 @@ fn contacts_come_once_each_with_its_name() {
 }
 
 // ---- Sending ----
+
+/// What the node answers to a command with the signature of an admin.
+fn ask_admin(world: &mut World, admin: Mesh, node: PublicKey, line: &'static str) -> String {
+    let message = Outgoing::command(node, Port::ADMIN, line.as_bytes()).want_reply();
+    let sent = async move { admin.send_and_wait(message).await };
+    let Outcome::Replied(reply) = world.finish(secs(60), sent) else {
+        panic!("no answer to {line}");
+    };
+    String::from_utf8(reply.bytes().to_vec()).unwrap()
+}
+
+#[test]
+fn radio_can_be_changed_over_the_mesh_once_the_image_is_confirmed() {
+    const CHANGE: &str = "set radio 869.618,62.5,7,5";
+    let (mut world, keys) = acquainted(["Ann", "Node"]);
+    let ann = world.mesh(0);
+
+    // The second node again, after an update.
+    let contact = CodeContact::new("Ann", keys[0], NodeType::CHAT, ContactFlags::default());
+    let config = NodeConfig {
+        contacts: vec![contact].leak(),
+        signers: vec![keys[0]].leak(),
+        ..named("Node")
+    };
+    let flash = world.devices[1].flash.borrow().clone();
+    world.devices[1].is_away = true;
+    world.image_confirmed = false;
+    let node = world.add(flash, config);
+    world.advance(secs(10));
+
+    let refused = "Error, new firmware is not confirmed yet";
+    assert_eq!(ask_admin(&mut world, ann, keys[1], CHANGE), refused);
+    world.advance(secs(600));
+    assert_eq!(ask_admin(&mut world, ann, keys[1], CHANGE), refused);
+
+    world.devices[node].board.confirm_image();
+    world.advance(secs(2));
+    let accepted = ask_admin(&mut world, ann, keys[1], CHANGE);
+    assert!(accepted.starts_with("OK"), "{accepted}");
+    assert!(!world.devices[node].chip.watchdog_bites());
+}
 
 fn in_sign(_: usize, config: NodeConfig) -> NodeConfig {
     in_channel("sign", config)

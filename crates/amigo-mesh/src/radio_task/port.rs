@@ -99,6 +99,12 @@ pub struct Report {
     pub health: Option<Health>,
 }
 
+impl Report {
+    pub(crate) const fn repairs(&self) -> u32 {
+        self.counters.restarts.saturating_add(self.counters.resets)
+    }
+}
+
 enum Tx<T> {
     None,
     Posted { token: T, access: Access },

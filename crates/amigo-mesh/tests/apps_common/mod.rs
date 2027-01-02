@@ -48,6 +48,8 @@ pub struct World {
     pub devices: Vec<Device>,
     /// Every frame and who sent it.
     pub air: Vec<(Instant, usize, Vec<u8>)>,
+    /// For the nodes that are added from now on.
+    pub image_confirmed: bool,
     next_seed: u64,
 }
 
@@ -57,6 +59,7 @@ impl World {
             executor: Executor::new(&TestTime::new()),
             devices: Vec::new(),
             air: Vec::new(),
+            image_confirmed: true,
             next_seed: 1,
         }
     }
@@ -96,7 +99,7 @@ impl World {
                 time,
                 platform: chip.clone(),
                 interface: resources,
-                image_confirmed: true,
+                image_confirmed: self.image_confirmed,
                 config,
             },
         )
