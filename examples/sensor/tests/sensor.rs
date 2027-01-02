@@ -7,12 +7,13 @@ use std::time::Duration;
 use amigo_flash_mock::MockFlash;
 use amigo_mesh::fake::{FakeDelay, FakeKv, FakeMesh, Sent, reply};
 use amigo_mesh::handle::{
-    FailReason, KvError, NodeType, Outcome, PublicKey, Radio, Reading, ReadingKind, StayAwake,
+    FailReason, KvError, NodeType, Outcome, PublicKey, Radio, Reading, ReadingKind,
 };
 use amigo_outbox::{Outbox, ThinOlder};
 use sensor::{PORT, Probe, RECORD, STORED, run};
 
 const RECEIVER: PublicKey = PublicKey([0x33; 32]);
+const LISTEN: Duration = Duration::from_secs(30);
 const PAGES: u32 = 4;
 const FLASH: u32 = PAGES * 4096;
 
@@ -74,17 +75,20 @@ impl Device {
 
     /// One cycle. `receiver` says what becomes of each report. Returns the time of sleep.
     fn cycle(&mut self, mut receiver: impl FnMut(&Sent) -> Outcome) -> Duration {
+        let (mut sleep, [mesh]) = self.fake.split();
         let mut app = pin!(run(
-            self.fake.mesh(),
+            mesh,
             self.flash.handle("sensor"),
             self.outbox.as_mut().unwrap(),
             &mut self.distance,
             self.delay.clone(),
             RECEIVER,
         ));
+        let mut shutdown = pin!(sleep.shutdown(LISTEN, None));
         loop {
-            if let Poll::Ready(result) = self.fake.run(app.as_mut()) {
-                return result.unwrap().wake_after();
+            assert!(self.fake.run(app.as_mut()).is_pending());
+            if let Poll::Ready(permit) = self.fake.run(shutdown.as_mut()) {
+                return permit.unwrap().wake_after().unwrap();
             }
             let sent = self.fake.take_sent();
             assert_eq!(sent.len(), 1, "the sensor waits for something else");
@@ -205,16 +209,17 @@ fn restart_in_the_middle_of_a_send() {
 #[test]
 fn admin_changes_the_interval_before_sleep() {
     let mut device = Device::new();
-    device.fake.keep_listening(true);
     {
+        let (mut sleep, [mesh]) = device.fake.split();
         let mut app = pin!(run(
-            device.fake.mesh(),
+            mesh,
             device.flash.handle("sensor"),
             device.outbox.as_mut().unwrap(),
             &mut device.distance,
             device.delay.clone(),
             RECEIVER,
         ));
+        let mut shutdown = pin!(sleep.shutdown(LISTEN, None));
         let fake = &mut device.fake;
         assert!(fake.run(app.as_mut()).is_pending());
         let sent = fake.take_sent();
@@ -238,33 +243,37 @@ fn admin_changes_the_interval_before_sleep() {
         assert!(fake.request_setting("interval", "80"));
         assert!(fake.run(app.as_mut()).is_pending());
         fake.end_setting_time();
+        // The old value must be saved again before the node can sleep.
+        assert!(fake.run(shutdown.as_mut()).is_pending());
         device.flash.release();
         assert!(fake.run(app.as_mut()).is_pending());
         assert_eq!(fake.setting("interval"), Some("60"));
 
-        fake.keep_listening(false);
-        let Poll::Ready(permit) = fake.run(app.as_mut()) else {
+        let Poll::Ready(permit) = fake.run(shutdown) else {
             panic!("it does not sleep");
         };
-        assert_eq!(permit.unwrap().wake_after(), Duration::from_secs(60));
+        let sleep = permit.unwrap().wake_after();
+        assert_eq!(sleep, Some(Duration::from_secs(60)));
     }
     let mut device = device.restart();
     let sleep = device.cycle(|_| reply(STORED));
     assert_eq!(sleep, Duration::from_secs(60));
 }
 
+/// Another application on the same device never agrees.
 #[test]
-fn node_that_must_stay_awake_goes_on_measuring() {
+fn goes_on_measuring_while_the_node_stays_awake() {
     let mut device = Device::new();
-    device.fake.refuse_sleep(Some(StayAwake::Relaying));
+    let (mut sleep, [mesh, _other]) = device.fake.split();
     let mut app = pin!(run(
-        device.fake.mesh(),
+        mesh,
         device.flash.handle("sensor"),
         device.outbox.as_mut().unwrap(),
         &mut device.distance,
         device.delay.clone(),
         RECEIVER,
     ));
+    let mut shutdown = pin!(sleep.shutdown(LISTEN, None));
     for distance in 1000..1003 {
         assert!(device.fake.run(app.as_mut()).is_pending());
         let sent = device.fake.take_sent();
@@ -272,6 +281,7 @@ fn node_that_must_stay_awake_goes_on_measuring() {
         device.fake.end(sent[0].id, reply(STORED));
         assert!(device.fake.run(app.as_mut()).is_pending());
         assert_eq!(device.delay.waiting(), Some(Duration::from_secs(900)));
+        assert!(device.fake.run(shutdown.as_mut()).is_pending());
         device.delay.elapse();
     }
 }

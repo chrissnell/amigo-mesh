@@ -1,6 +1,8 @@
 //! A hand-held device that sends texts to people and channels, and shows what comes in.
 //!
 //! What it shows is only in memory, and gone after a restart.
+//!
+//! It never reports that it can sleep, so it keeps its node awake.
 
 #![no_std]
 

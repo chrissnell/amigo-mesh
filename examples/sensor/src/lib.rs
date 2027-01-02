@@ -3,15 +3,17 @@
 //! Every reading is kept in flash until the receiver says that it has stored it. So none is lost
 //! while a relay or the radio is away, or if the power fails.
 //!
-//! [`run`] is one cycle. The board measures again by starting after the sleep.
+//! Between two readings it lets the node sleep, and saves before that. If the node does sleep, the
+//! sensor starts anew and measures at once.
 
 #![no_std]
 
+use core::convert::Infallible;
 use core::time::Duration;
 
 use amigo_mesh::handle::{
     Either, Kv, Mesh, Outcome, Outgoing, Port, PublicKey, Reading, SettingError, SettingRequest,
-    SleepPermit, StayAwake, select,
+    select,
 };
 use amigo_outbox::{FullPolicy, Outbox, Record, Seq};
 use embedded_hal_async::delay::DelayNs;
@@ -34,8 +36,6 @@ const DISTANCE: u8 = 2;
 /// Key of the seconds between two readings, and the name that an admin uses for them.
 const INTERVAL: &str = "interval";
 const DEFAULT_INTERVAL: u32 = 900;
-/// Time after a report for other nodes to send what they hold for this one.
-const LISTEN: Duration = Duration::from_secs(30);
 
 /// What measures. The board implements it.
 pub trait Probe {
@@ -43,8 +43,7 @@ pub trait Probe {
     fn measure(&mut self) -> impl Future<Output = Option<u32>>;
 }
 
-/// Measures, reports, and returns when the board can sleep. If the node must stay awake, this
-/// goes on measuring.
+/// Measures, reports, and waits for the next time. It returns only if the node has no room for it.
 pub async fn run<P, D, F, L, const PAGES: usize, const BUFFER: usize>(
     mesh: Mesh,
     kv: Kv,
@@ -52,7 +51,7 @@ pub async fn run<P, D, F, L, const PAGES: usize, const BUFFER: usize>(
     mut probe: P,
     mut delay: D,
     receiver: PublicKey,
-) -> Result<SleepPermit, SettingError>
+) -> Result<Infallible, SettingError>
 where
     P: Probe,
     D: DelayNs,
@@ -73,21 +72,15 @@ where
         report(mesh, outbox, receiver).await;
 
         loop {
-            let sleep = Duration::from_secs(interval.into());
-            match mesh.shutdown(sleep, LISTEN).await {
-                Ok(permit) => return Ok(permit),
-                Err(StayAwake::CommandWaits) => match setting.try_next() {
-                    Some(request) => change(&mut interval, kv, request).await,
-                    // It waits for another application on this device.
-                    None => delay.delay_ms(1000).await,
-                },
-                Err(_) => break,
+            // Everything is in flash now, so it does not matter if this is the end.
+            mesh.can_sleep(Some(Duration::from_secs(interval.into())));
+            let wait = delay.delay_ms(interval.saturating_mul(1000));
+            match select(setting.next(), wait).await {
+                Either::First(request) => change(&mut interval, kv, request).await,
+                Either::Second(()) => break,
             }
         }
-        let wait = delay.delay_ms(interval.saturating_mul(1000));
-        if let Either::First(request) = select(setting.next(), wait).await {
-            change(&mut interval, kv, request).await;
-        }
+        mesh.busy();
     }
 }
 

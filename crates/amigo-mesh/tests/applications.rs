@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use amigo_mesh::fake::{FakeDelay, FakeKv, FakeMesh, Incoming, SenderSees, SentId, SentTo, reply};
 use amigo_mesh::handle::{
-    Changed, ChannelId, Db, Dbm, FailReason, Filter, KvError, Mesh, Message, NodeType, Outcome,
-    Outgoing, Port, PublicKey, Radio, Reading, ReadingKind, ReplyError, Resources, Sender,
-    SettingError, ShortStr, Signal, SleepPermit, Status, StayAwake, SubscribeError, Subscription,
+    Changed, ChannelId, Db, Dbm, FailReason, Filter, KvError, Message, NodeType, Outcome, Outgoing,
+    Port, PublicKey, Radio, Reading, ReadingKind, ReplyError, Resources, Sender, SettingError,
+    ShortStr, Signal, Sleep, SleepPermit, Status, StayAwake, SubscribeError, Subscription,
     TelemetryError, Ticket, TooLate, Trust,
 };
 
@@ -803,85 +803,226 @@ fn settings_are_checked() {
 
 // ---- Sleep ----
 
+const MINUTE: Duration = Duration::from_secs(60);
 const NIGHT: Duration = Duration::from_secs(8 * 3600);
 const WINDOW: Duration = Duration::from_secs(30);
 
-async fn shutdown(mesh: Mesh) -> Result<SleepPermit, StayAwake> {
-    mesh.shutdown(NIGHT, WINDOW).await
+/// Asks for sleep, and gets the answer without a wait.
+fn sleeps(fake: &mut FakeMesh, sleep: &mut Sleep) -> Result<SleepPermit, StayAwake> {
+    now(fake, sleep.shutdown(WINDOW, None))
+}
+
+/// The node stays awake because of its applications.
+fn stays_awake(fake: &mut FakeMesh, sleep: &mut Sleep) -> bool {
+    fake.run(pin!(sleep.shutdown(WINDOW, None))).is_pending()
+}
+
+#[test]
+fn node_sleeps_when_all_agree_until_the_first_must_wake() {
+    let mut fake = fake();
+    let (mut sleep, [one, two, three]) = fake.split();
+    {
+        let mut shutdown = pin!(sleep.shutdown(WINDOW, None));
+        assert!(fake.run(shutdown.as_mut()).is_pending());
+        one.can_sleep(Some(NIGHT));
+        two.can_sleep(Some(MINUTE));
+        // The third has said nothing.
+        assert!(fake.run(shutdown.as_mut()).is_pending());
+        three.can_sleep(None);
+        fake.advance(Duration::from_secs(10));
+        let Poll::Ready(Ok(permit)) = fake.run(shutdown.as_mut()) else {
+            panic!("it stays awake");
+        };
+        // The time began when the mesh saw the report, before these 10 seconds.
+        assert_eq!(permit.wake_after(), Some(MINUTE - Duration::from_secs(10)));
+    }
+    two.can_sleep(None);
+    let permit = sleeps(&mut fake, &mut sleep).unwrap();
+    assert_eq!(permit.wake_after(), Some(NIGHT - Duration::from_secs(10)));
+    drop(permit);
+    one.can_sleep(None);
+    assert_eq!(sleeps(&mut fake, &mut sleep).unwrap().wake_after(), None);
+}
+
+#[test]
+fn application_is_busy_again_when_its_time_has_come() {
+    let mut fake = fake();
+    let (mut sleep, [one, two]) = fake.split();
+    one.can_sleep(Some(MINUTE));
+    assert!(stays_awake(&mut fake, &mut sleep));
+    fake.advance(MINUTE);
+    two.can_sleep(None);
+    assert!(stays_awake(&mut fake, &mut sleep));
+    one.can_sleep(Some(MINUTE));
+    assert!(sleeps(&mut fake, &mut sleep).is_ok());
+}
+
+#[test]
+fn report_can_be_taken_back_at_the_last_moment() {
+    let mut fake = fake();
+    let (mut sleep, [one, two]) = fake.split();
+    one.can_sleep(None);
+    two.can_sleep(None);
+    fake.keep_listening(true);
+    let mut shutdown = pin!(sleep.shutdown(WINDOW, None));
+    assert!(fake.run(shutdown.as_mut()).is_pending());
+    two.busy();
+    fake.keep_listening(false);
+    assert!(fake.run(shutdown.as_mut()).is_pending());
+    assert!(send_works(&mut fake));
+    two.can_sleep(None);
+    assert!(fake.run(shutdown).is_ready());
+}
+
+#[test]
+fn one_that_hangs_is_reported_and_the_main_program_decides() {
+    let mut fake = fake();
+    let (mut sleep, [good, hangs]) = fake.split();
+    let mut commands = hangs.subscribe(Filter::port(PORT).from_admin()).unwrap();
+    let _setting = hangs.telemetry().setting("interval", 1).unwrap();
+    good.can_sleep(Some(NIGHT));
+    let limit = Some(MINUTE * 10);
+    {
+        let mut shutdown = pin!(sleep.shutdown(WINDOW, limit));
+        assert!(fake.run(shutdown.as_mut()).is_pending());
+        fake.advance(MINUTE * 9);
+        assert!(fake.run(shutdown.as_mut()).is_pending());
+        fake.advance(MINUTE);
+        let Poll::Ready(result) = fake.run(shutdown) else {
+            panic!("it waits for ever");
+        };
+        assert_eq!(result.unwrap_err(), StayAwake::ApplicationBusy { place: 1 });
+    }
+    // Nothing has changed.
+    assert!(send_works(&mut fake));
+    let command = || Incoming::command(ANN, PORT, b"1");
+    assert_eq!(fake.receive(command()), SenderSees::Delivered);
+
+    fake.keep_listening(true);
+    let mut anyway = pin!(sleep.shutdown_anyway(WINDOW, MINUTE));
+    assert!(fake.run(anyway.as_mut()).is_pending());
+    // From here on, nothing is accepted that would be lost.
+    assert_eq!(fake.receive(command()), SenderSees::Busy);
+    assert!(!fake.request_setting("interval", "2"));
+    fake.keep_listening(false);
+    let Poll::Ready(permit) = fake.run(anyway) else {
+        panic!("it asks the applications");
+    };
+    assert_eq!(permit.unwrap().wake_after(), Some(MINUTE));
+    now(&mut fake, async {});
+    assert!(commands.try_next().is_some());
+    assert_eq!(fake.receive(command()), SenderSees::Delivered);
+}
+
+/// The limit is for one stretch, and not for the whole wait.
+#[test]
+fn limit_begins_again_after_all_have_agreed() {
+    let mut fake = fake();
+    let (mut sleep, [app]) = fake.split();
+    fake.keep_listening(true);
+    let mut shutdown = pin!(sleep.shutdown(WINDOW, Some(MINUTE)));
+    for _ in 0..3 {
+        assert!(fake.run(shutdown.as_mut()).is_pending());
+        fake.advance(MINUTE / 2);
+        app.can_sleep(None);
+        assert!(fake.run(shutdown.as_mut()).is_pending());
+        app.busy();
+    }
+}
+
+#[test]
+fn sleep_anyway_wakes_early_for_one_that_agreed() {
+    let mut fake = fake();
+    let (mut sleep, [app, _hangs]) = fake.split();
+    app.can_sleep(Some(MINUTE));
+    let permit = now(&mut fake, sleep.shutdown_anyway(WINDOW, NIGHT));
+    assert_eq!(permit.unwrap().wake_after(), Some(MINUTE));
 }
 
 #[test]
 fn sleep_ends_every_ticket() {
     let mut fake = fake();
-    let (ticket, _) = send(&mut fake, Outgoing::text(ANN, "hello"));
-    let mesh = fake.mesh();
-    let permit = now(&mut fake, shutdown(mesh)).unwrap();
-    assert_eq!(permit.wake_after(), NIGHT);
+    let (mut sleep, [mesh]) = fake.split();
+    let ticket = mesh.send(Outgoing::text(ANN, "hello")).unwrap();
+    mesh.can_sleep(Some(NIGHT));
+    let _permit = sleeps(&mut fake, &mut sleep).unwrap();
     let failed = Outcome::Failed(FailReason::ShuttingDown);
     assert_eq!(ticket.try_outcome(), Some(failed.clone()));
     let late = mesh.send_and_wait(Outgoing::text(ANN, "late"));
     assert_eq!(now(&mut fake, late), failed);
 }
 
+/// Of every kind, from the arrival to the next report.
 #[test]
-fn command_while_listening_is_not_lost() {
-    let mut fake = fake();
-    let mesh = fake.mesh();
-    let mut commands = mesh.subscribe(Filter::port(PORT).from_admin()).unwrap();
-    fake.keep_listening(true);
-    {
-        let mut shutdown = pin!(shutdown(mesh));
+fn what_arrives_keeps_the_node_awake() {
+    for (filter, message) in [
+        (Filter::text(), Incoming::text(ANN, "1")),
+        (Filter::port(PORT), Incoming::data(ANN, PORT, b"1")),
+        (
+            Filter::port(PORT).from_admin(),
+            Incoming::command(ANN, PORT, b"1"),
+        ),
+    ] {
+        let mut fake = fake();
+        let (mut sleep, [app, other]) = fake.split();
+        let mut messages = app.subscribe(filter).unwrap();
+        app.can_sleep(None);
+        other.can_sleep(None);
+        fake.keep_listening(true);
+        let mut shutdown = pin!(sleep.shutdown(WINDOW, None));
         assert!(fake.run(shutdown.as_mut()).is_pending());
-        assert_eq!(
-            fake.receive(Incoming::command(ANN, PORT, b"wait")),
-            SenderSees::Delivered
-        );
-        let Poll::Ready(result) = fake.run(shutdown.as_mut()) else {
-            panic!("it sleeps with a command");
-        };
-        assert_eq!(result.unwrap_err(), StayAwake::CommandWaits);
+        assert_eq!(fake.receive(message), SenderSees::Delivered);
+        fake.keep_listening(false);
+        assert!(fake.run(shutdown.as_mut()).is_pending());
+        // It has not been read, so a report does not help.
+        app.can_sleep(None);
+        assert!(fake.run(shutdown.as_mut()).is_pending());
+        assert!(messages.try_next().is_some());
+        assert!(fake.run(shutdown.as_mut()).is_pending());
+        app.can_sleep(None);
+        assert!(fake.run(shutdown).is_ready());
     }
-    fake.keep_listening(false);
-    let again = now(&mut fake, shutdown(mesh));
-    assert_eq!(again.unwrap_err(), StayAwake::CommandWaits);
-    assert_eq!(commands.try_next().unwrap().bytes(), b"wait");
-    assert!(now(&mut fake, shutdown(mesh)).is_ok());
+}
+
+#[test]
+fn message_that_the_filter_rejects_changes_no_report() {
+    let mut fake = fake();
+    let (mut sleep, [app]) = fake.split();
+    let filter = Filter::text().matching(|message| message.text() == "open");
+    let mut texts = app.subscribe(filter).unwrap();
+    app.can_sleep(None);
+    assert_eq!(
+        fake.receive(Incoming::text(ANN, "hello")),
+        SenderSees::Delivered
+    );
+    assert!(stays_awake(&mut fake, &mut sleep));
+    assert!(texts.try_next().is_none());
+    assert!(sleeps(&mut fake, &mut sleep).is_ok());
 }
 
 #[test]
 fn setting_without_an_answer_keeps_the_node_awake() {
     let mut fake = fake();
-    let mesh = fake.mesh();
-    let mut interval = mesh.telemetry().setting("interval", "900").unwrap();
+    let (mut sleep, [app]) = fake.split();
+    let mut interval = app.telemetry().setting("interval", "900").unwrap();
+    app.can_sleep(None);
     assert!(fake.request_setting("interval", "60"));
-    assert_eq!(
-        now(&mut fake, shutdown(mesh)).unwrap_err(),
-        StayAwake::CommandWaits
-    );
+    assert!(stays_awake(&mut fake, &mut sleep));
     interval.try_next().unwrap().accept().unwrap();
-    assert!(now(&mut fake, shutdown(mesh)).is_ok());
+    assert!(stays_awake(&mut fake, &mut sleep));
+    app.can_sleep(None);
+    assert!(sleeps(&mut fake, &mut sleep).is_ok());
 }
 
 #[test]
-fn dropped_shutdown_changes_nothing() {
+fn node_can_refuse_to_sleep() {
     let mut fake = fake();
-    let mesh = fake.mesh();
-    fake.keep_listening(true);
-    {
-        let mut first = pin!(shutdown(mesh));
-        assert!(fake.run(first.as_mut()).is_pending());
-        assert_eq!(now(&mut fake, shutdown(mesh)).unwrap_err(), StayAwake::Busy);
-        assert!(fake.run(first.as_mut()).is_pending());
-    }
-    fake.keep_listening(false);
-    let (ticket, _) = send(&mut fake, Outgoing::text(ANN, "hello"));
-    assert_eq!(ticket.try_outcome(), None);
+    let (mut sleep, [app]) = fake.split();
+    app.can_sleep(None);
     fake.refuse_sleep(Some(StayAwake::Relaying));
-    assert_eq!(
-        now(&mut fake, shutdown(mesh)).unwrap_err(),
-        StayAwake::Relaying
-    );
-    assert_eq!(ticket.try_outcome(), None);
+    let result = sleeps(&mut fake, &mut sleep);
+    assert_eq!(result.unwrap_err(), StayAwake::Relaying);
+    assert!(send_works(&mut fake));
 }
 
 // ---- Storage ----
@@ -997,13 +1138,13 @@ fn application_that_never_waits_is_noticed() {
 #[test]
 fn futures_can_be_sent() {
     fn sendable<T: Send>(_: T) {}
-    let mesh = FakeMesh::new().mesh();
+    let (mut sleep, [mesh]) = FakeMesh::new().split();
     let mut texts = mesh.subscribe(Filter::text()).unwrap();
     sendable(texts.next());
     sendable(mesh.send_and_wait(Outgoing::text(ANN, "hello")));
     sendable(mesh.contact(ANN));
     sendable(mesh.changes());
-    sendable(shutdown(mesh));
+    sendable(sleep.shutdown(WINDOW, None));
 }
 
 /// Every application pays for this, so a change must be noticed.
@@ -1031,26 +1172,28 @@ fn send_works(fake: &mut FakeMesh) -> bool {
 #[test]
 fn node_goes_on_if_the_permit_is_dropped() {
     let mut fake = fake();
-    let mesh = fake.mesh();
+    let (mut sleep, [mesh]) = fake.split();
+    let _texts = mesh.subscribe(Filter::text()).unwrap();
+    mesh.can_sleep(None);
     let text = || Incoming::text(ANN, "hello");
-    let permit = now(&mut fake, shutdown(mesh)).unwrap();
+    let permit = sleeps(&mut fake, &mut sleep).unwrap();
     assert!(!send_works(&mut fake));
     assert_eq!(fake.receive(text()), SenderSees::Nothing);
     drop(permit);
-    let _texts = mesh.subscribe(Filter::text()).unwrap();
-    assert_eq!(fake.receive(text()), SenderSees::Delivered);
     assert!(send_works(&mut fake));
-    assert!(now(&mut fake, shutdown(mesh)).is_ok());
+    assert!(sleeps(&mut fake, &mut sleep).is_ok());
+    assert_eq!(fake.receive(text()), SenderSees::Delivered);
 }
 
 #[test]
 fn node_goes_on_if_the_answer_is_not_fetched() {
     let mut fake = fake();
-    let mesh = fake.mesh();
+    let (mut sleep, [mesh]) = fake.split();
+    mesh.can_sleep(None);
     {
-        let mut sleep = pin!(shutdown(mesh));
+        let mut shutdown = pin!(sleep.shutdown(WINDOW, None));
         let mut cx = Context::from_waker(Waker::noop());
-        assert!(sleep.as_mut().poll(&mut cx).is_pending());
+        assert!(shutdown.as_mut().poll(&mut cx).is_pending());
         // The mesh answers, and something else ends the wait before the next poll.
         now(&mut fake, async {});
         assert!(!send_works(&mut fake));
