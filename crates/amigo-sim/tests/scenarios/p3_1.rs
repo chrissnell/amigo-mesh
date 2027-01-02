@@ -393,14 +393,18 @@ fn stuck_channel() {
                 waited
             })
         };
-        line.map(|relay| w.fault(relay, Fault::BusyHeld(true)).now());
+        for relay in line {
+            w.fault(relay, Fault::BusyHeld(true));
+        }
         for text in ["one", "two", "three"] {
             for waited in waits(w, text) {
                 let expected = secs(4)..secs(9);
                 assert!(expected.contains(&waited), "{relays:?} {waited:?}");
             }
         }
-        line.map(|relay| w.fault(relay, Fault::BusyHeld(false)).now());
+        for relay in line {
+            w.fault(relay, Fault::BusyHeld(false));
+        }
         for (i, relay) in line.into_iter().enumerate() {
             if relays.is_ours(i) {
                 let status = w.node::<CoreNode>(relay).core().status();

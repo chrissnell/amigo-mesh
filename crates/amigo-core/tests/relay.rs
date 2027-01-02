@@ -9,7 +9,7 @@ use amigo_core::core::Core;
 use amigo_core::settings::{RelayMode, Rules};
 use amigo_core::types::{ClockMark, EpochSecs, IdentityKeys, IdentitySlot, Link, TxToken};
 use amigo_core::{Action, Actions, BootState, CoreResources, Event, NodeConfig, Settings};
-use amigo_radio::{Access, Db, Dbm, Duration, Hertz, Instant, LoraParams, RadioState};
+use amigo_radio::{Access, Db, Dbm, Hertz, Instant, LoraParams, RadioState};
 use amigo_stock::{
     Files, Functions, PacketSpec, Program, RadioSettings, StockLib, StockNode, Version,
 };
@@ -27,7 +27,6 @@ const ADVERT: u8 = 4;
 const GROUP_TEXT: u8 = 5;
 const TRACE: u8 = 9;
 const MULTIPART: u8 = 10;
-const CONTROL: u8 = 11;
 
 /// A frame, and the millisecond in which its transmission began.
 type Sent = (u64, Vec<u8>);
@@ -339,7 +338,7 @@ fn frame(kind: u8, route: u8, codes: [u8; 4], size: usize, path: &[u8], payload:
     if route == TRANSPORT_FLOOD || route == TRANSPORT_DIRECT {
         frame.extend(codes);
     }
-    frame.push(((size - 1) << 6 | path.len() / size) as u8);
+    frame.push((((size - 1) << 6) | (path.len() / size)) as u8);
     frame.extend(path);
     frame.extend(payload);
     frame
