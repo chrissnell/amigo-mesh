@@ -1,0 +1,21 @@
+[package]
+name = "log-view"
+description = "Shows the log of a node in plain sentences"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustix = { version = "1.1.7", features = ["fs", "termios"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+amigo-core.workspace = true
+amigo-proto.workspace = true
+rustix = { version = "1.1.7", features = ["pty"] }
+
+[lints]
+workspace = true

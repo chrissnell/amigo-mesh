@@ -17,8 +17,8 @@ use amigo_core::event::{
 use amigo_core::limits::MAX_ACTIONS;
 use amigo_core::settings::UsbLog;
 use amigo_core::{
-    Action, Actions, ContactRow, EditToken, Event, Link, LocalOrigin, Origin, PersistToken,
-    QuestionId, ReplySlot, RxSlot, SendToken, ShortBytes, TxSlot, TxToken,
+    Action, Actions, ContactRow, Counters, EditToken, Event, Link, LocalOrigin, Origin,
+    PersistToken, QuestionId, ReplySlot, RxSlot, SendToken, ShortBytes, TxSlot, TxToken,
 };
 use amigo_proto::PublicKey;
 use amigo_radio::airtime::time_on_air;
@@ -45,6 +45,7 @@ const FLUSH_LOOK: Duration = Duration::from_millis(20);
 /// Calls for a deadline that has passed, before other work gets a turn.
 const MOST_TICKS: u32 = 16;
 const STATUS_EVERY: Duration = Duration::from_secs(60);
+const SUMMARY_EVERY: Duration = Duration::from_secs(5 * 60);
 /// Inputs, before the tasks beside this one get a turn.
 const MOST_INPUTS: u32 = 64;
 /// Slow work, before threads of lower priority get a turn. The last piece may go over it.
@@ -63,6 +64,8 @@ pub trait Logic {
     fn delivery(&self, slot: RxSlot) -> Delivery<'_>;
     fn reply(&self, slot: ReplySlot) -> CommandReply<'_>;
     fn record(&self, key: RecordKey) -> RecordRef<'_>;
+    /// Those of [`Core::status`].
+    fn counters(&self) -> Counters;
 }
 
 impl Logic for Core<'_> {
@@ -92,6 +95,10 @@ impl Logic for Core<'_> {
 
     fn record(&self, key: RecordKey) -> RecordRef<'_> {
         self.record(key)
+    }
+
+    fn counters(&self) -> Counters {
+        self.status().counters
     }
 }
 
@@ -213,7 +220,7 @@ pub enum LogLine<'a> {
     Started(&'a StartReport),
     /// The setting for the log, when the loop starts and when it has changed.
     Level(UsbLog),
-    /// Once a minute while the level is [`UsbLog::Packets`].
+    /// Once a minute, from the level [`UsbLog::Packets`] on.
     Status {
         /// Since the clock started.
         uptime: Duration,
@@ -228,6 +235,18 @@ pub enum LogLine<'a> {
         records_given_up: u32,
     },
     Note(Note),
+    /// Once in 5 minutes, from the level [`UsbLog::Info`] on.
+    Summary {
+        /// What was counted in this time.
+        counters: &'a Counters,
+        time: Duration,
+    },
+    /// A whole packet, at the level [`UsbLog::Details`]. A received one comes after the
+    /// [`Note`](Self::Note) about it, unless that has to wait, and a sent one before it.
+    Frame {
+        bytes: &'a [u8],
+        is_sent: bool,
+    },
     /// The radio cannot be repaired. `reboot` is false if that did not help before.
     RadioGaveUp {
         reboot: bool,
@@ -355,6 +374,8 @@ pub struct MeshTask<'a, L, A, F, T, P, const CONTACTS: usize, const CONTACT_KEYS
     log_level: Option<UsbLog>,
     /// When to log the next [`LogLine::Status`], if the level asks for it.
     status_at: Instant,
+    /// The same for [`LogLine::Summary`]: when the last one was, and what was counted until then.
+    summary_from: (Instant, Counters),
 
     erasing: Option<QuestionId>,
     leaving: Option<Leaving>,
@@ -392,6 +413,7 @@ where
             actions_lost: 0,
             log_level: None,
             status_at: now,
+            summary_from: (now, Counters::default()),
             erasing: None,
             leaving: None,
             gone: false,
@@ -551,6 +573,13 @@ where
                 rssi: heard.frame.rssi,
                 airtime: heard.airtime,
             });
+            // Afterwards, so that the packet does not wait for the log.
+            if self.log_level == Some(UsbLog::Details) {
+                self.log(LogLine::Frame {
+                    bytes: heard.frame.bytes(),
+                    is_sent: false,
+                });
+            }
             return true;
         }
         if self.tell_missed() {
@@ -583,13 +612,22 @@ where
     /// Before the core gets the result, because the frame is gone afterwards.
     fn show_sent(&mut self, result: TxResult) {
         let Parts {
-            logic, apps, time, ..
+            logic,
+            apps,
+            time,
+            platform,
+            ..
         } = &mut self.parts;
-        if let (Some(slot), Some(lora), Some(apps)) = (self.on_air.take(), &self.lora, apps)
-            && result == TxResult::Sent
-        {
-            let frame = logic.frame(slot);
-            apps.sent(frame, time_on_air(lora, frame.len()), time.now());
+        let (Some(slot), TxResult::Sent) = (self.on_air.take(), result) else {
+            return;
+        };
+        let (bytes, now) = (logic.frame(slot), time.now());
+        if let (Some(lora), Some(apps)) = (&self.lora, apps) {
+            apps.sent(bytes, time_on_air(lora, bytes.len()), now);
+        }
+        if self.log_level == Some(UsbLog::Details) {
+            let is_sent = true;
+            platform.log(now, LogLine::Frame { bytes, is_sent });
         }
     }
 
@@ -884,7 +922,7 @@ where
             self.board = board;
             self.board_changed = true;
         }
-        if self.log_level == Some(UsbLog::Packets) && now >= self.status_at {
+        if self.log_level >= Some(UsbLog::Packets) && now >= self.status_at {
             self.status_at = now + STATUS_EVERY;
             self.log(LogLine::Status {
                 uptime: now.since(Instant::from_micros(0)),
@@ -896,6 +934,21 @@ where
                 records_given_up: facts.given_up,
             });
         }
+        if self.log_level >= Some(UsbLog::Info) {
+            self.sum_up(now);
+        }
+    }
+
+    fn sum_up(&mut self, now: Instant) {
+        let (from, before) = &self.summary_from;
+        let time = now.since(*from);
+        if time < SUMMARY_EVERY {
+            return;
+        }
+        let all = self.parts.logic.counters();
+        let counters = &all.since(before);
+        self.summary_from = (now, all);
+        self.log(LogLine::Summary { counters, time });
     }
 
     fn watch_log_level(&mut self) {
@@ -905,7 +958,9 @@ where
         let level = settings.usb_log;
         if self.log_level != Some(level) {
             self.log_level = Some(level);
-            self.status_at = self.parts.time.now() + STATUS_EVERY;
+            let now = self.parts.time.now();
+            self.status_at = now + STATUS_EVERY;
+            self.summary_from = (now, self.parts.logic.counters());
             self.log(LogLine::Level(level));
         }
     }

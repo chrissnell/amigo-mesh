@@ -31,7 +31,7 @@ use crate::core::{
     Ctx, FEW_ACTIONS, HOOK_ACTIONS, Handled, MANY_ACTIONS, Peer, Rx, RxOrigin, hook,
 };
 use crate::crypto::{Opened, open, packet_hash};
-use crate::event::{Action, Fate, Note};
+use crate::event::{Action, Fate, Note, Repeated, Through};
 use crate::jobs::{self, Check, HeldId};
 use crate::path::PathReply;
 use crate::reply::{self, Sending, Way};
@@ -112,7 +112,7 @@ pub fn on_damaged(ctx: &mut Ctx<'_, '_>, link: Link, airtime: Duration) {
     if link == Link::LORA {
         counters.rx_airtime += airtime;
     }
-    if ctx.cfg.settings().usb_log == UsbLog::Packets {
+    if ctx.cfg.settings().usb_log >= UsbLog::Packets {
         ctx.out.push(Action::Note(Note::Damaged { airtime }));
     }
 }
@@ -203,6 +203,8 @@ impl<'a> Arrival<'a> {
             return;
         };
         let mut rx = self.facts(ctx, &packet);
+        let is_logged = ctx.cfg.settings().usb_log >= UsbLog::Info;
+        let before = is_logged.then(|| ctx.seen.get(&rx.hash)).flatten();
         let fate = match handle(ctx, &mut rx, &packet, turn) {
             Ok(fate) => fate,
             Err(reason) => {
@@ -214,6 +216,7 @@ impl<'a> Arrival<'a> {
             let header = self.frame.first().copied().unwrap_or(0);
             let hops = u8::try_from(packet.path.count()).unwrap_or(u8::MAX);
             note(ctx, self, rx.hash, header, hops, fate);
+            note_repeat(ctx, &rx, before);
         }
     }
 }
@@ -226,7 +229,7 @@ fn note(
     hops: u8,
     fate: Fate,
 ) {
-    if ctx.cfg.settings().usb_log == UsbLog::Packets {
+    if ctx.cfg.settings().usb_log >= UsbLog::Packets {
         ctx.out.push(Action::Note(Note::Packet {
             hash,
             header,
@@ -237,6 +240,38 @@ fn note(
             fate,
         }));
     }
+}
+
+/// Looks whether a received packet is a copy of one that we have sent, for the log. `before` is what
+/// was known of it, and `None` if nothing is logged.
+fn note_repeat(ctx: &mut Ctx<'_, '_>, rx: &Rx<'_>, before: Option<SeenState>) {
+    let of = match before {
+        Some(SeenState::Own) => Repeated::Own,
+        Some(SeenState::Relayed) if rx.flood => {
+            let copied = ctx.tx.trail.on_heard(&rx.hash, rx.path);
+            if copied.is_some_and(|copied| copied.is_first) {
+                let counters = &mut ctx.health.counters;
+                counters.came_back = counters.came_back.saturating_add(1);
+            }
+            Repeated::Flood(match copied {
+                Some(copied) if copied.through_us => Through::Us,
+                None if names_us(ctx, rx) => Through::Unknown,
+                _ => Through::Others,
+            })
+        }
+        Some(SeenState::Relayed) => Repeated::Direct,
+        _ => return,
+    };
+    if ctx.cfg.settings().usb_log >= UsbLog::Details {
+        let hash = rx.hash;
+        ctx.out.push(Action::Note(Note::Repeat { hash, of }));
+    }
+}
+
+/// Whether the prefix of our relay is anywhere in the path.
+fn names_us(ctx: &Ctx<'_, '_>, rx: &Rx<'_>) -> bool {
+    let keys = ctx.cfg.ids().get(IdentitySlot::Relay);
+    keys.is_some_and(|keys| rx.path.hashes().any(|hash| hash.matches(keys.public())))
 }
 
 // ---- By route ----
@@ -598,6 +633,12 @@ fn advert(ctx: &mut Ctx<'_, '_>, rx: &Rx<'_>, packet: &Packet<'_>, turn: Turn<'_
     }
     if let Some(fate) = is_first(ctx, rx, packet)? {
         return Ok(fate);
+    }
+    if let Turn::Checked(good) = turn
+        && ctx.cfg.settings().usb_log >= UsbLog::Details
+    {
+        let hash = rx.hash;
+        ctx.out.push(Action::Note(Note::Signature { hash, good }));
     }
     match turn {
         Turn::Checked(true) => {}

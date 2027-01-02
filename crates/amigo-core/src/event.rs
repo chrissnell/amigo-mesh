@@ -445,8 +445,8 @@ pub enum EditDone {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
 pub enum Note {
-    /// Only while the setting for the log is [`Packets`](crate::settings::UsbLog::Packets), like
-    /// the next one.
+    /// From the level [`Packets`](crate::settings::UsbLog::Packets) of the log on, like the next
+    /// one.
     Packet {
         hash: PacketHash,
         header: u8,
@@ -460,6 +460,24 @@ pub enum Note {
     /// A packet with a bad checksum.
     Damaged {
         airtime: Duration,
+    },
+    /// From the level [`Details`](crate::settings::UsbLog::Details) of the log on, like the next
+    /// two. How long a packet that was relayed had waited, from the decision to relay it until the
+    /// radio got it. Comes after the packet itself.
+    Waited {
+        hash: PacketHash,
+        waited: Duration,
+    },
+    /// A received packet was a repeat of one that we had sent or relayed. Comes after the packet
+    /// itself.
+    Repeat {
+        hash: PacketHash,
+        of: Repeated,
+    },
+    /// Whether the signature of an advert is good. Only of those that were checked.
+    Signature {
+        hash: PacketHash,
+        good: bool,
     },
     TrialBegan(TrialKind),
     TrialKept(TrialKind),
@@ -505,6 +523,32 @@ pub enum Fate {
     Relayed,
     Dropped(DropReason),
     Sent,
+}
+
+/// Which packet of ours came back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum Repeated {
+    /// One that this node made.
+    Own,
+    /// A flood that it relayed, or is about to.
+    Flood(Through),
+    /// The same with a direct packet. Relays leave no mark in its path.
+    Direct,
+}
+
+/// Whether a repeated flood was passed on by somebody who had it from us.
+///
+/// It was if its path begins with the whole path that we sent, which ends with our own prefix, and
+/// goes on after that. A prefix is 1 to 3 bytes of a key. So another relay whose key begins with the
+/// same bytes, and that heard the packet from the same node as we did, looks the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "record", derive(serde::Serialize, serde::Deserialize))]
+pub enum Through {
+    Us,
+    Others,
+    /// Our prefix is in its path, but it is not known any more, or not yet, what we sent.
+    Unknown,
 }
 
 /// What a command needs from the caller.

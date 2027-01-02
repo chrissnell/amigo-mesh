@@ -1058,6 +1058,232 @@ fn reflected_request_refused() {
     reflected(PayloadType::Req);
 }
 
+// ---- Notes for the log ----
+
+/// A repeater whose log has this level.
+fn logging(level: UsbLog) -> Node {
+    let mut state = relaying();
+    state.settings.usb_log = level;
+    Node::without_adverts(state)
+}
+
+/// Hears a frame, does what follows, and returns the notes but those about the packets themselves.
+fn notes(node: &mut Node, frame: &[u8]) -> Vec<Note> {
+    let mut notes = Vec::new();
+    let mut actions = node.hear(frame);
+    for _ in 0..20 {
+        notes.extend(actions.iter().filter_map(|action| match action {
+            Action::Note(Note::Packet { .. }) => None,
+            Action::Note(note) => Some(*note),
+            _ => None,
+        }));
+        actions = if let Some((token, _)) = node.transmitted(&actions) {
+            node.pass(Duration::from_millis(100));
+            node.handle(Event::TxDone(token))
+        } else if node.core.work(node.now, &mut node.out) {
+            let actions = node.out.iter().collect();
+            node.out.clear();
+            actions
+        } else {
+            node.pass(Duration::from_millis(250));
+            node.handle(Event::Tick)
+        };
+    }
+    notes
+}
+
+fn repeats(node: &mut Node, frame: &[u8]) -> Vec<Repeated> {
+    let of = |note| match note {
+        Note::Repeat { of, .. } => Some(of),
+        _ => None,
+    };
+    notes(node, frame).into_iter().filter_map(of).collect()
+}
+
+fn came_back(node: &Node) -> (u32, u32) {
+    let counters = node.core.status().counters;
+    (counters.relayed_flood, counters.came_back)
+}
+
+const GROUP: [u8; 19] = [9; 19];
+
+#[test]
+fn a_relayed_flood_comes_back_only_with_all_of_our_path() {
+    let node = &mut logging(UsbLog::Details);
+    let us = relay(node);
+    let copy = |path: &[u8]| flood_frame(PayloadType::GrpTxt, path, &GROUP);
+    assert!(repeats(node, &copy(&[11, 12])).is_empty());
+    assert_eq!(came_back(node), (1, 0));
+    for (path, through) in [
+        // Another way.
+        (&[11, 12][..], Through::Others),
+        (&[11, 12, 13], Through::Others),
+        // Our prefix, but not where we have put it.
+        (&[us, 11, 12, 13], Through::Others),
+        (&[11, us, 12, 13], Through::Others),
+        (&[11, 12, 13, us, 14], Through::Others),
+        (&[12, 11, us, 13], Through::Others),
+        // What we sent, which nobody has passed on.
+        (&[11, 12, us], Through::Others),
+    ] {
+        assert_eq!(
+            repeats(node, &copy(path)),
+            [Repeated::Flood(through)],
+            "{path:?}"
+        );
+        assert_eq!(came_back(node), (1, 0), "{path:?}");
+    }
+    // Each packet counts once, however many pass it on.
+    for path in [
+        &[11, 12, us, 13][..],
+        &[11, 12, us, 14],
+        &[11, 12, us, 14, 15],
+    ] {
+        assert_eq!(repeats(node, &copy(path)), [Repeated::Flood(Through::Us)]);
+        assert_eq!(came_back(node), (1, 1));
+    }
+}
+
+#[test]
+fn a_copy_with_longer_prefixes_is_another_path() {
+    let node = &mut logging(UsbLog::Details);
+    let key = *node.core.public_key(IdentitySlot::Relay).unwrap();
+    let copy = |path: &[u8]| {
+        let path = PathRef::parse(0x40 | u8::try_from(path.len() / 2).unwrap(), path).unwrap();
+        frame(Route::Flood, PayloadType::GrpTxt, path, &GROUP)
+    };
+    assert!(repeats(node, &copy(&[11, 12])).is_empty());
+    let [first, second, ..] = key.0;
+    for (path, through) in [
+        ([11, 12, first, second, 13, 14], Through::Us),
+        // The same first byte, but another node.
+        ([11, 12, first, second ^ 1, 13, 14], Through::Others),
+    ] {
+        assert_eq!(repeats(node, &copy(&path)), [Repeated::Flood(through)]);
+    }
+}
+
+/// Before we have sent it, no copy can have come from us.
+#[test]
+fn a_copy_from_before_our_own_transmission_does_not_count() {
+    let node = &mut logging(UsbLog::Details);
+    let us = relay(node);
+    let copy = |path: &[u8]| flood_frame(PayloadType::GrpTxt, path, &GROUP);
+    let (token, _) = {
+        let actions = node.hear(&copy(&[11]));
+        node.transmitted(&actions).unwrap()
+    };
+    for (path, through) in [
+        (&[12][..], Through::Others),
+        (&[11, us, 12], Through::Unknown),
+    ] {
+        let actions = node.hear(&copy(path));
+        let of = Repeated::Flood(through);
+        let is_it = |action: &Action| matches!(action, Action::Note(Note::Repeat { of: found, .. }) if *found == of);
+        assert!(actions.iter().any(is_it), "{path:?} {actions:?}");
+    }
+    node.handle(Event::TxDone(token));
+    assert_eq!(came_back(node), (1, 0));
+}
+
+#[test]
+fn repeats_of_own_and_of_direct_packets() {
+    let node = &mut logging(UsbLog::Details);
+    let (contact, _) = add_contact(node, 3);
+    let sending = Sending {
+        owner: TxOwner::Reply,
+        way: Way::Flood {
+            region: RegionChoice::None,
+            hash_size: PathHashSize::One,
+        },
+        delay: Duration::ZERO,
+        expects: TxExpects::Nothing,
+        sign: false,
+    };
+    let peer = PeerId::Contact(contact);
+    let (slot, _) =
+        node.with(|ctx| reply::datagram(ctx, peer, PayloadType::TxtMsg, TEXT, &sending).unwrap());
+    let sent = node.core.frame(slot).to_vec();
+    let payload = Packet::parse(&sent).unwrap().payload.to_vec();
+    let copy = flood_frame(PayloadType::TxtMsg, &[11], &payload);
+    assert_eq!(repeats(node, &copy), [Repeated::Own]);
+
+    let us = relay(node);
+    let direct = direct_frame(PayloadType::RawCustom, &[us, 11], &GROUP);
+    assert!(repeats(node, &direct).is_empty());
+    let passed_on = direct_frame(PayloadType::RawCustom, &[us], &GROUP);
+    assert_eq!(repeats(node, &passed_on), [Repeated::Direct]);
+    assert_eq!(came_back(node), (0, 0));
+}
+
+#[test]
+fn the_wait_before_relaying_is_noted() {
+    let mut state = relaying();
+    state.settings.usb_log = UsbLog::Details;
+    let node = &mut Node::without_adverts(state);
+    let other = flood_frame(PayloadType::GrpTxt, &[], &[1; 19]);
+    let actions = node.hear(&other);
+    let (token, _) = node.transmitted(&actions).unwrap();
+    // The second one waits for the first.
+    node.hear(&flood_frame(PayloadType::GrpTxt, &[], &GROUP));
+    node.pass(Duration::from_millis(700));
+    let mut waits = Vec::new();
+    let mut actions = node.handle(Event::TxDone(token));
+    for _ in 0..40 {
+        waits.extend(actions.iter().filter_map(|action| match action {
+            Action::Note(Note::Waited { waited, .. }) => Some(waited.as_millis()),
+            _ => None,
+        }));
+        let sent = node.transmitted(&actions);
+        node.pass(Duration::from_millis(100));
+        actions = node.handle(sent.map_or(Event::Tick, |(token, _)| Event::TxDone(token)));
+    }
+    assert_eq!(waits.len(), 2);
+    assert_eq!(waits[0], 0);
+    assert!((700..5000).contains(&waits[1]), "{waits:?}");
+}
+
+#[test]
+fn the_signature_of_an_advert_is_noted() {
+    let node = &mut logging(UsbLog::Details);
+    let them = keys(5);
+    let good = signed_advert(&them, 1_900_000_000);
+    let mut bad = signed_advert(&them, 1_900_000_001);
+    bad[40] ^= 1;
+    for (payload, expected) in [(bad, false), (good, true)] {
+        let frame = flood_frame(PayloadType::Advert, &[], &payload);
+        let notes = notes(node, &frame);
+        let of = |note: &Note| match note {
+            Note::Signature { good, .. } => Some(*good),
+            _ => None,
+        };
+        let found: Vec<_> = notes.iter().filter_map(of).collect();
+        assert_eq!(found, [expected]);
+    }
+}
+
+/// Lower levels get the same notes as before, and the lowest does not even count.
+#[test]
+fn details_only_at_their_level() {
+    for (level, counted) in [
+        (UsbLog::Warnings, 0),
+        (UsbLog::Info, 1),
+        (UsbLog::Packets, 1),
+    ] {
+        let node = &mut logging(level);
+        let us = relay(node);
+        let advert = signed_advert(&keys(5), 1_900_000_000);
+        for frame in [
+            flood_frame(PayloadType::GrpTxt, &[11], &GROUP),
+            flood_frame(PayloadType::GrpTxt, &[11, us, 12], &GROUP),
+            flood_frame(PayloadType::Advert, &[], &advert),
+        ] {
+            assert_eq!(notes(node, &frame), [], "{level:?}");
+        }
+        assert_eq!(came_back(node), (2, counted), "{level:?}");
+    }
+}
+
 // ---- Packets that wait ----
 
 #[test]

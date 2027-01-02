@@ -5,7 +5,7 @@ use amigo_radio::{Db, Duration};
 
 use crate::core::{Ctx, Rx, RxOrigin};
 use crate::policy::{RelayDecision, RelayFacts, relay_decision};
-use crate::settings::RelayMode;
+use crate::settings::{RelayMode, UsbLog};
 use crate::timing::{DelayRange, ack_copies, multipart_ack_delay, relay_delay, relay_priority};
 use crate::types::{DropReason, IdentitySlot, RegionChoice, TxExpects, TxOwner, TxRow, TxState};
 use crate::{roles, sched};
@@ -171,8 +171,11 @@ fn queue(
         acks: [amigo_proto::AckCode([0; 4]); 4],
         bytes,
     };
-    match sched::queue(ctx, row) {
-        Ok(_) => Ok(()),
-        Err(_) => Err(DropReason::QueueFull),
+    let slot = sched::queue(ctx, row).map_err(|_| DropReason::QueueFull)?;
+    if ctx.cfg.settings().usb_log >= UsbLog::Details
+        && let Some(row) = ctx.tx.rows.get(slot)
+    {
+        ctx.tx.trail.on_queued(row.order, ctx.now);
     }
+    Ok(())
 }
