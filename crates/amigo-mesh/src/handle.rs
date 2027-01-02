@@ -36,7 +36,8 @@ pub use amigo_proto::{NodeType, PublicKey};
 pub use amigo_radio::{Db, Dbm};
 /// Waits for the first of several futures. All futures of this library may be dropped by it:
 /// nothing that was received is lost then. What that means for a message on its way is said at
-/// [`Mesh::send_and_wait`] and [`Message::reply`].
+/// [`Mesh::send_and_wait`] and [`Message::reply`]. A delay starts anew: to keep it in a loop, make it
+/// before the loop with [`pin!`](core::pin::pin), and give `as_mut()` to `select`.
 pub use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
 
 pub use crate::send::{FailReason, Outcome, Outgoing, Reply, Ticket};
