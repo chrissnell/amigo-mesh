@@ -8,6 +8,7 @@ the hardware. It does not know the board, so it also runs on a computer, in test
 - [Send messages](#how-do-i-send-messages)
 - [Let the node sleep](#how-do-i-let-the-node-sleep)
 - [Save values](#how-do-i-save-values)
+- [Report from a battery](#how-do-i-report-from-a-battery)
 - [Publish readings and settings](#how-do-i-publish-readings-and-settings)
 - [Do several things at once](#how-do-i-do-several-things-at-once)
 - [Test without a radio](#how-do-i-test-without-a-radio)
@@ -34,7 +35,7 @@ amigo-mesh = { version = "0.1", features = ["fake"] }
 critical-section = { version = "1.2", features = ["std"] }
 ```
 
-`src/lib.rs`, with `#![no_std]` as its first line:
+Use edition 2024, and Rust 1.100 or later. `src/lib.rs`, with `#![no_std]` as its first line:
 
 ```rust
 use amigo_mesh::handle::{Filter, Mesh, Outgoing, Sender, SubscribeError};
@@ -55,7 +56,8 @@ pub async fn run(mesh: Mesh) -> Result<(), SubscribeError> {
   `rgb-sign`. The board implements it.
 - Data and commands need a port. Take one from `0xC000` for a start, and see
   [the list of ports](../ports.md) before you publish.
-- All applications on a device share the places for subscriptions and sends. Say in your
+- All applications on a device share the places for subscriptions and sends, which `main` chooses.
+  They also share 4 places for `mesh.changes()`, 16 readings and 8 settings. Say in your
   documentation how many you need at most.
 
 ## How do I receive messages?
@@ -145,7 +147,7 @@ async fn run(mesh: Mesh) -> Result<(), SubscribeError> {
             }
             _ => false,
         };
-        // Answer also what you refuse. The sender only knows that the command has arrived.
+        // Answer also what you refuse. Otherwise the sender only knows that the command has arrived.
         let _ = command.reply(&[u8::from(done)]).await;
     }
 }
@@ -160,7 +162,11 @@ Rules:
 - **Read your queue.** When it is full, the oldest messages are dropped, and `missed` counts them.
   Signed commands are not dropped. When there is no room for another, its sender is told so.
 - **The sender gets a confirmation as soon as an application receives texts, or data on this port.**
-  That your filter leaves the message out changes nothing.
+  That your filter leaves the message out changes nothing. One exception: if everybody on this port
+  has `from_admin`, the node refuses data without a signature by itself.
+- **A signed command comes only to `from_admin`.** To take data on the same port too, subscribe twice.
+- **`reply` needs a sender that waits.** If it did not use `want_reply`, you get an error, also for a
+  command. There are 8 seconds for an answer.
 - A text from a room can be from any of its members. `direct()` leaves rooms out.
 - Bytes come from the radio. Check them with `match` or `get`, and never with `[i]`.
 
@@ -239,9 +245,13 @@ do not hear each other, both confirm at once, and you may hear neither, at every
 | `Relayed` | Another node has passed it on. The most that is known for a channel. |
 | `Sent` | It was sent, and nobody was heard passing it on |
 | `Failed(NoAck)`, `Failed(NoReply)` | Nobody confirmed or answered. **It can have arrived all the same.** |
-| `Failed(NoListener)`, `Failed(Refused)` | No application there takes it. Sending it again does not help. |
+| `Failed(NoListener)`, `Failed(Refused)` | No application there takes it. Sending it again does not help until somebody changes that node. |
 | `Failed(TooLarge)`, `Failed(NotAllowed)` | A mistake in your application |
-| `Failed(..)` with another reason | It did not work this time. Try again later, and not at once. |
+| `Failed(..)` with another reason | It did not work this time. Try again later, and not at once. Begin with a minute or two, and double it up to an hour. |
+
+**`QueueFull` is no exception**, whether it comes from `send` or as an outcome. Do not wait for
+`mesh.changes()` instead. That tells you also that your own message has failed, and you would try
+again without a pause.
 
 ## How do I let the node sleep?
 
@@ -249,6 +259,7 @@ On a battery, say when the node can sleep. **Until you say so, you keep it awake
 applications agree, until the first of them wants to be awake again.
 
 ```rust
+use core::pin::pin;
 use core::time::Duration;
 
 use amigo_mesh::handle::{Either, Filter, Kv, Mesh, Message, Port, SubscribeError, select};
@@ -263,10 +274,12 @@ async fn run(mesh: Mesh, kv: Kv, mut delay: impl DelayNs) -> Result<(), Subscrib
         let count = measure().await;
         // First save, because sleep is a restart.
         let _ = kv.set("count", &count.to_le_bytes()).await;
+        // Before the loop, or each command would start it anew.
+        let mut pause = pin!(delay.delay_ms(SECONDS * 1000));
         loop {
             mesh.can_sleep(Some(Duration::from_secs(SECONDS.into())));
             // If the node stays awake, this goes on as usual.
-            match select(commands.next(), delay.delay_ms(SECONDS * 1000)).await {
+            match select(commands.next(), pause.as_mut()).await {
                 Either::First(command) => carry_out(command).await,
                 Either::Second(()) => break,
             }
@@ -291,9 +304,31 @@ async fn carry_out(command: Message) {
 - `busy` takes the report back. Taking a message or a request for a setting does it too, so **report
   again when you have finished with it**.
 - A message that waits in your queue also keeps the node awake.
-- Another application can wake the node earlier. If that matters, save when your turn is, and compare
-  it with `mesh.time()`.
 - Call `can_sleep` also before `run` returns. The last report stays.
+- **While the node sleeps, it receives nothing.** Before that it listens for a while, and nodes that
+  used `hold_until_heard` send then. You need not wait for it.
+- **You cannot ask to be woken by a pin**, such as a button or a door contact. The board must set that
+  up, so say it in the documentation of your hardware trait. `run` is not told why the node woke up:
+  compare the hardware with what you have saved.
+
+The node can wake up earlier than you asked, for another application, or later, because `can_sleep`
+counts anew from each call. If that matters, save when your turn is:
+
+```rust
+use amigo_mesh::handle::Mesh;
+
+const SECONDS: u32 = 900;
+
+/// How long it is until `turn`, in seconds since 1970.
+fn seconds_left(mesh: Mesh, turn: u32) -> u32 {
+    match mesh.time() {
+        // Somebody can set the clock, so never wait longer than usual.
+        Some(now) => turn.saturating_sub(now.0).min(SECONDS),
+        // The node has not learned the time yet. Waiting could go on for ever.
+        None => 0,
+    }
+}
+```
 
 Only `main` can put the node to sleep. An application that never reports and a hanging one are its
 business: see `Sleep` in the documentation.
@@ -310,7 +345,7 @@ async fn load_level(kv: Kv) -> u8 {
     let mut buffer = [0; 1];
     match kv.get("level", &mut buffer).await {
         Ok(Some([level @ 0..=100])) => *level,
-        // Nothing saved, not readable, or from another version.
+        // Nothing saved, not readable now, or from another version.
         _ => 50,
     }
 }
@@ -320,13 +355,74 @@ async fn save_level(kv: Kv, level: u8) -> Result<(), KvError> {
 }
 ```
 
-After `Ok`, the value is in flash. If the power fails before that, the old value or the new one is
+`Ok(None)` means that nothing is saved, and `Err` that it could not be read. For a setting, that is the
+same. For a counter it is not: after an `Err`, try again before you save a new value over the old one.
+
+After `Ok` from `set`, the value is in flash. If the power fails before that, the old value or the new one is
 there, and never a mixture. The saves of the node go first, so a call can take a while. It can be
 dropped at any time.
 
 Flash wears out. Save when something has changed, and not in every loop: on average at most once a
 minute, counted over all applications. That is enough for more than 10 years, also with long values.
 For records that must not be lost, such as readings, use `amigo-outbox`, as `sensor` does.
+
+## How do I report from a battery?
+
+Save, send, wait for the answer, and sleep. What has not arrived is sent again later, also after sleep
+or a restart:
+
+```rust
+use core::time::Duration;
+
+use amigo_mesh::handle::{Kv, Mesh, Outcome, Outgoing, Port, PublicKey};
+use embedded_hal_async::delay::DelayNs;
+
+const PORT: Port = Port(0xC000);
+const INTERVAL: u32 = 900;
+const FIRST_RETRY: u32 = 120;
+
+async fn run(mesh: Mesh, kv: Kv, mut delay: impl DelayNs, base: PublicKey) {
+    loop {
+        // Each round begins with what is saved. So it does not matter if the node has slept.
+        let mut saved = [0; 5];
+        let (tries, reading) = match kv.get("report", &mut saved).await {
+            Ok(Some(&[tries, a, b, c, d])) if tries > 0 => (tries, [a, b, c, d]),
+            // The last one has arrived, or cannot be read. A new one is better than none.
+            _ => (0, measure().await.to_le_bytes()),
+        };
+        let tries = tries.saturating_add(1);
+        save(kv, tries, reading).await;
+
+        let message = Outgoing::data(base, PORT, &reading).want_reply();
+        let seconds = match mesh.send_and_wait(message).await {
+            Outcome::Replied(answer) if answer.bytes() == b"ok" => {
+                save(kv, 0, reading).await;
+                INTERVAL
+            }
+            // 2 minutes, then 4, and at most 64.
+            _ => FIRST_RETRY << (tries.min(6) - 1),
+        };
+
+        mesh.can_sleep(Some(Duration::from_secs(seconds.into())));
+        delay.delay_ms(seconds * 1000).await;
+        mesh.busy();
+    }
+}
+
+/// `tries` is 0 for a reading that has arrived.
+async fn save(kv: Kv, tries: u8, [a, b, c, d]: [u8; 4]) {
+    // Without flash, the reading can still arrive, and is only not sent again.
+    let _ = kv.set("report", &[tries, a, b, c, d]).await;
+}
+
+async fn measure() -> u32 {
+    7
+}
+```
+
+- The base can get the same reading twice, because its answer can be lost.
+- This keeps one reading, and takes no new one until it has arrived. To keep many, use `amigo-outbox`.
+- If another application wakes the node, this tries earlier. See `seconds_left` above.
 
 ## How do I publish readings and settings?
 
@@ -361,12 +457,19 @@ async fn run(mesh: Mesh) -> Result<(), SettingError> {
 fn use_interval(_seconds: u32) {}
 ```
 
-If the setting must outlast a restart, save it before you call `accept`.
+If the setting must outlast a restart, save it before you call `accept`. If `accept` then fails, save
+the old value again.
+
+For a counter use `Reading::Generic(u32)`, and for a contact `Reading::Presence(bool)`. There are also
+`Analog`, `Percentage`, `Humidity`, `Pressure`, `Voltage`, `Current`, `Altitude`, `Distance` and `Gps`. One
+channel can have one value of each kind. With `None` in place of the age, the value stays until you
+replace it.
 
 ## How do I do several things at once?
 
-Wait for all of them in one place, with `select`, `select3` or `select4`. Nothing is lost when one of
-the others comes first.
+Wait for all of them in one place, with `select`, `select3` or `select4`, which return an `Either`,
+`Either3` or `Either4`. No message is lost when one of the others comes first. But a delay starts anew:
+make it before the loop, as in the [example for sleep](#how-do-i-let-the-node-sleep).
 
 `send_and_wait` can take a minute. If commands must not wait for it, keep the ticket instead:
 
@@ -405,8 +508,6 @@ async fn run(mesh: Mesh, base: PublicKey) -> Result<(), SubscribeError> {
     }
 }
 ```
-
-After `QueueFull`, try again when `mesh.changes()` says that a send has ended.
 
 ## How do I test without a radio?
 
@@ -453,15 +554,102 @@ fn main() {
 }
 ```
 
-- If `receive` returns `NoListener`, your filter does not fit.
-- The fake panics if a test does what a real mesh cannot, such as a text from somebody who is no
-  contact.
-- `FakeKv` is the flash, and `FakeDelay` a delay that ends when the test says so.
-- For sleep, `fake.split()` gives what `main` has. `sleep.shutdown(..)` ends when your application
-  agrees, and the permit has the time.
+If `receive` returns `NoListener`, your filter does not fit. The fake panics if a test does what a real
+mesh cannot, such as a text from somebody who is no contact.
 
-Test the normal case, a failed radio (`set_radio`), no room (`set_queue_full`), and a restart while a
-message is on its way: drop the application, and call `restart`. The larger examples have all four.
+**An answer, a restart and sleep:**
+
+```rust
+use std::pin::pin;
+use std::task::Poll;
+use std::time::Duration;
+
+use amigo_mesh::fake::{FakeDelay, FakeKv, FakeMesh, reply};
+use amigo_mesh::handle::{
+    FailReason, Kv, Mesh, NodeType, Outcome, Outgoing, Port, PublicKey,
+};
+use embedded_hal_async::delay::DelayNs;
+
+const PORT: Port = Port(0xC000);
+const BASE: PublicKey = PublicKey([7; 32]);
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// Tells the base once that this device is new.
+async fn run(mesh: Mesh, kv: Kv, mut delay: impl DelayNs) {
+    while !matches!(kv.get("told", &mut [0; 1]).await, Ok(Some(_))) {
+        let hello = Outgoing::data(BASE, PORT, b"new").want_reply();
+        if let Outcome::Replied(_) = mesh.send_and_wait(hello).await {
+            let _ = kv.set("told", &[1]).await;
+            break;
+        }
+        mesh.can_sleep(Some(MINUTE));
+        delay.delay_ms(60_000).await;
+        mesh.busy();
+    }
+    mesh.can_sleep(None);
+}
+
+// This one is a `#[test]` too.
+fn tells_the_base_once() {
+    let (flash, delay) = (FakeKv::new(), FakeDelay::new());
+    let mut fake = FakeMesh::new();
+    fake.add_contact(BASE, "Base", NodeType::SENSOR);
+    {
+        let mut app = pin!(run(fake.mesh(), flash.handle("hello"), delay.clone()));
+        assert!(fake.run(app.as_mut()).is_pending());
+        assert_eq!(fake.take_sent().len(), 1);
+    } // The application is gone, with its message on the way.
+
+    // Contacts, channels and the time are still there, and so is the flash.
+    let mut fake = fake.restart();
+    // What `main` has: the right to sleep, and a `Mesh` for each application.
+    let (mut sleep, [mesh]) = fake.split();
+    let mut app = pin!(run(mesh, flash.handle("hello"), delay.clone()));
+    assert!(fake.run(app.as_mut()).is_pending());
+    let sent = fake.take_sent();
+    {
+        // How long the node listens first, and how long applications can keep it awake.
+        let mut shutdown = pin!(sleep.shutdown(Duration::ZERO, None));
+        assert!(fake.run(shutdown.as_mut()).is_pending()); // The application is busy.
+        fake.end(sent[0].id, Outcome::Failed(FailReason::NoAck));
+        assert!(fake.run(app.as_mut()).is_pending());
+        let Poll::Ready(Ok(permit)) = fake.run(shutdown.as_mut()) else {
+            panic!("it does not let the node sleep");
+        };
+        assert_eq!(permit.wake_after(), Some(MINUTE));
+    } // Without the permit, the node stays awake.
+
+    assert_eq!(delay.waiting(), Some(MINUTE));
+    delay.elapse();
+    assert!(fake.run(app.as_mut()).is_pending());
+    let sent = fake.take_sent();
+    fake.end(sent[0].id, reply(b"ok"));
+    assert!(fake.run(app.as_mut()).is_ready());
+}
+
+fn main() {
+    tells_the_base_once();
+}
+```
+
+| To play | Use |
+|---|---|
+| Data or a command that wants an answer | `Incoming::data(..).wants_reply()`, `Incoming::command(..).wants_reply()`, then `take_replies()` |
+| An admin who changes a setting | `request_setting(name, value)`, then `take_setting_answer(name)` |
+| Another node that asks for a reading | `reading(channel, kind)` |
+| A radio that fails, and works again | `set_radio(Radio::Failed)`, `set_radio(Radio::Ready)` |
+| A node with too much to send | `set_queue_full(true)`. The outcome is `Failed(QueueFull)`. |
+| No place for a send or a subscription | `FakeMesh::with_resources`, with small numbers |
+| Flash that fails | `FakeKv::set_fault(Some(KvError::Flash))` |
+| The clock | `set_time(Some(seconds))`. Nothing else moves it. |
+
+- `Incoming::command` is from somebody on the list of signers. Commands from others never reach an
+  application.
+- To keep the application in a struct, use a `Pin<Box<dyn Future<Output = ()>>>`, and
+  `fake.run(Pin::new(&mut app))`.
+
+Test the normal case, a failed radio, a full queue, and a restart while a message is on its way. The
+larger examples have all four.
 
 ## How do I start applications in `main`?
 
