@@ -10,9 +10,10 @@ use amigo_core::event::{
 use amigo_core::limits::MAX_ACTIONS;
 use amigo_core::settings::{AccessSettings, RadioValues, Rules as CoreRules};
 use amigo_core::types::{
-    ChannelId, ChannelRow, ClientEntry, ClientRow, ClockMark, ContactEntry, ContactRow, EpochSecs,
-    IdentityKeys, IdentitySlot, Link as CoreLink, PersistToken, RegionId, RegionMeta, RegionRow,
-    SendToken, SignerList, TimeSource, TxToken,
+    ChannelId, ChannelRow, ClientEntry, ClientRow, ClockMark, ContactEntry, ContactRow, EditToken,
+    EpochSecs, IdentityKeys, IdentitySlot, Link as CoreLink, PersistToken, RegionId, RegionMeta,
+    RegionRow, ReplyHandle, SendToken, SignerList, SignerRow, SignerSource, TimeSource, Trust,
+    TxToken,
 };
 use amigo_core::{Action, Actions, BootState, CoreResources, Event, NodeConfig, Settings};
 use amigo_proto::PublicKey;
@@ -48,7 +49,9 @@ struct Options {
     channels: Vec<ChannelRow>,
     contacts: Vec<ContactEntry>,
     clients: Vec<ClientEntry>,
+    signers: SignerList,
     has_clock: bool,
+    takes_texts: bool,
 }
 
 struct Running {
@@ -58,6 +61,7 @@ struct Running {
     sending: [Option<Sending>; 2],
     /// What the core asked to be saved, to answer it.
     saving: Vec<(SaveTag, PersistToken, PersistClass)>,
+    commands: SignedCommands,
     last_save: u64,
     /// It is not known that there is no slow work.
     may_work: bool,
@@ -85,12 +89,20 @@ pub enum Said {
         text: Vec<u8>,
         hops: u8,
         flooded: bool,
+        trust: Trust,
+        /// To answer it, if it is a request.
+        reply: Option<ReplyHandle>,
     },
     Ended {
         token: SendToken,
         outcome: String,
     },
     Reply(String),
+    /// How a change ended.
+    Edited {
+        token: EditToken,
+        result: Result<String, String>,
+    },
 }
 
 /// A copy of a [`RecordRef`].
@@ -107,6 +119,62 @@ enum Record {
     Contact(ContactRow, Option<ContactEntry>),
     /// Names, which the core does not read again.
     Name,
+}
+
+/// The saves that signed commands wait for. A command may come only after its number is saved, or a
+/// restart would let it come again.
+struct SignedCommands {
+    /// With the numbers that were asked to be saved.
+    list: SignerList,
+    /// The save of the newest number of a signer, until its command comes, and the number before.
+    waiting: Vec<(PublicKey, SaveTag, u32)>,
+}
+
+impl SignedCommands {
+    fn new(list: SignerList) -> SignedCommands {
+        SignedCommands {
+            list,
+            waiting: Vec::new(),
+        }
+    }
+
+    fn saving(&mut self, tag: SaveTag, list: &SignerList) {
+        for row in list.rows.iter().flatten() {
+            let mut known = self.list.rows.iter().flatten();
+            let Some(before) = known.find(|known| known.key == row.key) else {
+                continue;
+            };
+            if before.last_number < row.last_number {
+                self.waiting.retain(|(key, ..)| *key != row.key);
+                self.waiting.push((row.key, tag, before.last_number));
+            }
+        }
+        self.list = *list;
+    }
+
+    /// The numbers stay as they were, so a later save of the same ones counts again.
+    fn save_failed(&mut self, tag: SaveTag) {
+        for (key, _, before) in self.waiting.iter().filter(|(_, saving, _)| *saving == tag) {
+            let mut rows = self.list.rows.iter_mut().flatten();
+            if let Some(row) = rows.find(|row| row.key == *key) {
+                row.last_number = *before;
+            }
+        }
+    }
+
+    fn delivered(&mut self, delivery: &Delivery<'_>, out: &mut NodeOut) {
+        if delivery.trust == Trust::Signed {
+            self.took_effect(sender_key(delivery.from), out);
+        }
+    }
+
+    fn took_effect(&mut self, from: Option<PublicKey>, out: &mut NodeOut) {
+        /// Saves are counted from 1.
+        const NONE: SaveTag = SaveTag(0);
+        let place = self.waiting.iter().position(|(key, ..)| Some(*key) == from);
+        let tag = place.map_or(NONE, |place| self.waiting.remove(place).1);
+        out.effect(tag, "a signed command");
+    }
 }
 
 /// The time of one operation with a public key on the chip.
@@ -136,7 +204,9 @@ impl CoreNode {
                 channels: Vec::new(),
                 contacts: Vec::new(),
                 clients: Vec::new(),
+                signers: SignerList::EMPTY,
                 has_clock: true,
+                takes_texts: true,
             },
             saved: Vec::new(),
             running: None,
@@ -195,6 +265,29 @@ impl CoreNode {
     #[must_use]
     pub fn client(mut self, client: ClientEntry) -> CoreNode {
         self.options.clients.push(client);
+        self
+    }
+
+    /// The holder of this key may give it signed commands.
+    #[must_use]
+    pub fn signer(mut self, key: PublicKey) -> CoreNode {
+        let mut rows = self.options.signers.rows.iter_mut();
+        let free = rows.find(|row| row.is_none());
+        *free.expect("the list of signers is full") = Some(SignerRow {
+            key,
+            source: SignerSource::Operator,
+            removed: false,
+            last_number: 0,
+            last_signature: [0; 4],
+        });
+        self
+    }
+
+    /// No application takes its texts. Without this, there is one from each start on, as with
+    /// MeshCore's companion.
+    #[must_use]
+    pub fn no_text_listener(mut self) -> CoreNode {
+        self.options.takes_texts = false;
         self
     }
 
@@ -274,9 +367,7 @@ impl CoreNode {
                 &self.saved[u64::from_le_bytes(number) as usize]
             })
             .collect();
-        if records.is_empty() {
-            self.fill(resources);
-        }
+        self.fill(resources, &records);
         // The newest times of clients go into rows that are there.
         let replay = |record: &&&Record| matches!(record, Record::Replay(_));
         let (last, first): (Vec<&Record>, Vec<&Record>) =
@@ -284,7 +375,12 @@ impl CoreNode {
         for record in first.into_iter().chain(last) {
             restore(record, resources, &mut state);
         }
+        let signers = records.iter().find_map(|record| match record {
+            Record::Signers(list) => Some(**list),
+            _ => None,
+        });
         Running {
+            commands: SignedCommands::new(signers.unwrap_or(self.options.signers)),
             core: Core::new(resources, state, boot.seed.chacha("core"), now),
             actions: Actions::new(),
             sending: [None; 2],
@@ -296,9 +392,10 @@ impl CoreNode {
         }
     }
 
-    /// What a new node starts with.
-    fn fill(&self, resources: &mut CoreResources) {
+    /// What a new node starts with, as far as no record is newer.
+    fn fill(&self, resources: &mut CoreResources, records: &[&Record]) {
         let options = &self.options;
+        let is_saved = |is_it: &dyn Fn(&Record) -> bool| records.iter().any(|record| is_it(record));
         let Regions {
             table,
             wildcard,
@@ -324,15 +421,26 @@ impl CoreNode {
             ..RegionMeta::EMPTY
         };
         let mut put = |record| resources.restore(record).expect("there is room");
-        put(RecordValue::Regions { meta, rows: &rows });
-        for (id, channel) in (0..).zip(&options.channels) {
-            put(RecordValue::Channel(ChannelId(id), channel));
+        if !is_saved(&|record| matches!(record, Record::Regions(..))) {
+            put(RecordValue::Regions { meta, rows: &rows });
         }
-        for (row, contact) in (0..).zip(&options.contacts) {
-            put(RecordValue::Contact(ContactRow(row), contact));
+        if !is_saved(&|record| matches!(record, Record::Channels(_))) {
+            for (id, channel) in (0..).map(ChannelId).zip(&options.channels) {
+                put(RecordValue::Channel(id, channel));
+            }
         }
-        for (row, client) in (0..).zip(&options.clients) {
-            put(RecordValue::Client(ClientRow(row), client));
+        for (row, contact) in (0..).map(ContactRow).zip(&options.contacts) {
+            if !is_saved(&|record| matches!(record, Record::Contact(saved, _) if *saved == row)) {
+                put(RecordValue::Contact(row, contact));
+            }
+        }
+        if !is_saved(&|record| matches!(record, Record::Signers(_))) {
+            put(RecordValue::Signers(&options.signers));
+        }
+        for (row, client) in (0..).map(ClientRow).zip(&options.clients) {
+            if !is_saved(&|record| matches!(record, Record::Client(saved, _) if *saved == row)) {
+                put(RecordValue::Client(row, client));
+            }
         }
     }
 
@@ -368,6 +476,7 @@ impl CoreNode {
             actions,
             sending,
             saving,
+            commands,
             last_save,
             ..
         } = running;
@@ -407,19 +516,24 @@ impl CoreNode {
                 Action::Configure { config, .. } => out.configure(config),
                 Action::Deliver(slot) => {
                     let delivery = core.delivery(slot);
-                    let said = delivered(&delivery, out);
+                    commands.delivered(&delivery, out);
+                    let said = delivered(&delivery, core.delivery_tag(slot), out);
                     say(&said, out);
                 }
                 Action::Persist { token, key, class } => {
                     *last_save += 1;
                     let (tag, number) = (SaveTag(*last_save), self.saved.len() as u64);
-                    self.saved.push(copy(key, core.record(key)));
+                    let record = copy(key, core.record(key));
+                    if let Record::Signers(list) = &record {
+                        commands.saving(tag, list);
+                    }
+                    self.saved.push(record);
                     out.save(tag, &format!("{key:?}"), number.to_le_bytes().to_vec());
                     saving.push((tag, token, class));
                 }
                 Action::Outcome { token, outcome } => {
                     if let Outcome::Replied(slot) = outcome {
-                        let said = delivered(&core.delivery(slot), out);
+                        let said = delivered(&core.delivery(slot), core.delivery_tag(slot), out);
                         say(&said, out);
                     }
                     let outcome = match outcome {
@@ -432,9 +546,12 @@ impl CoreNode {
                 Action::CommandReply(slot) => {
                     say(&Said::Reply(core.reply(slot).text.to_owned()), out);
                 }
-                Action::Changed(_) | Action::Edited { .. } | Action::Note(_) => {
-                    out.say(format!("{action:?}"));
+                Action::Edited { token, result } => {
+                    let result = result.map(|done| format!("{done:?}"));
+                    let result = result.map_err(|error| format!("{error:?}"));
+                    say(&Said::Edited { token, result }, out);
                 }
+                Action::Changed(_) | Action::Note(_) => out.say(format!("{action:?}")),
                 Action::System(_) | Action::Ask { .. } => {
                     panic!("the simulated node cannot do this yet: {action:?}")
                 }
@@ -516,12 +633,29 @@ fn say(said: &Said, out: &mut NodeOut) {
     out.app(serde_json::to_vec(said).expect("it can be written"));
 }
 
-fn delivered(delivery: &Delivery<'_>, out: &mut NodeOut) -> Said {
-    use amigo_core::event::DeliveryBody as Body;
-    let from = match delivery.from {
+fn sender_key(sender: Sender<'_>) -> Option<PublicKey> {
+    match sender {
         Sender::Contact(_, key) | Sender::Client(_, key) | Sender::Own(_, key) => Some(key),
         Sender::Claimed(_) | Sender::Unknown => None,
-    };
+    }
+}
+
+/// What tells this message from others of the same sender. Answers to a search have no sender and no
+/// time, and often no name.
+fn delivery_id(delivery: &Delivery<'_>, tag: u32, contents: &[u8]) -> Vec<u8> {
+    use amigo_core::event::DeliveryBody as Body;
+    let time = delivery.sent_at.map_or(0, |time| time.0).to_le_bytes();
+    let tag = tag.to_le_bytes();
+    match &delivery.body {
+        Body::Discovered { key, .. } => [&time, &tag, &key.0[..]].concat(),
+        Body::Trace { .. } => [&time, &tag, contents].concat(),
+        _ => [&time, contents].concat(),
+    }
+}
+
+fn delivered(delivery: &Delivery<'_>, tag: u32, out: &mut NodeOut) -> Said {
+    use amigo_core::event::DeliveryBody as Body;
+    let from = sender_key(delivery.from);
     let text = match delivery.body {
         Body::Text(text) | Body::CommandReply(text) | Body::Raw(text) => text,
         Body::RoomText { text, .. } => text,
@@ -536,7 +670,7 @@ fn delivered(delivery: &Delivery<'_>, out: &mut NodeOut) -> Said {
         Sender::Claimed(name) => name.to_vec(),
         _ => from.map_or(Vec::new(), |key| key.0.to_vec()),
     };
-    let id = [&sent_at.unwrap_or(0).to_le_bytes(), text].concat();
+    let id = delivery_id(delivery, tag, text);
     out.delivered(&format!("{:?}", delivery.identity), &name, &id);
     Said::Delivered {
         to: delivery.identity,
@@ -545,6 +679,8 @@ fn delivered(delivery: &Delivery<'_>, out: &mut NodeOut) -> Said {
         text: text.to_vec(),
         hops: delivery.hops,
         flooded: delivery.flooded,
+        trust: delivery.trust,
+        reply: delivery.reply,
     }
 }
 
@@ -558,8 +694,8 @@ fn node_config(profile: Profile) -> NodeConfig {
             max_frequency: Hertz(928_000_000),
             min_power: Dbm::from_whole(-9),
             max_power: Dbm::from_whole(22),
-            // That of MeshCore's programs here.
-            default_power: Dbm::from_whole(22),
+            // That of MeshCore's programs in the simulation.
+            default_power: Dbm::from_whole(10),
             fem_rx_gain: false,
             fem_tx_gain: false,
             adc_multiplier: false,
@@ -684,6 +820,9 @@ impl SimNode for CoreNode {
     fn boot(&mut self, now: Instant, boot: &Boot<'_>, out: &mut NodeOut) {
         self.running = Some(self.start(now, boot));
         self.handle(now, Event::Tick, out);
+        if self.options.takes_texts {
+            self.handle(now, Event::TextListeners(true), out);
+        }
     }
 
     fn on_radio(&mut self, now: Instant, link: Link, event: AirEvent<'_>, out: &mut NodeOut) {
@@ -771,6 +910,9 @@ impl SimNode for CoreNode {
             return;
         };
         let (_, token, class) = running.saving.remove(at);
+        if !ok {
+            running.commands.save_failed(tag);
+        }
         let result = match ok {
             true => Ok(()),
             false => Err(amigo_core::event::PersistError::Flash),
@@ -792,5 +934,428 @@ impl SimNode for CoreNode {
         };
         self.handle(now, set, out);
         Player::Node
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use amigo_core::event::{ChannelEdit, Edit};
+    use amigo_core::types::ChannelKeyLen;
+    use amigo_core::{Setting, SettingsChange};
+    use amigo_proto::{NodeType, SharedSecret};
+
+    use super::*;
+    use crate::checks::Check;
+    use crate::clock::Seed;
+    use crate::replay::Input;
+    use crate::{check_repeatable, secs};
+
+    const NODE: &str = "Node";
+
+    fn add(w: &mut World, node: CoreNode) -> NodeId {
+        let node = w.add(NODE, (0, 0), node);
+        w.run_for(secs(5));
+        node
+    }
+
+    fn set_channel(w: &mut World, node: NodeId, token: u32, name: &str) {
+        let edit = Edit::Channel(ChannelEdit::Set {
+            row: None,
+            name,
+            secret: &SharedSecret([9; 32]),
+            key_len: ChannelKeyLen::Bytes32,
+        });
+        let token = EditToken(token);
+        CoreNode::give(w, node, Event::Edit { token, edit });
+    }
+
+    fn set_flood_max(w: &mut World, node: NodeId, token: u32, hops: i32) {
+        let change = [Setting::FloodMax(hops)];
+        let edit = Edit::Settings(SettingsChange(&change));
+        let token = EditToken(token);
+        CoreNode::give(w, node, Event::Edit { token, edit });
+    }
+
+    fn channels(w: &mut World, node: NodeId) -> Vec<String> {
+        let core = w.node::<CoreNode>(node).core();
+        let rows = (0..16).filter_map(|id| core.channel(ChannelId(id)));
+        rows.map(|row| row.name.as_str().to_owned()).collect()
+    }
+
+    fn flood_max(w: &mut World, node: NodeId) -> u8 {
+        w.node::<CoreNode>(node).core().settings().flood_max
+    }
+
+    fn edited(w: &mut World, node: NodeId) -> Vec<(u32, bool)> {
+        let said = CoreNode::said(w, node).into_iter();
+        said.filter_map(|(_, said)| match said {
+            Said::Edited { token, result } => Some((token.0, result.is_ok())),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// A node that starts with something in each table.
+    fn full() -> CoreNode {
+        let key = IdentityKeys::from_private(&[0x40; 64]).unwrap();
+        let contact = ContactEntry::new(*key.public(), NodeType::CHAT, EpochSecs(7));
+        let north = Region {
+            name: "north".to_owned(),
+            floods: true,
+        };
+        CoreNode::combined().contact(contact).regions(Regions {
+            table: vec![north],
+            wildcard: false,
+            default: None,
+        })
+    }
+
+    /// Only the saved parts change. What the node was made with stays too.
+    #[test]
+    fn changes_and_everything_else_survive_a_reboot() {
+        let w = &mut World::new(1);
+        let node = add(w, full());
+        set_channel(w, node, 1, "one");
+        w.run_for(secs(1));
+        set_flood_max(w, node, 2, 5);
+        w.run_for(secs(1));
+        assert_eq!(edited(w, node), [(1, true), (2, true)]);
+        for fault in [Fault::Reboot, Fault::PowerCut, Fault::Reboot] {
+            let key = w.node::<CoreNode>(node).public_key(IdentitySlot::Relay);
+            w.fault(node, fault);
+            w.run_for(secs(5));
+            assert_eq!(channels(w, node), ["one"]);
+            assert_eq!(flood_max(w, node), 5);
+            let core = w.node::<CoreNode>(node);
+            assert_eq!(core.public_key(IdentitySlot::Relay), key);
+            let core = core.core();
+            assert!(core.region("north").is_some());
+            assert!(!core.regions().meta().wildcard_floods);
+            assert!(core.contact(ContactRow(0)).is_some());
+        }
+        w.finish();
+    }
+
+    #[test]
+    fn failed_save_changes_nothing() {
+        let w = &mut World::new(2);
+        let node = add(w, full());
+        w.fault(node, Fault::SavesFail(true));
+        set_flood_max(w, node, 1, 5);
+        w.run_for(secs(1));
+        set_channel(w, node, 2, "one");
+        w.run_for(secs(1));
+        assert_eq!(edited(w, node), [(1, false), (2, false)]);
+        assert_eq!(flood_max(w, node), 64);
+        assert_eq!(channels(w, node), [""; 0]);
+
+        w.fault(node, Fault::SavesFail(false));
+        set_flood_max(w, node, 3, 6);
+        w.run_for(secs(1));
+        assert_eq!(edited(w, node), [(3, true)]);
+        assert_eq!(flood_max(w, node), 6);
+        w.finish();
+    }
+
+    /// The change is there afterwards or it is not, and the node goes on.
+    #[test]
+    fn restart_during_a_save_leaves_the_old_or_the_new() {
+        let mut seen = [0, 0];
+        for seed in 0..20 {
+            let w = &mut World::new(seed);
+            w.save_time(millis(50));
+            let node = add(w, full());
+            set_flood_max(w, node, 1, 5);
+            w.run_for(millis(10));
+            assert_eq!(flood_max(w, node), 64, "it is not saved yet");
+            w.fault(node, Fault::PowerCut);
+            w.run_for(secs(5));
+            assert_eq!(edited(w, node), []);
+            let found = flood_max(w, node);
+            assert!([5, 64].contains(&found));
+            seen[usize::from(found == 5)] += 1;
+
+            set_flood_max(w, node, 2, 7);
+            w.run_for(secs(1));
+            assert_eq!(edited(w, node), [(2, true)]);
+            assert_eq!(flood_max(w, node), 7);
+            w.finish();
+        }
+        assert!(seen.iter().all(|times| *times > 3), "{seen:?}");
+    }
+
+    /// Without a clock, its time never goes back.
+    #[test]
+    fn time_goes_on_from_the_saved_mark() {
+        let w = &mut World::new(3);
+        let node = add(w, CoreNode::companion().no_clock());
+        let mut last = EpochSecs(0);
+        for fault in [Fault::Reboot, Fault::PowerCut, Fault::Reboot] {
+            w.run_for(secs(1500));
+            let (time, _) = w.node::<CoreNode>(node).core().status().time;
+            assert!(time > last);
+            last = time;
+            w.fault(node, fault);
+            w.run_for(secs(1));
+            let (time, source) = w.node::<CoreNode>(node).core().status().time;
+            assert!(time > last, "{time:?} {last:?}");
+            assert_eq!(source, TimeSource::Unknown);
+        }
+        let (before, _) = w.node::<CoreNode>(node).core().status().time;
+        w.fault(node, Fault::ClockStep(-500));
+        w.run_for(secs(1));
+        let (time, source) = w.node::<CoreNode>(node).core().status().time;
+        assert!(time < before && source == TimeSource::Gps);
+        w.finish();
+    }
+
+    /// With all of this, the same seed gives the same run, and a recording of it can be replayed.
+    #[test]
+    fn recording_with_saves_and_reboots_gives_the_same_again() {
+        let run = |w: &mut World| {
+            w.record(NODE);
+            let node = add(w, CoreNode::combined());
+            set_channel(w, node, 1, "one");
+            w.run_for(secs(1));
+            w.fault(node, Fault::PowerCut);
+            w.run_for(secs(1000));
+            w.fault(node, Fault::SavesFail(true));
+            set_flood_max(w, node, 2, 5);
+            w.run_for(secs(1));
+            w.fault(node, Fault::ClockStep(100));
+            w.fault(node, Fault::Reboot);
+            w.run_for(secs(700));
+        };
+        check_repeatable(4, run);
+        let w = &mut World::new(4);
+        run(w);
+        w.finish();
+        let recording = w.recording(NodeId(0)).unwrap();
+        assert!(recording.steps.len() > 20);
+        let again = recording.replay(&mut CoreNode::combined());
+        assert_eq!(recording.first_difference(&again), None);
+        let other = recording.replay(&mut CoreNode::repeater());
+        assert!(recording.first_difference(&other).is_some());
+    }
+
+    /// Gives the same messages to an application and returns whether K3 takes one for a repeat.
+    fn repeats(messages: &[(Delivery<'_>, u32)]) -> bool {
+        struct Tells(Vec<Vec<u8>>);
+        impl SimNode for Tells {
+            fn boot(&mut self, _: Instant, _: &Boot<'_>, out: &mut NodeOut) {
+                for id in &self.0 {
+                    out.delivered("Endpoint", &[], id);
+                }
+            }
+            fn on_radio(&mut self, _: Instant, _: Link, _: AirEvent<'_>, _: &mut NodeOut) {}
+            fn run(&mut self, _: Instant, _: &mut NodeOut) {}
+            fn next_wake(&self) -> Option<Instant> {
+                None
+            }
+            fn cannot_report(&self) -> &'static [Check] {
+                &[Check::K1, Check::K4, Check::K5, Check::K8, Check::K10]
+            }
+        }
+        let ids = messages
+            .iter()
+            .map(|(one, tag)| delivery_id(one, *tag, b""));
+        let w = &mut World::new(8);
+        w.add(NODE, (0, 0), Tells(ids.collect()));
+        w.run_for(secs(1));
+        let found = w.end();
+        assert!(found.iter().all(|one| one.check == Check::K3), "{found:?}");
+        !found.is_empty()
+    }
+
+    #[test]
+    fn answers_of_two_nodes_to_a_search_are_no_repeat() {
+        let answer = |key| Delivery {
+            body: amigo_core::event::DeliveryBody::Discovered {
+                node_type: NodeType::REPEATER,
+                key: PublicKey([key; 32]),
+                name: b"",
+                position: None,
+                their_snr: None,
+            },
+            ..Delivery::EMPTY
+        };
+        assert!(!repeats(&[(answer(1), 7), (answer(2), 7)]));
+        assert!(!repeats(&[(answer(1), 7), (answer(1), 8)]), "two searches");
+        assert!(repeats(&[(answer(1), 7), (answer(1), 7)]));
+    }
+
+    fn signers(node: &CoreNode) -> Vec<PublicKey> {
+        let RecordRef::Signers(list) = node.core().record(RecordKey::Signers) else {
+            panic!("another record");
+        };
+        list.rows.iter().flatten().map(|row| row.key).collect()
+    }
+
+    #[test]
+    fn signers_are_there_until_others_are_saved() {
+        let [one, two] = [PublicKey([1; 32]), PublicKey([2; 32])];
+        let w = &mut World::new(5);
+        let node = add(w, full().signer(one).signer(two));
+        for _ in 0..2 {
+            assert_eq!(signers(w.node(node)), [one, two]);
+            w.fault(node, Fault::Reboot);
+            w.run_for(secs(5));
+        }
+        w.finish();
+
+        let mut node = full().signer(one);
+        let saved = full().signer(two).options.signers;
+        node.saved.push(Record::Signers(Box::new(saved)));
+        let disk = [("Signers".to_owned(), 0_u64.to_le_bytes().to_vec())].into();
+        let boot = Boot {
+            name: NODE,
+            seed: Seed(1),
+            first_seed: Seed(1),
+            disk: &disk,
+            unix_time: BUILD_TIME.0 + 1,
+        };
+        node.running = Some(node.start(Instant::from_micros(0), &boot));
+        assert_eq!(signers(&node), [two]);
+    }
+
+    /// The second event of each start says so.
+    #[test]
+    fn text_listener_is_told_at_each_start() {
+        for (node, events) in [(full(), 2), (full().no_text_listener(), 1)] {
+            let w = &mut World::new(7);
+            w.record(NODE);
+            let node = add(w, node);
+            w.fault(node, Fault::Reboot);
+            w.run_for(secs(5));
+            w.finish();
+            let recording = w.recording(node).unwrap();
+            let starts = recording.steps.iter();
+            let starts = starts.filter(|step| matches!(step.input, Input::Boot { .. }));
+            let given = starts.map(|step| {
+                let handled = step.did.iter().filter(|did| did.contains("Handled"));
+                handled.count()
+            });
+            assert_eq!(given.collect::<Vec<_>>(), [events; 2]);
+        }
+    }
+
+    /// When a node passes on its signed command.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Order {
+        AfterTheSave,
+        BeforeTheSaveEnds,
+        WithoutASave,
+        AfterAFailedSave,
+        TwiceForOneSave,
+        FromAnotherSigner,
+    }
+
+    /// Saves the number of a command and passes the command on, in this order.
+    struct Commanded {
+        order: Order,
+        commands: SignedCommands,
+    }
+
+    impl Commanded {
+        fn deliver(&mut self, trust: Trust, out: &mut NodeOut) {
+            let from = match self.order {
+                Order::FromAnotherSigner => PublicKey([2; 32]),
+                _ => PublicKey([1; 32]),
+            };
+            let delivery = Delivery {
+                from: Sender::Own(IdentitySlot::Relay, from),
+                trust,
+                ..Delivery::EMPTY
+            };
+            self.commands.delivered(&delivery, out);
+        }
+    }
+
+    impl SimNode for Commanded {
+        fn boot(&mut self, _: Instant, _: &Boot<'_>, _: &mut NodeOut) {}
+
+        fn on_app(&mut self, _: Instant, _: &[u8], out: &mut NodeOut) {
+            if self.order != Order::WithoutASave {
+                let mut list = self.commands.list;
+                list.rows[0].as_mut().unwrap().last_number = 1;
+                out.save(SaveTag(1), "Signers", vec![1]);
+                self.commands.saving(SaveTag(1), &list);
+            }
+            if matches!(self.order, Order::WithoutASave | Order::BeforeTheSaveEnds) {
+                self.deliver(Trust::Signed, out);
+            }
+            // This one needs no save.
+            self.deliver(Trust::Contact, out);
+        }
+
+        fn on_radio(&mut self, _: Instant, _: Link, _: AirEvent<'_>, _: &mut NodeOut) {}
+
+        fn run(&mut self, _: Instant, _: &mut NodeOut) {}
+
+        fn next_wake(&self) -> Option<Instant> {
+            None
+        }
+
+        fn on_saved(&mut self, _: Instant, tag: SaveTag, ok: bool, out: &mut NodeOut) {
+            if !ok {
+                self.commands.save_failed(tag);
+            }
+            let times = match self.order {
+                Order::BeforeTheSaveEnds | Order::WithoutASave => 0,
+                Order::TwiceForOneSave => 2,
+                _ => 1,
+            };
+            for _ in 0..times {
+                self.deliver(Trust::Signed, out);
+            }
+        }
+
+        fn cannot_report(&self) -> &'static [Check] {
+            use Check::{K1, K3, K4, K8, K10};
+            &[K1, K3, K4, K8, K10]
+        }
+    }
+
+    #[test]
+    fn k5_finds_a_signed_command_that_does_not_wait_for_its_save() {
+        for order in [
+            Order::AfterTheSave,
+            Order::BeforeTheSaveEnds,
+            Order::WithoutASave,
+            Order::AfterAFailedSave,
+            Order::TwiceForOneSave,
+            Order::FromAnotherSigner,
+        ] {
+            let list = full().signer(PublicKey([1; 32])).options.signers;
+            let commands = SignedCommands::new(list);
+            let w = &mut World::new(6);
+            let commanded = Commanded { order, commands };
+            let node = w.add(NODE, (0, 0), commanded);
+            w.run_for(secs(1));
+            if order == Order::AfterAFailedSave {
+                w.fault(node, Fault::SavesFail(true));
+            }
+            w.input(node, &[]);
+            w.run_for(secs(5));
+            let found: Vec<Check> = w.end().iter().map(|one| one.check).collect();
+            let expected: &[Check] = match order {
+                Order::AfterTheSave => &[],
+                _ => &[Check::K5],
+            };
+            assert_eq!(found, expected, "{order:?}");
+        }
+    }
+
+    /// After a failed save, the same number is saved for the next try.
+    #[test]
+    fn same_number_counts_again_after_a_failed_save() {
+        let list = full().signer(PublicKey([1; 32])).options.signers;
+        let mut commands = SignedCommands::new(list);
+        let mut newer = list;
+        newer.rows[0].as_mut().unwrap().last_number = 1;
+        commands.saving(SaveTag(1), &newer);
+        commands.save_failed(SaveTag(1));
+        commands.saving(SaveTag(2), &newer);
+        assert_eq!(commands.waiting, [(PublicKey([1; 32]), SaveTag(2), 0)]);
     }
 }

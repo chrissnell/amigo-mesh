@@ -310,6 +310,7 @@ fn advert_bytes_match_stock() {
             boot.keys[0] = Some(IdentityKeys::from_private(&private).unwrap());
             boot.config.build_time = EpochSecs(time - 1000);
             boot.time = Some((EpochSecs(time - 1), TimeSource::Gps));
+            boot.clock_mark.time = EpochSecs(time);
             boot.settings.identities[0].name = ShortStr::new("Golden").unwrap();
             (boot.settings.latitude, boot.settings.longitude) = (52.1, -1.5);
         });

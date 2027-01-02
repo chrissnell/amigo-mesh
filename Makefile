@@ -141,10 +141,11 @@ fmt-check: host-rust
 	@set -e; for w in $(WORKSPACES); do echo "fmt: $$w"; (cd $$w && $(on-host) cargo fmt --all --check); done
 
 # `esp32s3` in amigo-mesh builds only for the chip, so it is checked in `clippy-firmware`.
+# crates/amigo-core/clippy.toml says where public keys may be used. Only its tests are exempt.
 clippy: host-rust
 	$(on-host) cargo clippy --locked $(PACKAGES) --lib --no-deps -- $(PANIC_LINTS)
 	$(on-host) cargo clippy --locked $(addprefix -p ,$(CHECKED_CASTS)) --lib --no-deps -- $(PANIC_LINTS) $(CAST_LINTS)
-	$(on-host) cargo clippy --locked --workspace --exclude amigo-mesh --all-targets --all-features -- -D warnings
+	$(on-host) cargo clippy --locked --workspace --exclude amigo-mesh --all-targets --all-features -- -D warnings -A clippy::disallowed_methods
 	$(on-host) cargo clippy --locked -p amigo-mesh --all-targets -- -D warnings
 	$(on-host) cargo clippy --locked -p amigo-mesh --all-targets --features fake -- -D warnings
 	cd fuzz && $(on-host) cargo clippy --locked --all-targets -- -D warnings
