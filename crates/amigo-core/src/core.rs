@@ -425,17 +425,6 @@ impl<'r> Core<'r> {
         now: Instant,
     ) -> Self {
         let tables = resources.tables();
-        let mut contacts = Contacts::new(tables.contacts);
-        let mut left_out = LeftOut {
-            contacts: fill::contacts(&mut contacts, boot.config.contacts),
-            signers: fill::signers(tables.signers, boot.config.signers),
-            channels: 0,
-        };
-        if !roles::is_allowed(&boot.settings.rules) {
-            let [_, relay] = &mut boot.keys;
-            *relay = None;
-        }
-        let channels = boot.config.channels;
         let sleep = boot.sleep.as_ref();
         let time = TimeState::new(
             boot.time,
@@ -444,6 +433,17 @@ impl<'r> Core<'r> {
             boot.config.build_time,
             now,
         );
+        let mut contacts = Contacts::new(tables.contacts);
+        let mut left_out = LeftOut {
+            contacts: fill::contacts(&mut contacts, boot.config.contacts),
+            signers: fill::signers(tables.signers, boot.config.signers, time.steady(now)),
+            channels: 0,
+        };
+        if !roles::is_allowed(&boot.settings.rules) {
+            let [_, relay] = &mut boot.keys;
+            *relay = None;
+        }
+        let channels = boot.config.channels;
         Self {
             now,
             time,

@@ -976,12 +976,53 @@ fn contacts_channels_and_signers_of_the_code_are_added_to_the_stored_ones() {
         last_signature: [0; 4],
         ..signer(byte, SignerSource::Code).unwrap()
     };
-    assert_eq!(rows[1], Some(code(10, 30)));
-    assert_eq!(rows[2], Some(code(12, 30)));
+    assert_eq!(rows[1], Some(code(10, BUILD_TIME.0)));
+    assert_eq!(rows[2], Some(code(12, BUILD_TIME.0)));
     assert_eq!(rows[3], signer(11, SignerSource::Code));
     assert_eq!(rows[4], signer(21, SignerSource::Operator));
     let gone = rows[0].unwrap();
     assert!(gone.removed && gone.last_number == 50);
+}
+
+#[test]
+fn new_signer_of_the_code_starts_at_the_time() {
+    let (build, gps) = (BUILD_TIME.0, TimeSource::Gps);
+    let known = |time| Some((EpochSecs(time), gps));
+    // The clock, the saved mark, the floor, and where the signer starts.
+    for (clock, mark, floor, start) in [
+        (known(build + 5000), build + 6000, 0, build + 5000),
+        (
+            known(build + 5000),
+            build + 6000,
+            build + 7000,
+            build + 7000,
+        ),
+        // No clock, so nothing but the mark tells what has been.
+        (None, build + 6000, 0, build + 6000),
+        (None, build + 6000, build + 7000, build + 7000),
+        // The clock was set back.
+        (known(build + 10), build + 6000, 0, build + 6000),
+        // The first start of all.
+        (None, 0, 0, build),
+    ] {
+        let mut state = boot();
+        state.config.signers = &[PublicKey([10; 32])];
+        state.time = clock;
+        state.clock_mark = ClockMark {
+            time: EpochSecs(mark),
+            source: gps,
+        };
+        let mut resources = CoreResources::<4, 4, 8, 4, 4, 2, 4, 4, 4, 8>::new();
+        resources.tables().signers.floor = floor;
+        let rng = ChaCha20Rng::from_seed([7; 32]);
+        let now = Instant::from_micros(0);
+        let mut core = Core::new(&mut resources, state, rng, now);
+        let mut out = Actions::new();
+        let list = *core.begin(now, &mut out).signers;
+        let case = (clock, mark, floor);
+        assert_eq!(list.rows[0].unwrap().last_number, start, "{case:?}");
+        assert_eq!(list.floor, floor, "{case:?}");
+    }
 }
 
 // ---- Ends of sends ----
