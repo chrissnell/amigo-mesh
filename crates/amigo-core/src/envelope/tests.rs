@@ -154,6 +154,9 @@ fn attempts_differ_in_two_bits_only() {
         let (a, b) = (first.as_slice(), next.as_slice());
         assert_eq!((&a[..7], &a[8..]), (&b[..7], &b[8..]));
         assert_eq!(a[7] ^ b[7], attempt & 3);
+        // A retry is made from the one before.
+        set_attempt(next.as_mut_slice(), 0);
+        assert_eq!(next, first);
     }
 }
 

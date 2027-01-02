@@ -670,6 +670,10 @@ fn other_version_is_answered() {
     plain.as_mut_slice()[7] |= 1 << 5;
     pair.forge(PayloadType::Req, plain.as_slice());
     assert_eq!(pair.statuses(1), [Status::BadVersion]);
+    // One of ours that comes back is not answered, or two nodes could go on for ever.
+    plain.as_mut_slice()[7] ^= 1 << 4;
+    pair.forge(PayloadType::Req, plain.as_slice());
+    assert_eq!(pair.statuses(1), []);
     // Of an unknown type, nothing is said, like MeshCore.
     let mut plain = pair.request(T + 1, b"a").encode().unwrap();
     plain.as_mut_slice()[4] = 0xC1;

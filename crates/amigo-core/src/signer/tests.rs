@@ -8,6 +8,7 @@ use super::*;
 use crate::app::tests::{PORT, Pair, Saves, Seen, opened};
 use crate::core::tests::{BUILD_TIME, Node, keys, relaying, take_calls};
 use crate::event::{Body, Destination, Event, SendOptions, SendRequest};
+use crate::pipeline::tests::sealed;
 use crate::types::{IdentityKeys, SendToken};
 
 const T: u32 = BUILD_TIME.0 + 1000;
@@ -154,6 +155,8 @@ fn command_waits_for_its_save() {
     give(&mut pair, &first);
     pair.run_secs(60);
     assert_eq!((pair.held.len(), result(&mut pair)), (1, nothing()));
+    let waiting = pair.nodes[1].with(|ctx| ctx.m.signer.commands[0].unwrap());
+    assert!(!pair.nodes[1].core.awaits_reply(waiting.0.reply));
     // Its repeat waits too, and another command gets no place.
     let mut again = signed(&pair, &first);
     envelope::set_attempt(&mut again, 1);
@@ -217,10 +220,8 @@ fn in_use(pair: &mut Pair) -> SignerList {
     pair.nodes[1].with(|ctx| *ctx.signers).0
 }
 
-/// Two signers at once: a save that fails takes nothing from the other one.
-#[test]
-fn each_save_has_one_command() {
-    let mut pair = pair();
+/// Node 1 has a second signer, who is not one of the two nodes.
+fn second_signer(pair: &mut Pair) -> IdentityKeys {
     let other = keys(5);
     let mut list = pair.disk[1];
     list.rows[1] = Some(SignerRow {
@@ -228,17 +229,29 @@ fn each_save_has_one_command() {
         ..list.rows[0].unwrap()
     });
     pair.set_signers(1, list);
+    other
+}
+
+fn give_second(pair: &mut Pair, from: &IdentityKeys, tag: u32, number: u32) {
+    let to = *pair.keys[1].public();
+    let request = Request {
+        from_greater: envelope::is_greater(from.public(), &to),
+        ..command(pair, tag, number)
+    };
+    let payload = sealed(from, &to, &signed_by(from, &to, &request));
+    pair.hear_payload(1, PayloadType::Req, &payload);
+    pair.run_secs(1);
+}
+
+/// Two signers at once: a save that fails takes nothing from the other one.
+#[test]
+fn each_save_has_one_command() {
+    let mut pair = pair();
+    let other = second_signer(&mut pair);
     pair.saves = Saves::Wait;
     let first = command(&pair, T, 10);
     give(&mut pair, &first);
-    let second = Request {
-        from_greater: envelope::is_greater(other.public(), pair.keys[1].public()),
-        ..command(&pair, T, 20)
-    };
-    let plain = signed_by(&other, pair.keys[1].public(), &second);
-    let payload = crate::pipeline::tests::sealed(&other, pair.keys[1].public(), &plain);
-    pair.hear_payload(1, PayloadType::Req, &payload);
-    pair.run_secs(1);
+    give_second(&mut pair, &other, T, 20);
     assert_eq!(pair.held.len(), 1, "the second waits for the first");
     pair.saves = Saves::FailOnce;
     pair.finish_save(true);
@@ -249,6 +262,42 @@ fn each_save_has_one_command() {
         .rows
         .map(|row| row.map_or(0, |row| row.last_number));
     assert_eq!(numbers[..2], [0, 20]);
+}
+
+/// The place of a command is taken from the start of its save.
+#[test]
+fn commands_being_saved_count_for_the_room() {
+    let mut pair = pair();
+    let other = second_signer(&mut pair);
+    pair.listen(1, PORT, Some(1), false);
+    pair.saves = Saves::Wait;
+    let first = command(&pair, T, 10);
+    give(&mut pair, &first);
+    give_second(&mut pair, &other, T, 20);
+    let taken = |ctx: &mut Ctx<'_, '_>| ctx.m.signer.commands.map(|row| row.is_some());
+    assert_eq!(pair.nodes[1].with(taken).0[..2], [true, false]);
+}
+
+/// Both wait for the check of their signature when the first one is accepted.
+#[test]
+fn two_attempts_in_the_queue() {
+    let mut pair = pair();
+    let first = command(&pair, T, 10);
+    let mut plain = signed(&pair, &first);
+    for attempt in 0..2 {
+        envelope::set_attempt(&mut plain, attempt);
+        let frame = frame_to_node(&pair, &plain);
+        assert_eq!(pair.nodes[1].hear(&frame), []);
+    }
+    pair.run_secs(1);
+    let twice = vec![Status::Received; 2];
+    assert_eq!(result(&mut pair), (vec![Trust::Signed], twice));
+}
+
+/// A command from node 0, straight from a neighbour.
+fn frame_to_node(pair: &Pair, plain: &[u8]) -> Vec<u8> {
+    let payload = sealed(&pair.keys[0], pair.keys[1].public(), plain);
+    [&[0x02, 0], &payload[..]].concat()
 }
 
 // ---- What is refused ----
@@ -678,36 +727,46 @@ fn removed_signer_loses_a_waiting_command() {
     }
 }
 
-/// Removed while its signature is checked.
+/// Its row changes while the signature is checked.
 #[test]
 fn removed_signer_loses_a_check() {
+    let removed = |row: SignerRow| SignerRow {
+        removed: true,
+        ..row
+    };
+    let replaced = |row: SignerRow| SignerRow {
+        key: *keys(5).public(),
+        ..row
+    };
+    for change in [&removed as &dyn Fn(SignerRow) -> SignerRow, &replaced] {
+        let mut pair = pair();
+        let first = command(&pair, T, 10);
+        let frame = frame_to_node(&pair, &signed(&pair, &first));
+        assert_eq!(pair.nodes[1].hear(&frame), []);
+        let held = pair.nodes[1].with(|ctx| ctx.jobs.held.values().iter().flatten().count());
+        assert_eq!(held.0, 1);
+        let rows = pair.disk[1].rows.map(|row| row.map(change));
+        pair.nodes[1].with(|ctx| ctx.signers.rows = rows);
+        pair.run_secs(1);
+        assert_eq!(result(&mut pair), nothing());
+        assert_eq!(bad_signatures(&pair), 0, "there was nothing to check");
+    }
+}
+
+/// After the list was lost, numbers below the floor are refused for every signer.
+#[test]
+fn floor_counts_for_all() {
     let mut pair = pair();
-    let first = command(&pair, T, 10);
-    let plain = signed(&pair, &first);
-    let key = *pair.keys[0].public();
     let list = SignerList {
-        rows: pair.disk[1].rows.map(|row| {
-            row.map(|row| SignerRow {
-                removed: true,
-                ..row
-            })
-        }),
+        floor: 7,
         ..pair.disk[1]
     };
-    let payload = crate::pipeline::tests::sealed(&pair.keys[0], pair.keys[1].public(), &plain);
-    let frame = [&[0x02, 0], &payload[..]].concat();
-    let heard = pair.nodes[1].hear(&frame);
-    assert_eq!(heard, []);
-    assert_eq!(
-        pair.nodes[1]
-            .with(|ctx| ctx.jobs.held.values().iter().flatten().count())
-            .0,
-        1
-    );
-    pair.nodes[1].with(|ctx| *ctx.signers = list);
-    pair.run_secs(1);
-    assert_eq!(result(&mut pair), nothing());
-    assert_eq!(find(&list, &key), None);
+    pair.set_signers(1, list);
+    for (number, expected) in [(7, only(Status::Stale)), (8, carried_out())] {
+        let one = command(&pair, T + number, number);
+        give(&mut pair, &one);
+        assert_eq!(result(&mut pair), expected);
+    }
 }
 
 #[test]
