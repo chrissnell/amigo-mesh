@@ -279,6 +279,7 @@ pub fn edit(
                 return Err(CommandError::NotRemoved);
             }
             drop_commands(ctx, signer);
+            drop_answers(ctx, signer);
             Editing::new(id, Change::Clear(signer))
         }
     };
@@ -370,6 +371,23 @@ fn drop_commands(ctx: &mut Ctx<'_, '_>, signer: SignerId) {
     if let Some(waiting) = place.and_then(Option::take) {
         ctx.inbox.take(waiting.inbox);
         app::forget(ctx, waiting.reply.row);
+    }
+}
+
+/// Drops the text commands that are not answered yet, because the next signer in this row must not
+/// be taken for the one that sent them.
+fn drop_answers(ctx: &mut Ctx<'_, '_>, signer: SignerId) {
+    let is_his =
+        |origin: &Origin| matches!(origin, Origin::Signed { signer: id, .. } if *id == signer);
+    let state = &mut ctx.m.signer;
+    for answer in &mut state.answers {
+        answer.take_if(|(_, origin, _)| is_his(origin));
+    }
+    for i in 0..State::ASKED {
+        let asked = ctx.m.signer.asked.get_mut(i);
+        if let Some(asked) = asked.and_then(|asked| asked.take_if(|asked| is_his(&asked.origin))) {
+            app::forget(ctx, asked.row);
+        }
     }
 }
 

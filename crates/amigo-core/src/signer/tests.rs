@@ -934,6 +934,39 @@ fn late_reply_is_cut_between_characters() {
     assert!(take_calls().contains(&"trial::on_reply_sent"));
 }
 
+/// Another signer can get the row, and must not be taken for this one.
+#[test]
+fn cleared_signer_gets_no_late_reply() {
+    let mut pair = pair();
+    let key = *pair.keys[0].public();
+    let first = Request {
+        want_reply: true,
+        ..command(&pair, T, 10)
+    };
+    give(&mut pair, &first);
+    let handle = pair.got()[0].reply.unwrap();
+    assert_eq!(
+        change(&mut pair, SignerEdit::Remove(&key.0)),
+        (Ok(()), true)
+    );
+    pair.nodes[1].with(|ctx| {
+        ctx.m.signer.asked[0] = Some(Asked {
+            id: CommandId(7),
+            row: handle.row,
+            origin: Origin::Signed {
+                signer: SignerId(0),
+                identity: IdentitySlot::Endpoint,
+            },
+            number: 10,
+        });
+    });
+    assert_eq!(change(&mut pair, SignerEdit::Clear(&key.0)), (Ok(()), true));
+    assert_eq!(pair.pending(1), 0);
+    pair.nodes[1].with(|ctx| on_command_done(ctx, CommandId(7), &Reply::new("late")));
+    pair.run_secs(10);
+    assert_eq!(pair.statuses(1), []);
+}
+
 /// It needs no radio, and nobody can add one of our own keys as a signer.
 #[test]
 fn messages_to_our_own_other_identity() {
