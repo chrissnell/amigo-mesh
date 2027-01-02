@@ -110,6 +110,29 @@ fn ours(w: &World, count: usize) -> [bool; NODES] {
     ours
 }
 
+/// One way to fill the places.
+#[derive(Clone, Debug)]
+struct Arrangement {
+    name: String,
+    /// How many nodes are ours.
+    ours: usize,
+    /// How often the programs of MeshCore's nodes run.
+    step: Duration,
+    /// Our repeaters relay a flood that they have refused, if a better copy of it comes.
+    later_copy: bool,
+}
+
+impl Arrangement {
+    fn of(ours: usize) -> Arrangement {
+        Arrangement {
+            name: format!("{} % ours", ours * 100 / NODES),
+            ours,
+            step: millis(10),
+            later_copy: false,
+        }
+    }
+}
+
 struct Person {
     node: NodeId,
     key: PublicKey,
@@ -176,8 +199,13 @@ fn our_keys(i: usize) -> IdentityKeys {
 }
 
 impl Town {
-    fn new(w: &mut World, places: &[(i32, i32)], ours: &[bool], version: Version) -> Town {
-        let step = millis(10);
+    fn new(
+        w: &mut World,
+        places: &[(i32, i32)],
+        ours: &[bool],
+        version: Version,
+        step: Duration,
+    ) -> Town {
         let mut nodes = [None; PEOPLE];
         let mut keys: Vec<_> = (0..PEOPLE).map(|i| *our_keys(i).public()).collect();
         // MeshCore's first, because ours has to know their keys when it starts.
@@ -400,34 +428,46 @@ impl Town {
 }
 
 /// What came of the texts to the channel, and of those to one person. Both have the airtime of all nodes.
-fn day(w: &mut World, traffic: &Traffic, count: usize, version: Version) -> [Outcome; 2] {
+fn day(
+    w: &mut World,
+    traffic: &Traffic,
+    arrangement: &Arrangement,
+    version: Version,
+) -> [Outcome; 2] {
+    let Arrangement {
+        step, later_copy, ..
+    } = *arrangement;
     let places = places(w, traffic.reach);
-    let ours = ours(w, count);
+    let ours = ours(w, arrangement.ours);
     let plan = plan(w, traffic);
-    w.say(format!("{count} of ours, {version:?}, {traffic:?}"));
+    w.say(format!("{arrangement:?}, {version:?}, {traffic:?}"));
     let mut stream = w.seed().stream("starts");
     let relays: Vec<Relay> = (0..RELAYS)
         .map(|i| {
             let start = millis(stream.below(120_000));
             let name = format!("R{i}");
             let (node, ours) = if ours[i] {
-                let node = CoreNode::repeater().settings(|s| s.tx_power = POWER);
+                let node = CoreNode::repeater().settings(|s| {
+                    s.tx_power = POWER;
+                    s.relay_later_copy = later_copy;
+                });
                 let slot = Some(IdentitySlot::Relay);
                 (w.add_later(start, &name, places[i], node), slot)
             } else {
-                let node = Stock::repeater(version).step(millis(10));
+                let node = Stock::repeater(version).step(step);
                 (w.add_later(start, &name, places[i], node), None)
             };
             Relay { node, ours }
         })
         .collect();
-    let mut town = Town::new(w, &places[RELAYS..], &ours[RELAYS..], version);
+    let mut town = Town::new(w, &places[RELAYS..], &ours[RELAYS..], version, step);
     w.run_until(Instant::from_micros(0) + secs(180));
     for relay in relays {
         w.run_for(millis(stream.below(10_000)));
         relay.expect(w, "set advert.interval 240", "OK");
-        // Every 12 hours both are due. In the same second they would be the same packet, and the others
-        // would drop the flood as one that they have seen.
+        // Every 12 hours both are due. From MeshCore's repeater, two adverts of the same second are the same
+        // packet, and the neighbours drop the flood as one that they have seen. Ours never uses a timestamp
+        // twice. With the gap, both floods are relayed.
         w.run_for(secs(5));
         relay.expect(w, "set flood.advert.interval 12", "OK");
     }
@@ -480,59 +520,119 @@ fn in_parallel<J: Sync, T: Send>(jobs: &[J], run: impl Fn(&J) -> T + Sync) -> Ve
         .collect()
 }
 
-/// Ten, twenty and forty nodes of ours against none, by the rule in [`amigo_sim::compare`]. The texts to the
-/// channel and those to one person are judged apart.
-///
-/// One seed alone cannot be judged, and runs for two hours only.
-#[test]
-fn forty_nodes_for_a_day() {
+/// Runs all arrangements with all seeds and prints the numbers. Returns the texts to the channel and those to
+/// one person, each against the first arrangement.
+fn compare(traffic: &Traffic, arrangements: &[Arrangement], version: Version) -> [Comparison; 2] {
     let seeds = seeds();
-    let traffic = Traffic {
+    let jobs: Vec<(&Arrangement, u64)> = arrangements
+        .iter()
+        .flat_map(|arrangement| seeds.iter().map(move |seed| (arrangement, *seed)))
+        .collect();
+    let results = in_parallel(&jobs, |(arrangement, seed)| {
+        let result = Mutex::new(None);
+        let scenario = |w: &mut World| {
+            *result.lock().unwrap() = Some(day(w, traffic, arrangement, version));
+        };
+        if *seed == seeds[0] {
+            check_repeatable(*seed, scenario);
+        } else {
+            scenario(&mut World::new(*seed));
+        }
+        result.into_inner().unwrap().unwrap()
+    });
+    [(0, "to the channel"), (1, "to one person")].map(|(kind, name)| {
+        let mut comparison = Comparison::default();
+        for (arrangement, runs) in arrangements.iter().zip(results.chunks(seeds.len())) {
+            let numbers: Vec<u64> = (0..runs.len() as u64).collect();
+            comparison.add(&arrangement.name, &numbers, |i| {
+                runs[i as usize][kind].clone()
+            });
+        }
+        println!("\nTexts {name}, {version:?}: {comparison}");
+        println!("seed: delivered in %, airtime in s, for each of them");
+        for (i, seed) in seeds.iter().enumerate() {
+            let all = comparison.runs.iter().map(|runs| {
+                let outcome = &runs.outcomes[i];
+                let airtime = outcome.airtime.as_micros() as f64 / 1e6;
+                format!("{:5.1} {airtime:7.0}", outcome.delivery() * 100.0)
+            });
+            println!("{seed:4}: {}", all.collect::<Vec<_>>().join(" | "));
+        }
+        comparison
+    })
+}
+
+/// One seed alone cannot be judged, and runs for two hours only.
+fn normal_traffic() -> Traffic {
+    Traffic {
         reach: 3200,
-        hours: if seeds.len() > 1 { 24 } else { 2 },
+        hours: if seeds().len() > 1 { 24 } else { 2 },
         channel_texts: 12,
         texts: 12,
-    };
-    let counts = [0, NODES / 4, NODES / 2, NODES];
-    let mut comparisons = Vec::new();
-    for version in stock_versions() {
-        let jobs: Vec<(usize, u64)> = counts
-            .into_iter()
-            .flat_map(|count| seeds.iter().map(move |seed| (count, *seed)))
-            .collect();
-        let results = in_parallel(&jobs, |(count, seed)| {
-            let result = Mutex::new(None);
-            let scenario = |w: &mut World| {
-                *result.lock().unwrap() = Some(day(w, &traffic, *count, version));
-            };
-            if *seed == seeds[0] {
-                check_repeatable(*seed, scenario);
-            } else {
-                scenario(&mut World::new(*seed));
-            }
-            result.into_inner().unwrap().unwrap()
-        });
-        for (kind, name) in ["to the channel", "to one person"].into_iter().enumerate() {
-            let mut comparison = Comparison::default();
-            for (count, runs) in counts.iter().zip(results.chunks(seeds.len())) {
-                let numbers: Vec<u64> = (0..runs.len() as u64).collect();
-                let share = format!("{} % ours", count * 100 / NODES);
-                comparison.add(&share, &numbers, |i| runs[i as usize][kind].clone());
-            }
-            println!("\nTexts {name}, {version:?}: {comparison}");
-            println!("seed: delivered in %, airtime in s, for each share");
-            for (i, seed) in seeds.iter().enumerate() {
-                let all = comparison.runs.iter().map(|runs| {
-                    let outcome = &runs.outcomes[i];
-                    let airtime = outcome.airtime.as_micros() as f64 / 1e6;
-                    format!("{:5.1} {airtime:7.0}", outcome.delivery() * 100.0)
-                });
-                println!("{seed:4}: {}", all.collect::<Vec<_>>().join(" | "));
-            }
-            comparisons.push(comparison);
-        }
     }
+}
+
+/// Ten, twenty and forty nodes of ours against none, by the rule in [`amigo_sim::compare`]. The texts to the
+/// channel and those to one person are judged apart.
+#[test]
+fn forty_nodes_for_a_day() {
+    let arrangements = [0, NODES / 4, NODES / 2, NODES].map(Arrangement::of);
+    let comparisons: Vec<_> = stock_versions()
+        .into_iter()
+        .flat_map(|version| compare(&normal_traffic(), &arrangements, version))
+        .collect();
     for comparison in comparisons {
         comparison.check();
+    }
+}
+
+/// What the setting `relay_later_copy` does in the same mesh, with half of the nodes ours. This only prints
+/// numbers, so it runs only when asked for:
+///
+/// ```text
+/// AMIGO_SEEDS=30 AMIGO_STOCK=current,previous cargo test --release -p amigo-sim --all-features \
+///     --test mixed -- --ignored --exact --nocapture day::report_on_later_copies
+/// ```
+#[test]
+#[ignore = "a report, which passes whatever comes of it"]
+fn report_on_later_copies() {
+    let half = Arrangement::of(NODES / 2);
+    let with = Arrangement {
+        name: "50 %, later copies".to_owned(),
+        later_copy: true,
+        ..half.clone()
+    };
+    for version in stock_versions() {
+        let arrangements = [Arrangement::of(0), half.clone(), with.clone()];
+        for comparison in compare(&normal_traffic(), &arrangements, version) {
+            let runs = comparison.runs[1..].to_vec();
+            println!("\nThe setting alone: {}", Comparison { runs });
+        }
+    }
+}
+
+/// MeshCore's nodes run every 10 ms here, to save time. This compares them with nodes that run every
+/// millisecond, in two hours of the same traffic. Nothing of ours is in it, so it runs only when asked for:
+///
+/// ```text
+/// AMIGO_SEEDS=10 AMIGO_STOCK=current,previous cargo test --release -p amigo-sim --all-features \
+///     --test mixed -- --ignored --exact --nocapture day::steps_of_ten_milliseconds_are_enough
+/// ```
+#[test]
+#[ignore = "about the simulation, not about our nodes"]
+fn steps_of_ten_milliseconds_are_enough() {
+    let traffic = Traffic {
+        hours: 2,
+        ..normal_traffic()
+    };
+    let arrangements = [1, 10].map(|ms| Arrangement {
+        name: format!("every {ms} ms"),
+        step: millis(ms),
+        ..Arrangement::of(0)
+    });
+    for version in stock_versions() {
+        for comparison in compare(&traffic, &arrangements, version) {
+            comparison.check();
+        }
     }
 }
