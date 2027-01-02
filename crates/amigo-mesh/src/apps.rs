@@ -20,7 +20,8 @@ use amigo_radio::{Duration, Frame, Instant};
 use crate::handle::shared::{self, QUESTIONS};
 use crate::handle::telemetry::{SettingId, Update};
 use crate::handle::{
-    Answer, AppResources, Applications, Mesh, Question, ReadingKind, StartKind, StayAwake,
+    Answer, AppResources, Applications, KvRequests, Mesh, Question, ReadingKind, StartKind,
+    StayAwake,
 };
 use crate::mesh_task::{Apps, Facts};
 use crate::send::{FailReason, MAX_REPLY, Outcome, Reply, Request};
@@ -37,6 +38,10 @@ impl<const SUBSCRIPTIONS: usize, const QUEUE: usize, const SENDS: usize, const R
 {
     type Handle = Applications;
     type Apps = MeshSide;
+
+    fn kv_requests(&self) -> Option<KvRequests> {
+        Some(KvRequests::new(Mesh::new(self)))
+    }
 
     fn split(self, start: StartKind, board: &'static BoardCell) -> (Applications, MeshSide) {
         let mesh = Mesh::new(self);

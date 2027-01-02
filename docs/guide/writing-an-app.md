@@ -300,7 +300,8 @@ business: see `Sleep` in the documentation.
 
 ## How do I save values?
 
-`main` gives each application a `Kv` of its own. Keys have up to 16 bytes.
+`main` gives each application a `Kv` of its own. Keys have up to 16 bytes, and values up to 256. All
+applications together can have 128 values.
 
 ```rust
 use amigo_mesh::handle::{Kv, KvError};
@@ -319,8 +320,13 @@ async fn save_level(kv: Kv, level: u8) -> Result<(), KvError> {
 }
 ```
 
-Save when something has changed, and not in every loop: flash wears out. For records that must not be
-lost, such as readings, use `amigo-outbox`, as `sensor` does.
+After `Ok`, the value is in flash. If the power fails before that, the old value or the new one is
+there, and never a mixture. The saves of the node go first, so a call can take a while. It can be
+dropped at any time.
+
+Flash wears out. Save when something has changed, and not in every loop: on average at most once a
+minute, counted over all applications. That is enough for more than 10 years, also with long values.
+For records that must not be lost, such as readings, use `amigo-outbox`, as `sensor` does.
 
 ## How do I publish readings and settings?
 
@@ -463,7 +469,7 @@ Put the memory that all applications share in a `static`, start the node with it
 application its own `Mesh`:
 
 ```rust
-use amigo_mesh::handle::{AppResources, Mesh};
+use amigo_mesh::handle::{AppResources, Kv, Mesh};
 use amigo_mesh::radio_task::Time;
 use amigo_mesh::start::{Boot, ConsolePort, IntoRadio, Platform, Resources, Setup, start};
 use amigo_mesh::storage::driver::FlashDriver;
@@ -483,8 +489,10 @@ async fn run_node<R: IntoRadio, D: FlashDriver, T: Time + Clone, P: Platform>(
     match start(memory, board) {
         Ok(Boot::Normal(node)) => {
             let (applications, console, radio, mesh) = node.split();
+            // The name belongs to the saved values. Never change it, or they are not found.
+            let saved = applications.kv("display");
             let (_sleep, [answers, display]) = applications.split();
-            let applications = join(run_answers(answers), run_display(display));
+            let applications = join(run_answers(answers), run_display(display, saved));
             join4(radio.run(), mesh.run(), run_console(console), applications).await;
         }
         // The storage cannot be read. The console can still repair the node, but there is nothing
@@ -501,7 +509,9 @@ async fn run_answers(mesh: Mesh) {
     mesh.can_sleep(None);
 }
 
-async fn run_display(mesh: Mesh) {
+async fn run_display(mesh: Mesh, saved: Kv) {
+    let mut brightness = [100];
+    let _ = saved.get("brightness", &mut brightness).await;
     mesh.can_sleep(None);
 }
 

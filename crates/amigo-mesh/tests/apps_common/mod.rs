@@ -91,6 +91,7 @@ impl World {
                 calibrated: false,
                 flash: driver,
                 stores: stores(),
+                key_value: KEY_VALUE,
                 rng: Ok(ChaCha20Rng::seed_from_u64(seed)),
                 time,
                 platform: chip.clone(),
