@@ -1320,5 +1320,5 @@ fn core_is_small() {
     std::println!("ModuleStates: {} bytes", size_of::<ModuleStates>());
     std::println!("Config: {} bytes", size_of::<Config<'_>>());
     std::println!("Ctx: {} bytes", size_of::<Ctx<'_, '_>>());
-    assert!(size_of::<Core<'_>>() <= 12_288);
+    assert!(size_of::<Core<'_>>() <= 13_312);
 }

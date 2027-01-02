@@ -291,6 +291,27 @@ fn passwords_and_rules_are_not_among_the_settings() {
     assert_eq!(read.access, Settings::new(rules).access);
 }
 
+/// A new default is for new nodes.
+#[test]
+fn saved_advert_position_stays() {
+    for profile in [
+        Profile::Companion,
+        Profile::Sensor,
+        Profile::Repeater,
+        Profile::Combined(EndpointKind::Chat),
+        Profile::Combined(EndpointKind::Sensor),
+    ] {
+        let rules = Rules { profile, ..RULES };
+        for position in [AdvertPosition::None, AdvertPosition::Prefs] {
+            let mut settings = Settings::new(rules);
+            settings.advert_position = position;
+            let mut buffer = [0; 1024];
+            let bytes = encode_settings(&settings, 7, &mut buffer).unwrap();
+            assert_eq!(load(bytes, rules).settings.advert_position, position);
+        }
+    }
+}
+
 #[test]
 fn missing_settings_get_defaults() {
     for profile in [Profile::Companion, Profile::Sensor, Profile::Repeater] {
