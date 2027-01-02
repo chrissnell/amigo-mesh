@@ -717,7 +717,7 @@ fn access_list_32_rows_cut() {
             .unwrap();
     }
     let answer = pair.ask_ours(&mut admin, 5, &[0, 0]);
-    let entries = answer.plain[4..].as_chunks::<7>().0;
+    let entries = &answer.plain[4..].as_chunks::<7>().0[..23];
     for (n, entry) in numbers.into_iter().zip(entries) {
         let key = Client::new(n).keys.public().0;
         assert_eq!((&entry[..6], entry[6]), (&key[..6], 3));

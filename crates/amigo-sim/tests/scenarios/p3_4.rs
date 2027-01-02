@@ -6,10 +6,12 @@ use amigo_core::event::{BoardState, Category, Event as CoreEvent, Reading, Telem
 use amigo_core::settings::{AutoAdd, Passwords, RelayMode};
 use amigo_core::types::{IdentitySlot, ShortStr, StoredPassword};
 use amigo_proto::{NodeType, PublicKey};
+use amigo_radio::{Access, Dbm, Duration, Hertz, Instant, LoraParams, RadioConfig};
 use amigo_sim::app::{Event, console_expect, key_of};
 use amigo_sim::core_node::CoreNode;
-use amigo_sim::{App, Fault, NodeId, Stock, World, secs};
-use amigo_stock::Version;
+use amigo_sim::node::{AirEvent, Boot, Link, NodeOut, SimNode, TxTag};
+use amigo_sim::{AirtimeRule, App, Check, Fault, NodeId, Rules, Stock, World, millis, secs};
+use amigo_stock::{Functions, PacketSpec, Version};
 
 const ADMIN: &str = "top secret";
 const GUEST: &str = "visitor";
@@ -341,4 +343,144 @@ fn guesses_of_others_do_not_disturb_an_admin() {
     assert!(line.log_in(w, ADMIN));
     assert!(line.ask(w, &[STATUS]).1.is_some());
     w.finish();
+}
+
+/// Sends invented adverts at a steady rate, except when it hears somebody else.
+struct Storm {
+    frames: Vec<Vec<u8>>,
+    sent: usize,
+}
+
+const STORM_LORA: LoraParams = LoraParams {
+    bandwidth: Hertz(250_000),
+    sf: 5,
+    cr: 5,
+};
+const STORM_START: Duration = secs(120);
+const STORM_EVERY: Duration = millis(300);
+
+impl Storm {
+    /// Of nodes that nobody has heard of. Every second one has a wrong signature.
+    fn new(count: u32) -> Self {
+        let functions = Functions::open(Version::Current).unwrap();
+        let advert = |n: u32| {
+            let mut seed = [0; 32];
+            seed[..4].copy_from_slice(&n.to_le_bytes());
+            let sender = functions.key_pair(&seed).private;
+            let spec = PacketSpec {
+                kind: 4,
+                route: 1,
+                hash_size: 1,
+                sender: Some(&sender),
+                plain: b"\x81Nobody",
+                time: 1_800_000_000,
+                ..PacketSpec::default()
+            };
+            let mut frame = functions.packet(&spec).unwrap();
+            *frame.last_mut().unwrap() ^= (n % 2) as u8;
+            frame
+        };
+        Self {
+            frames: (0..count).map(advert).collect(),
+            sent: 0,
+        }
+    }
+}
+
+impl SimNode for Storm {
+    fn boot(&mut self, _: Instant, _: &Boot<'_>, out: &mut NodeOut) {
+        out.configure(RadioConfig {
+            frequency: Hertz(869_618_000),
+            lora: STORM_LORA,
+            power: Dbm::from_whole(10),
+            cad: false,
+            int_thresh: 0,
+            rx_boosted: false,
+            fem_rx_gain: false,
+            recalibrate_every: None,
+        });
+        out.rules(Rules {
+            airtime: AirtimeRule {
+                factor: None,
+                hourly: None,
+            },
+            ..Rules::default()
+        });
+    }
+
+    fn on_radio(&mut self, _: Instant, _: Link, _: AirEvent<'_>, _: &mut NodeOut) {}
+
+    fn run(&mut self, _: Instant, out: &mut NodeOut) {
+        let frame = self.frames[self.sent].clone();
+        self.sent += 1;
+        out.transmit(Link::Radio, TxTag(self.sent as u64), frame, Access::IfClear);
+    }
+
+    fn next_wake(&self) -> Option<Instant> {
+        let due = STORM_START + STORM_EVERY * self.sent as u32;
+        (self.sent < self.frames.len()).then(|| Instant::from_micros(0) + due)
+    }
+
+    fn cannot_report(&self) -> &'static [Check] {
+        &[Check::K1, Check::K4, Check::K8, Check::K10]
+    }
+}
+
+/// Our server and the relays before it hear 200 invented adverts a minute. An admin still gets in, the
+/// first time and later, and gets answers.
+#[test]
+fn login_in_an_advert_storm() {
+    for (kind, profile) in Server::PROFILES {
+        let w = &mut World::new(7);
+        let fast = |node: CoreNode| node.settings(|s| s.radio.lora = STORM_LORA);
+        let alice = w.add("Alice", (0, 0), Stock::companion(Version::Current));
+        let r1 = w.add("R1", (0, 0), fast(CoreNode::repeater()));
+        let r2 = w.add_later(secs(5), "R2", (0, 0), fast(CoreNode::repeater()));
+        let server = w.add_later(secs(10), "Server", (0, 0), fast(kind.ours(profile)));
+        let storm = w.add("Storm", (0, 0), Storm::new(1200));
+        w.only_links(&[
+            (alice, r1),
+            (r1, r2),
+            (r2, server),
+            (storm, r1),
+            (storm, r2),
+            (storm, server),
+        ]);
+        w.run_for(secs(20));
+        let key = w.node::<CoreNode>(server).public_key(kind.slot());
+        let alice = App::open(w, alice);
+        let frequency = 869_618_u32.to_le_bytes();
+        let bandwidth = 250_000_u32.to_le_bytes();
+        alice.send(w, &[&[11], &frequency[..], &bandwidth, &[5, 5]].concat());
+        add_contact(w, alice, &key, kind.node_type());
+        w.run_until(Instant::from_micros(0) + secs(130));
+        let (heard, start) = (w.stats().nodes[server.index()].received, w.now());
+
+        // Packets get lost in such traffic, so an app tries again.
+        let tries = |w: &mut World, ask: &dyn Fn(&mut World), is_it: fn(&Event) -> bool| {
+            (1..=5).find(|_| {
+                alice.events(w);
+                ask(w);
+                w.run_for(secs(10));
+                alice.events(w).iter().any(|(_, event)| is_it(event))
+            })
+        };
+        for round in 0..3 {
+            let context = format!("{profile:?} {round}");
+            alice.reset_path(w, &key);
+            let login = |w: &mut World| alice.log_in(w, &key, ADMIN);
+            let logins = tries(w, &login, |event| matches!(event, Event::LoggedIn(_)));
+            let ask = |w: &mut World| alice.ask_telemetry(w, &key);
+            let answers = tries(w, &ask, |event| matches!(event, Event::Telemetry(_)));
+            w.say(format!(
+                "{context}: {logins:?} logins, {answers:?} questions"
+            ));
+            assert!(logins.is_some() && answers.is_some(), "{context}");
+        }
+        let minutes = w.now().since(start).as_micros() / 60_000_000;
+        let heard = w.stats().nodes[server.index()].received - heard;
+        assert!(heard > minutes * 150, "{heard}");
+        w.run_for(secs(60));
+        w.finish();
+    }
 }
