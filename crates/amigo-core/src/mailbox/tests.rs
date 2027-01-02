@@ -514,6 +514,28 @@ fn unanswered_command_is_not_sent_again() {
 
 // ---- Failures ----
 
+/// Another attempt is made from the packet, which has padding.
+#[test]
+fn longest_contents_have_all_attempts() {
+    let long = [b'x'; envelope::MAX_DATA];
+    let data = Body::Port {
+        port: Port(20),
+        bytes: &long,
+        want_reply: false,
+    };
+    let request = Body::Request {
+        kind: 1,
+        bytes: &long,
+    };
+    for body in [data, request] {
+        let mut run = Run::new();
+        run.send(1, 0, body, |options| options.hold = false);
+        run.wait(secs(200));
+        assert_eq!(run.take_ended(), [failed(1, FailReason::NoReply)]);
+        assert_eq!(run.sent.len(), 3, "{body:?}");
+    }
+}
+
 #[test]
 fn message_waits_again_after_a_failure() {
     let mut run = Run::new();

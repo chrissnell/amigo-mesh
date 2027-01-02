@@ -616,8 +616,15 @@ fn answer(
         more: more || fits.is_some_and(|fits| fits.len() < data.len()),
         data: fits.unwrap_or(data),
     };
-    let data = reply.encode().map_err(too_large)?;
+    let mut data = reply.encode().map_err(too_large)?;
     let kind = PayloadType::Response;
+    // Makes a repeat of it another packet, or relays would drop that as a copy. It is behind the
+    // length that the answer says. The longest answers have no room for it.
+    if data.as_slice().len() < context.max_len(kind).min(MAX_DATAGRAM) {
+        let mut random = [0];
+        ctx.rng.fill_bytes(&mut random);
+        data.extend(&random).map_err(too_large)?;
+    }
     reply::send(ctx, context, kind, data.as_slice(), REPLY_DELAY, false)
 }
 

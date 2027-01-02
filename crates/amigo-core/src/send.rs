@@ -11,6 +11,7 @@
 //! **A token belongs to one row at a time**, or to one place in the echo watch. Its outcome is
 //! given in the same step in which it leaves, so there is exactly one.
 
+use amigo_proto::build::{MAX_ANON, MAX_DATAGRAM};
 use amigo_proto::request::KEEP_ALIVE;
 use amigo_proto::{
     AckCode, Addressed, Anon, BuildError, LoginResponse, MAX_FRAME, NodeType, Packet, PacketHash,
@@ -644,6 +645,7 @@ fn next_attempt(ctx: &mut Ctx<'_, '_>, slot: TxSlot) -> Result<(), FailReason> {
     let Opened::Plain(_) = open(secret(ctx, to).ok_or(over)?, &sealed, &mut data) else {
         return Err(over);
     };
+    let data = without_excess(kind, &data)?;
     let by_app = ctx.m.send.encoded_by_app.contains(slot);
     let data = renewed(ctx, kind, by_app, attempt, data)?;
     let code = code(ctx, from, kind, by_app, &data);
@@ -705,6 +707,17 @@ fn direct_again(
     }
     let same = known == last;
     known.filter(|_| !same || attempt < numbers.direct || numbers.flood == 0)
+}
+
+/// Long contents have grown over the limit by their padding, and would be refused. What is behind
+/// the limit can only be padding.
+fn without_excess(kind: PayloadType, data: &PlainBuf) -> Result<PlainBuf, FailReason> {
+    let most = match kind {
+        PayloadType::AnonReq => MAX_ANON,
+        _ => MAX_DATAGRAM,
+    };
+    let data = data.as_slice();
+    PlainBuf::from_slice(data.get(..most).unwrap_or(data)).map_err(too_large)
 }
 
 /// The same contents as another packet, or relays would take it for a copy.
