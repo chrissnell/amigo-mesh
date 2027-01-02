@@ -364,6 +364,25 @@ fn ram_garbage_is_zero() {
     assert_eq!(started.chip.kept_now(), Kept::default());
 }
 
+/// The mark of a planned restart is there until the next start uses it up. An image that panics
+/// before that must not look as if it had been told to restart each time.
+#[test]
+fn a_panic_before_the_start_is_a_crash() {
+    for planned in [RebootReason::ImageCheck, RebootReason::Radio] {
+        let words = kept(2, Some(planned));
+        let after = Kept::decode(words).crashed();
+        assert_eq!(after.radio_reboots, 2);
+        let started = Begin {
+            cause: ResetCause::Software,
+            kept: after.encode(),
+            ..Begin::on(blank_chip())
+        }
+        .start();
+        assert_eq!(report(&started).kind, StartKind::Crash);
+        assert_eq!(started.chip.kept_now(), after);
+    }
+}
+
 #[test]
 fn radio_reboot_is_not_a_crash() {
     use RebootReason as Reason;

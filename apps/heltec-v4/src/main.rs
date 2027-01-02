@@ -10,9 +10,12 @@ compile_error!("the features `v4` and `v4-r8` cannot be used together: some pins
 
 mod board;
 
+use core::panic::PanicInfo;
+
+use amigo_mesh::start::after_panic;
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Ticker};
-use esp_backtrace as _;
+use esp_backtrace::Backtrace;
 use esp_hal::clock::CpuClock;
 use esp_hal::timer::timg::TimerGroup;
 use esp_println::println;
@@ -24,6 +27,17 @@ const BOARD: &str = if cfg!(feature = "v4-r8") {
 } else {
     "Heltec V4"
 };
+
+/// Restarts, so that a new image that fails is not kept.
+#[panic_handler]
+fn panic(info: &PanicInfo<'_>) -> ! {
+    after_panic(|| {
+        println!("\n{info}");
+        for frame in Backtrace::capture().frames() {
+            println!("  called from {:#x}", frame.program_counter());
+        }
+    })
+}
 
 #[esp_rtos::main]
 async fn main(_spawner: Spawner) {
